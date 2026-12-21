@@ -103,6 +103,7 @@ pub struct HeartbeatAck {
 }
 #[derive(Serialize, Deserialize)]
 enum Op {
+    Profile,
     Join {
         token: String,
         room: RoomId,
@@ -152,6 +153,7 @@ impl Update {
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Profile { epoch: u64, role: EnrollmentRole },
     Denied,
     Rejected,
     Leaf(Vec<u8>),

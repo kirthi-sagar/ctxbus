@@ -1,0 +1,146 @@
+use clap::{Args, Parser, Subcommand};
+use std::net::SocketAddr;
+
+#[derive(Parser)]
+#[command(
+    name = "ctxbus",
+    version,
+    about = "Concurrent shared-context bus for terminals, rooms and devices"
+)]
+pub struct Options {
+    #[arg(long, global = true, default_value = "local")]
+    pub workspace: String,
+    /// Signing terminal (defaults to CTXBUS_PEER or last registration).
+    #[arg(long, global = true)]
+    pub as_peer: Option<String>,
+    #[command(subcommand)]
+    pub command: Command,
+}
+#[derive(Subcommand)]
+pub enum Command {
+    /// Initialize this workspace and private CA.
+    Init,
+    /// Run embedded IPC, QUIC/HTTPS and the operator dashboard.
+    Start {
+        #[arg(long)]
+        no_console: bool,
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: SocketAddr,
+        #[arg(long, default_value = "127.0.0.1:8788")]
+        lan: SocketAddr,
+    },
+    /// Mint an enrollment credential.
+    Token {
+        #[command(subcommand)]
+        command: TokenAction,
+    },
+    /// Join a pinned cluster and save a remote signing profile.
+    Join {
+        addr: SocketAddr,
+        #[arg(long)]
+        token: String,
+        #[arg(long, default_value = "A:a")]
+        room: String,
+        #[arg(long,value_parser=["nvme","ssd","hdd"])]
+        disk_tier: Option<String>,
+    },
+    /// Promote a synchronized standby only after external fencing.
+    Promote {
+        #[arg(long)]
+        fenced_epoch: u64,
+        #[arg(long)]
+        standby_db: std::path::PathBuf,
+    },
+    /// Enroll a local terminal and select it for future commands.
+    Register {
+        #[arg(long)]
+        cli: String,
+        #[arg(long)]
+        ctx: String,
+        #[arg(long,default_value="auto",value_parser=["auto","manual"])]
+        mode: String,
+        #[arg(long,value_parser=["nvme","ssd","hdd"])]
+        disk_tier: Option<String>,
+    },
+    /// Queue a signed handoff, or publish ephemeral telemetry with --auto-lww.
+    Send(Send),
+    /// Inspect registered terminals and hardware.
+    Peers {
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long)]
+        waiting: bool,
+    },
+    /// Authorized change summaries and handoffs.
+    Changelog {
+        #[arg(long)]
+        room: Option<String>,
+    },
+    /// Inspect conflicts or resolve against all observed sibling IDs.
+    Conflicts {
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long,requires_all=["keep","expect"])]
+        resolve: Option<String>,
+        #[arg(long, requires = "resolve")]
+        keep: Option<String>,
+        #[arg(long,num_args=1..,value_delimiter=',',requires="resolve")]
+        expect: Vec<String>,
+    },
+    /// Inspect or change a workspace or room hold.
+    Hold {
+        #[arg(value_parser=["on","off"])]
+        switch: Option<String>,
+        #[arg(long)]
+        room: Option<String>,
+    },
+    /// Interactive terminal swimlanes.
+    Watch {
+        #[arg(long)]
+        room: Option<String>,
+    },
+    /// Serve the ten ctxbus MCP tools over stdio.
+    Mcp,
+    /// Workspace health, resource usage and control state.
+    Status {
+        #[arg(long,value_parser=["idle","running","waiting_on_user","stuck"])]
+        state: Option<String>,
+    },
+    /// Verify the local database, event chain, transport and hardware.
+    Doctor,
+    /// Exercise isolation, conflict resolution and embedded failover on disposable data.
+    Demo,
+}
+#[derive(Subcommand)]
+pub enum TokenAction {
+    Create {
+        #[arg(long,default_value="peer",value_parser=["peer","standby","voter"])]
+        role: String,
+        #[arg(long, default_value = "10m")]
+        ttl: String,
+        #[arg(long)]
+        address: Option<SocketAddr>,
+    },
+}
+#[derive(Args)]
+pub struct Send {
+    #[arg(long)]
+    pub to: String,
+    #[arg(long)]
+    pub peer: Option<String>,
+    #[arg(long,value_parser=["independent","follow_up","amend","cancel"])]
+    pub relation: Option<String>,
+    #[arg(long, requires = "relation")]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub intent: Option<String>,
+    #[arg(long)]
+    pub diff_ref: Option<String>,
+    #[arg(long)]
+    pub auto_lww: bool,
+    #[arg(long)]
+    pub correlation_id: Option<String>,
+    #[arg(long)]
+    pub message_id: Option<String>,
+    pub msg: String,
+}

@@ -1,0 +1,25 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ctxbus"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
+ctxbus-adapters = { package = "adapters", path = "../adapters" }
+ctxbus-console = { package = "console", path = "../console" }
+ctxbus-core = { package = "core", path = "../core" }
+ctxbus-transport = { package = "transport", path = "../transport" }
+ctxbus-coordinator = { package = "coordinator", path = "../coordinator" }
+tokio.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

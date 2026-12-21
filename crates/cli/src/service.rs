@@ -1,0 +1,340 @@
+use super::*;
+use std::time::Duration;
+use transport::{Hub, Identity, Transport};
+
+fn running(h: &Home) -> bool {
+    h.lock("daemon.lock").is_err()
+}
+fn rss(pid: u32) -> Option<u64> {
+    if let Some(size) = hardware::process_rss_kib(pid).filter(|n| *n > 0) {
+        return Some(size);
+    }
+    let path = if pid == std::process::id() {
+        "/proc/self/status".to_owned()
+    } else {
+        format!("/proc/{pid}/status")
+    };
+    let status = fs::read_to_string(path).ok()?;
+    status
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+pub async fn start(h: &Home, no_console: bool, bind: SocketAddr, lan: SocketAddr) -> Result<()> {
+    let _guard = h.lock("daemon.lock")?;
+    h.init()?;
+    let board = h.board()?;
+    let hub = Hub::new(h.db()?, h.ca()?, root());
+    let lanes = transport::Listeners::bind(hub.clone(), lan).await?;
+    let addr = lanes.address;
+    private_write(&h.dir.join("address"), addr.to_string().as_bytes())?;
+    private_write(
+        &h.dir.join("pid"),
+        std::process::id().to_string().as_bytes(),
+    )?;
+    let socket = h.socket();
+    #[cfg(unix)]
+    if socket.exists() {
+        use std::os::unix::fs::FileTypeExt;
+        if !socket.symlink_metadata()?.file_type().is_socket() {
+            return Err("unexpected IPC path".into());
+        }
+        if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+            return Err("IPC already active".into());
+        }
+        fs::remove_file(&socket)?;
+    }
+    let web = if no_console {
+        None
+    } else {
+        let listener = tokio::net::TcpListener::bind(bind).await?;
+        let addr = listener.local_addr()?;
+        let s = ctxbus_console::web::Session::new(board.clone())?;
+        let url = if addr.ip().is_loopback() {
+            format!("http://{addr}")
+        } else {
+            format!("https://ctxbus.internal:{}", addr.port())
+        };
+        eprintln!("Private operator link {url}/#{}", s.token());
+        Some((listener, s.router(), Arc::new(h.ca()?)))
+    };
+    let dashboard = async move {
+        match web {
+            Some((l, app, ca)) => transport::serve_dashboard(l, app, ca).await,
+            None => std::future::pending().await,
+        }
+    };
+    let sampling = async {
+        let mut sampler = hardware::HealthSampler::default();
+        let score = h.hardware(None)?.effective_score();
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if let Some(sample) = sampler.sample() {
+                board
+                    .0
+                    .execute(Priority::P3, move |db, a| {
+                        db.peer_sample(a, db.head()?, sample.load_pct, sample.ram_avail_mb, score)
+                    })
+                    .await
+                    .unwrap_or_else(|e| tracing::warn!(%e,"peer sample unavailable"));
+            }
+        }
+    };
+    let maintenance = board.0.maintenance_loop(Default::default());
+    eprintln!("ctxbus {} IPC {} QUIC/HTTPS {addr}", h.ws, socket.display());
+    tokio::select! {
+    r=transport::local::serve(&socket,hub)=>r?,
+    r=dashboard=>r?,
+    r=maintenance=>r?,
+    r=sampling=>return r,
+    r=tokio::signal::ctrl_c()=>r?,
+    }
+    Ok(())
+}
+
+pub async fn join(
+    h: &Home,
+    addr: SocketAddr,
+    token: &str,
+    room: RoomId,
+    disk: Option<String>,
+) -> Result<()> {
+    let pin = transport::Token::parse(token)?;
+    if pin.workspace != h.ws || pin.address != addr {
+        return Err("token address or workspace mismatch".into());
+    }
+    let peer = PeerId::new(&format!("T-{}", MessageId::fresh()))?;
+    let id = h.key(peer.clone(), true)?;
+    let hardware = h.hardware(disk)?;
+    let mut client = Transport::default()
+        .join(
+            token,
+            id,
+            room.clone(),
+            DeviceId::fresh(),
+            DeliveryMode::Auto,
+            hardware,
+        )
+        .await?;
+    let (epoch, role) = client.profile().await?;
+    let profile = json!({"credentials":client.credentials(),"room":room,"role":role});
+    private_write(
+        &h.dir.join(format!("{peer}.remote")),
+        &serde_json::to_vec(&profile)?,
+    )?;
+    private_write(&h.dir.join("current"), peer.as_str().as_bytes())?;
+    print(
+        json!({"peer_id":peer,"role":role,"room":room.canonical(),"epoch":epoch,"address":addr,"replication_attached":false}),
+    )
+}
+fn relation(s: &args::Send) -> Result<Option<MessageRelation>> {
+    let target = || -> Result<MessageId> {
+        Ok(serde_json::from_value(json!(
+            s.target.as_ref().ok_or("missing --target")?
+        ))?)
+    };
+    Ok(match s.relation.as_deref() {
+        None => None,
+        Some("independent") if s.target.is_none() => Some(MessageRelation::Independent),
+        Some("follow_up") => Some(MessageRelation::FollowUp {
+            target_msg_id: target()?,
+        }),
+        Some("amend") => Some(MessageRelation::Amend {
+            target_msg_id: target()?,
+        }),
+        Some("cancel") => Some(MessageRelation::Cancel {
+            target_msg_id: target()?,
+        }),
+        _ => return Err("invalid --target for relation".into()),
+    })
+}
+pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
+    let to = h.room(&s.to)?;
+    let relation = relation(&s)?;
+    let path = h.dir.join(format!("{}.remote", id.peer));
+    let mut remote = None;
+    let (from, tier, mode, epoch) = if path.exists() {
+        let profile: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let mut session = Transport::default().connect(
+            serde_json::from_value(profile["credentials"].clone())?,
+            id.clone(),
+        )?;
+        let (epoch, role) = session.profile().await?;
+        if role != EnrollmentRole::Peer {
+            return Err("a replica enrollment is not a terminal".into());
+        }
+        remote = Some(session);
+        (
+            serde_json::from_value(profile["room"].clone())?,
+            AccessTier::Member,
+            DeliveryMode::Auto,
+            epoch,
+        )
+    } else {
+        let db = h.db()?;
+        let p = db.registered_peer(&id.peer, &id.public())?;
+        (p.room, p.tier, p.mode, db.epoch()?)
+    };
+    if s.auto_lww {
+        if from != to
+            || relation.is_some()
+            || remote.is_some()
+            || s.peer.is_some()
+            || mode != DeliveryMode::Auto
+        {
+            return Err("auto-lww is local telemetry only".into());
+        }
+        let (key, value) = s
+            .msg
+            .split_once('=')
+            .ok_or("expected telemetry.ephemeral.key=value")?;
+        if !key.starts_with("telemetry.ephemeral.") {
+            return Err("auto-lww requires telemetry.ephemeral.*".into());
+        }
+        let mut db = h.db()?;
+        let a = CommitAuthority {
+            peer_id: id.peer.clone(),
+            ..auth(&db)?
+        };
+        let version = db
+            .fact(&id.peer, &from, &FactKey::new(key)?)?
+            .map_or(0, |f| f.version);
+        let mut m = FactMutation::new(key, json!(value), Some(version))?;
+        m.auto_lww = true;
+        return print(json!(db.publish(&a, m, TaintLevel::InternalAgent, &[])?));
+    }
+    let message_id: MessageId = if let Some(v) = s.message_id {
+        serde_json::from_value(json!(v))?
+    } else {
+        MessageId::fresh()
+    };
+    let control = relation.is_some_and(MessageRelation::control);
+    if mode == DeliveryMode::Manual && (control || to != from || s.peer.is_some()) {
+        return Err("manual imports are local only".into());
+    }
+    let mut e = Envelope {
+        envelope_version: "2.0".into(),
+        message_id,
+        idempotency_key: message_id.to_string(),
+        correlation_id: CorrelationId::new(
+            &s.correlation_id.unwrap_or_else(|| message_id.to_string()),
+        )?,
+        workspace_id: h.ws.clone(),
+        from_room: from,
+        to_room: to,
+        target_peer_id: s.peer.map(|v| PeerId::new(&v)).transpose()?,
+        origin_peer_id: id.peer.clone(),
+        delivery_mode: mode,
+        access_tier: tier,
+        taint_level: if mode == DeliveryMode::Manual {
+            TaintLevel::UntrustedExternal
+        } else {
+            TaintLevel::InternalAgent
+        },
+        event_kind: match relation {
+            Some(MessageRelation::Amend { .. }) => EventKind::AmendRequest,
+            Some(MessageRelation::Cancel { .. }) => EventKind::CancelRequest,
+            _ => EventKind::UserInput,
+        },
+        relation,
+        hop_count: 0,
+        max_hops: 6,
+        observed_seq: 0,
+        coordinator_epoch: epoch,
+        fencing_token: None,
+        affected_paths: vec![],
+        external_ref: None,
+        payload: Payload {
+            text: s.msg,
+            intent: s.intent,
+            diff_ref: s.diff_ref,
+            ..Default::default()
+        },
+        signature: String::new(),
+    };
+    id.sign_envelope(&mut e)?;
+    if remote.is_none() && running(h) {
+        remote = Some(Transport::default().local(h.socket(), id.clone()))
+    }
+    let mut receipt = if let Some(mut client) = remote {
+        json!(client.send(&e).await?)
+    } else {
+        let mut db = h.db()?;
+        let a = CommitAuthority {
+            peer_id: id.peer.clone(),
+            ..auth(&db)?
+        };
+        json!(db.commit(&a, &e, |_, data, sig| transport::verify(
+            &id.public(),
+            data,
+            sig
+        ))?)
+    };
+    receipt["message_id"] = json!(message_id);
+    receipt["correlation_id"] = json!(e.correlation_id);
+    print(receipt)
+}
+pub async fn status(h: &Home, peer: Option<String>, state: Option<String>) -> Result<()> {
+    if let Some(state) = state {
+        let id = h.selected(peer)?;
+        let mut db = h.db()?;
+        db.registered_peer(&id.peer, &id.public())?;
+        db.peer_signal(
+            &CommitAuthority {
+                peer_id: id.peer.clone(),
+                ..auth(&db)?
+            },
+            &state,
+        )?;
+    }
+    let v = h.board()?.view(0).await?;
+    let daemon = running(h);
+    let pid = if daemon {
+        fs::read_to_string(h.dir.join("pid"))?.trim().parse()?
+    } else {
+        std::process::id()
+    };
+    let held = v["rooms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["held"] == true)
+        .map(|v| &v["id"])
+        .collect::<Vec<_>>();
+    print(
+        json!({"workspace":h.ws,"mode":v["mode"],"epoch":v["epoch"],"seq":v["seq"],"wal_bytes":v["wal_bytes"],"archive_seq":v["archive_seq"],"process_rss_kib":rss(pid),"pid":pid,"daemon_running":daemon,"global_hold":v["global_hold"],"held_rooms":held,"conflicts":v["conflicts"]}),
+    )
+}
+pub async fn doctor(h: &Home) -> Result<()> {
+    let db = h.db()?;
+    db.integrity_check()?;
+    let verified = db.verify_chain()?;
+    let wal = db.wal_stats()?;
+    let ca = h.ca()?;
+    let expires = ca.expiration()?;
+    let id = h.key(root(), false)?;
+    let p = db.registered_peer(&id.peer, &id.public())?;
+    let online = running(h);
+    let mut lanes = Value::Null;
+    let mut reachable = true;
+    if online {
+        let mut local = Transport::default().local(h.socket(), id.clone());
+        let ipc = tokio::time::timeout(Duration::from_secs(2), local.profile())
+            .await
+            .is_ok_and(|r| r.is_ok());
+        let (udp, https) =
+            transport::probe_lanes(h.address()?, &ca, &id, p.room, verified.seq).await?;
+        lanes = json!({"ipc":ipc,"quic_udp":udp,"https_sse":https});
+        reachable = ipc && https;
+    }
+    print(
+        json!({"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":h.hardware(None)?,"daemon_running":online,"lanes":lanes}),
+    )?;
+    if !reachable {
+        return Err("transport health check failed".into());
+    }
+    Ok(())
+}

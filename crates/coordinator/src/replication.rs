@@ -632,3 +632,33 @@ impl Quorum {
             .await
     }
 }
+
+impl Quorum {
+    /// Read-only operator telemetry. Never triggers an election or transfers a checkpoint.
+    pub(crate) async fn diagnostics(&self, owner: u64, cursor: u64) -> Res<serde_json::Value> {
+        let online: BTreeSet<_> = {
+            let links = self.links.read().map_err(err)?;
+            links
+                .nodes
+                .keys()
+                .filter(|id| !links.isolated.contains(id))
+                .copied()
+                .collect()
+        };
+        let mut voters = Vec::new();
+        for &id in self.journals.keys() {
+            let (_, epoch, applied) = self.status(id).await?;
+            let role = if self.witness == Some(id) {
+                "witness"
+            } else if owner == id {
+                "active"
+            } else {
+                "standby"
+            };
+            voters.push(serde_json::json!({"id":id,"role":role,"online":online.contains(&id),"epoch":epoch,"applied":applied,"lag":cursor.saturating_sub(applied)}));
+        }
+        Ok(
+            serde_json::json!({"mode":"embedded_raft","active":owner,"witness":self.witness,"standby":voters.iter().filter(|v|v["role"]=="standby").count(),"majority":online.len()>self.journals.len()/2,"voters":voters}),
+        )
+    }
+}

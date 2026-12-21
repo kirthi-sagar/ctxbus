@@ -1,0 +1,227 @@
+mod args;
+mod demo;
+mod home;
+mod service;
+use args::{Command, Options, TokenAction};
+use clap::Parser;
+use ctxbus_console::{Action, Board};
+use ctxbus_coordinator::Writer;
+use ctxbus_core::{
+    self as corebus,
+    store::{CommitAuthority, PeerRegistration, StoreConfig},
+    *,
+};
+use ctxbus_transport as transport;
+use home::*;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> std::process::ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing::Level::WARN)
+        .init();
+    match run(Options::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ctxbus: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+fn print(v: Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&v)?);
+    Ok(())
+}
+async fn run(o: Options) -> Result<()> {
+    let h = Home::new(WorkspaceId::new(&o.workspace)?)?;
+    let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
+    match o.command {
+        Command::Init => {
+            h.init()?;
+            print(json!({"database":h.path(),"workspace":h.ws}))
+        }
+        Command::Start {
+            no_console,
+            bind,
+            lan,
+        } => service::start(&h, no_console, bind, lan).await,
+        Command::Token {
+            command: TokenAction::Create { role, ttl, address },
+        } => {
+            let ttl = ttl
+                .strip_suffix('m')
+                .and_then(|s| s.parse::<i64>().ok())
+                .and_then(|n| n.checked_mul(60000))
+                .or_else(|| {
+                    ttl.strip_suffix('s')?
+                        .parse::<i64>()
+                        .ok()?
+                        .checked_mul(1000)
+                })
+                .ok_or("expected 1s to 10m")?;
+            let hub = transport::Hub::new(h.db()?, h.ca()?, root());
+            println!(
+                "{}",
+                hub.token(address.unwrap_or(h.address()?), role.parse()?, ttl)?
+                    .encode()?
+            );
+            Ok(())
+        }
+        Command::Join {
+            addr,
+            token,
+            room,
+            disk_tier,
+        } => service::join(&h, addr, &token, h.room(&room)?, disk_tier).await,
+        Command::Promote {
+            fenced_epoch,
+            standby_db,
+        } => {
+            let _lock = h.lock("daemon.lock")?;
+            if !standby_db.is_file()
+                || h.path().canonicalize().ok() == Some(standby_db.canonicalize()?)
+            {
+                return Err("select the separate synchronized standby file".into());
+            }
+            let db = Store::open(
+                &standby_db,
+                StoreConfig {
+                    workspace: h.ws.clone(),
+                    now_ms: now(),
+                },
+            )?;
+            db.registered_peer(&root(), &h.key(root(), false)?.public())?;
+            let writer =
+                ctxbus_coordinator::Pair::promote_standby(db, root(), Some(fenced_epoch)).await?;
+            print(json!({"promoted":standby_db,"epoch":writer.epoch()}))
+        }
+        Command::Register {
+            cli,
+            ctx,
+            mode,
+            disk_tier,
+        } => {
+            h.init()?;
+            print(h.register(
+                RoomId::new(h.ws.clone(), &cli, &ctx)?,
+                mode.parse()?,
+                disk_tier,
+            )?)
+        }
+        Command::Send(s) => service::send(&h, h.selected(o.as_peer)?, s).await,
+        Command::Peers { room, waiting } => {
+            let room = scope(room)?.map(|r| r.canonical());
+            let mut view = h.board()?.view(0).await?;
+            if let Some(peers) = view["peers"].as_array_mut() {
+                peers.retain(|p| {
+                    room.as_ref().is_none_or(|r| p["room"] == *r)
+                        && (!waiting || p["state"] == "waiting_on_user")
+                })
+            }
+            print(view["peers"].take())
+        }
+        Command::Changelog { room } => {
+            let id = h.selected(o.as_peer)?;
+            let db = h.db()?;
+            let p = db.registered_peer(&id.peer, &id.public())?;
+            let room = scope(room)?.unwrap_or(p.room);
+            let mut after = db.archive_anchor()?.seq;
+            let mut changes = vec![];
+            loop {
+                let page = db.events_after(&id.peer, &room, after, 256)?;
+                if page.through_seq <= after {
+                    break;
+                }
+                after = page.through_seq;
+                for e in page.events {
+                    let data = &e.payload["data"];
+                    if matches!(
+                        e.event_kind,
+                        EventKind::Changelog
+                            | EventKind::ConflictDetected
+                            | EventKind::ConflictResolved
+                            | EventKind::FactUpsert
+                            | EventKind::HoldSet
+                            | EventKind::HoldClear
+                    ) || data.get("hold").is_some()
+                        || data.pointer("/payload/intent").is_some()
+                        || data.pointer("/payload/diff_ref").is_some()
+                    {
+                        changes.push(json!({"seq":e.seq,"kind":e.event_kind,"data":data}))
+                    }
+                }
+            }
+            print(json!({"changes":changes,"pending":db.pending_changelogs(&id.peer,now())?}))
+        }
+        Command::Conflicts {
+            room,
+            resolve,
+            keep,
+            expect,
+        } => {
+            let id = h.selected(o.as_peer)?;
+            let mut db = h.db()?;
+            let p = db.registered_peer(&id.peer, &id.public())?;
+            let room = scope(room)?.unwrap_or(p.room);
+            if let Some(key) = resolve {
+                let a = CommitAuthority {
+                    peer_id: id.peer.clone(),
+                    ..auth(&db)?
+                };
+                let row = db.resolve_conflict(
+                    &a,
+                    &room,
+                    &FactKey::new(&key)?,
+                    &serde_json::from_value(json!(expect))?,
+                    conflict::Resolution::Keep(serde_json::from_value(json!(keep))?),
+                )?;
+                return print(json!(row));
+            }
+            let snap = db.snapshot(&id.peer, &room)?;
+            print(json!(
+                snap.facts
+                    .values()
+                    .filter(|v| v.status == FactStatus::Conflicted)
+                    .map(|v| v.as_ref())
+                    .collect::<Vec<_>>()
+            ))
+        }
+        Command::Hold { switch, room } => {
+            let board = h.board()?;
+            let room = scope(room)?;
+            if let Some(s) = switch {
+                print(
+                    board
+                        .apply(Action::Hold {
+                            room,
+                            on: s == "on",
+                        })
+                        .await?,
+                )
+            } else {
+                let view = board.view(0).await?;
+                print(
+                    json!({"global":view["global_hold"],"rooms":view["rooms"].as_array().into_iter().flatten().filter(|r|room.as_ref().is_none_or(|n|r["id"]==n.canonical())).map(|r|json!({"room":r["id"],"held":r["held"]})).collect::<Vec<_>>()}),
+                )
+            }
+        }
+        Command::Watch { room } => ctxbus_console::tui::watch(h.board()?, scope(room)?).await,
+        Command::Mcp => {
+            let terminal =
+                ctxbus_adapters::Terminal::attach(h.board()?.0, h.selected(o.as_peer)?).await?;
+            ctxbus_adapters::mcp::Server::new(terminal)?.stdio().await?;
+            Ok(())
+        }
+        Command::Status { state } => service::status(&h, o.as_peer, state).await,
+        Command::Doctor => service::doctor(&h).await,
+        Command::Demo => demo::run(&h).await,
+    }
+}

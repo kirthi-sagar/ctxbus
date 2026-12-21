@@ -46,6 +46,17 @@ pub struct HardwareProfile {
     pub disk_tier: DiskTier,
     pub disk_probe_source: DiskProbeSource,
 }
+pub fn process_rss_kib(pid: u32) -> Option<u64> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    let pid = Pid::from_u32(pid);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    system.process(pid).map(|p| p.memory() / 1024)
+}
 pub const BENCH_VERSION: u16 = 1;
 pub const SCORE_CEILING: u64 = 100_000_000;
 pub fn classify_disk(

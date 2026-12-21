@@ -1,0 +1,26 @@
+[package]
+name = "console"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ctxbus_console"
+path = "src/lib.rs"
+
+[dependencies]
+ratatui = { version = "0.30.2", default-features = false, features = ["std", "crossterm_0_29"] }
+crossterm = "0.29.0"
+axum.workspace = true
+tokio-stream.workspace = true
+serde.workspace = true
+ctxbus-core = { package = "core", path = "../core" }
+ctxbus-transport = { package = "transport", path = "../transport" }
+ctxbus-coordinator = { package = "coordinator", path = "../coordinator" }
+tokio.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,217 @@
+use super::*;
+use corebus::hardware::{BenchmarkCache, BenchmarkStatus, DiskTier, HardwareProfile, ProbeConfig};
+use std::io::Write;
+
+pub struct Home {
+    pub dir: PathBuf,
+    pub ws: WorkspaceId,
+}
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+pub fn root() -> PeerId {
+    PeerId::new("T0").expect("fixed ID")
+}
+pub fn auth(db: &Store) -> Result<CommitAuthority> {
+    Ok(CommitAuthority {
+        peer_id: root(),
+        coordinator_epoch: db.epoch()?,
+        now_ms: now(),
+    })
+}
+pub fn private_write(path: &Path, data: &[u8]) -> Result<()> {
+    let scratch = path.with_extension(MessageId::fresh().to_string());
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&scratch)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(scratch, path)?;
+    Ok(())
+}
+impl Home {
+    pub fn new(ws: WorkspaceId) -> Result<Self> {
+        let base = if let Some(d) = std::env::var_os("CTXBUS_HOME") {
+            PathBuf::from(d)
+        } else {
+            PathBuf::from(
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .ok_or("no home directory")?,
+            )
+            .join(".ctxbus")
+        };
+        transport::local::private_dir(&base)?;
+        let dir = base.join(ws.as_str());
+        transport::local::private_dir(&dir)?;
+        Ok(Self { dir, ws })
+    }
+    pub fn path(&self) -> PathBuf {
+        self.dir.join("bus.db")
+    }
+    pub fn socket(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
+            self.dir.join("run/bus.sock")
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!(
+                r"\\.\pipe\ctxbus-{}",
+                &canonical::digest(self.dir.to_string_lossy().as_bytes())[..24]
+            ))
+        }
+    }
+    pub fn room(&self, name: &str) -> Result<RoomId> {
+        let r = if name.matches(':').count() == 1 {
+            RoomId::parse(&format!("{}:{name}", self.ws))?
+        } else {
+            RoomId::parse(name)?
+        };
+        if r.workspace() != &self.ws {
+            return Err("cross-workspace room".into());
+        }
+        Ok(r)
+    }
+    pub fn ca(&self) -> Result<transport::Authority> {
+        Ok(transport::Authority::open(&self.dir.join("ca"))?)
+    }
+    pub fn db(&self) -> Result<Store> {
+        if !self.path().is_file() {
+            return Err("run ctxbus init first".into());
+        }
+        self.open()
+    }
+    fn open(&self) -> Result<Store> {
+        Ok(Store::open(
+            &self.path(),
+            StoreConfig {
+                workspace: self.ws.clone(),
+                now_ms: now(),
+            },
+        )?)
+    }
+    pub fn key(&self, id: PeerId, create: bool) -> Result<Arc<transport::Identity>> {
+        let path = self.dir.join(format!("{}.key", id.as_str()));
+        if !create && !path.is_file() {
+            return Err("unknown local signing identity".into());
+        }
+        Ok(Arc::new(transport::Identity::load_or_create(&path, id)?))
+    }
+    pub fn selected(&self, choice: Option<String>) -> Result<Arc<transport::Identity>> {
+        let name = choice
+            .or_else(|| std::env::var("CTXBUS_PEER").ok())
+            .or_else(|| fs::read_to_string(self.dir.join("current")).ok())
+            .unwrap_or("T0".into());
+        self.key(PeerId::new(name.trim())?, false)
+    }
+    pub fn hardware(&self, disk: Option<String>) -> Result<HardwareProfile> {
+        let mut h = HardwareProfile::detect(&ProbeConfig {
+            database_path: self.dir.clone(),
+            disk_override: disk.map(|v| match v.as_str() {
+                "nvme" => DiskTier::Nvme,
+                "ssd" => DiskTier::Ssd,
+                _ => DiskTier::Hdd,
+            }),
+        })?;
+        let cache = BenchmarkCache(self.dir.join("bench"));
+        let score = match cache.start_once(h.cache_key())? {
+            BenchmarkStatus::Cached(b) => Some(b),
+            BenchmarkStatus::Started(worker) => {
+                Some(worker.join().map_err(|_| "benchmark failed")??)
+            }
+            BenchmarkStatus::Running => None,
+        };
+        if let Some(b) = score.filter(|b| b.valid(&h.cache_key())) {
+            h.cpu_score = b.score;
+            h.cpu_bench_verified = true
+        }
+        Ok(h)
+    }
+    pub fn init(&self) -> Result<()> {
+        let _lock = self.lock("init.lock")?;
+        if self.path().exists() {
+            let db = self.db()?;
+            db.registered_peer(&root(), &self.key(root(), false)?.public())?;
+            return Ok(());
+        }
+        let _ca = self.ca()?;
+        let key = self.key(root(), true)?;
+        let reg = PeerRegistration {
+            id: root(),
+            device_id: DeviceId::fresh(),
+            room: self.room("A:a")?,
+            mode: DeliveryMode::Auto,
+            tier: AccessTier::Admin,
+            public_key: key.public(),
+            hardware: self.hardware(None)?,
+        };
+        self.open()?.bootstrap_admin(&reg)?;
+        Ok(())
+    }
+    pub fn lock(&self, name: &str) -> Result<fs::File> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.dir.join(name))?;
+        file.try_lock().map_err(|_| "workspace already in use")?;
+        Ok(file)
+    }
+    pub fn register(
+        &self,
+        room: RoomId,
+        mode: DeliveryMode,
+        disk: Option<String>,
+    ) -> Result<Value> {
+        let _guard = self.lock("init.lock")?;
+        let mut db = self.db()?;
+        let a = auth(&db)?;
+        let mut n = 1;
+        while self.dir.join(format!("T{n}.key")).exists() {
+            n += 1;
+        }
+        let id = PeerId::new(&format!("T{n}"))?;
+        let key = self.key(id.clone(), true)?;
+        db.register_peer(
+            &a,
+            &PeerRegistration {
+                id: id.clone(),
+                device_id: DeviceId::fresh(),
+                room: room.clone(),
+                mode,
+                tier: AccessTier::Member,
+                public_key: key.public(),
+                hardware: self.hardware(disk)?,
+            },
+        )?;
+        db.grant_room_access(
+            &a,
+            &a.peer_id,
+            &room,
+            AccessTier::Admin,
+            acl::Capabilities::FULL,
+        )?;
+        private_write(&self.dir.join("current"), id.as_str().as_bytes())?;
+        Ok(json!({"peer_id":id,"room":room.canonical(),"mode":mode}))
+    }
+    pub fn board(&self) -> Result<Board> {
+        Ok(Board(Writer::start(self.db()?, root())?))
+    }
+    pub fn address(&self) -> Result<SocketAddr> {
+        Ok(fs::read_to_string(self.dir.join("address"))
+            .unwrap_or_else(|_| "127.0.0.1:8788".into())
+            .trim()
+            .parse()?)
+    }
+}

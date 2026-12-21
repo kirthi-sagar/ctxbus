@@ -360,3 +360,59 @@ impl EventStream<'_> {
         }
     }
 }
+
+/// Send a read-only poll independently on QUIC and HTTPS. Use a fresh nonce
+/// for each lane so the replay filter cannot mask a working fallback.
+pub async fn probe_lanes(
+    address: SocketAddr,
+    ca: &Authority,
+    id: &Identity,
+    room: RoomId,
+    after: Seq,
+) -> Result<(bool, bool)> {
+    let certificate = ca.issue(id.public())?;
+    let result = async {
+        let mut n = Network::new(
+            Credentials {
+                address,
+                root: ca.root_der(),
+                certificate: certificate.clone(),
+            },
+            id,
+        )?;
+        let request = || -> Result<Vec<u8>> {
+            let body = Body {
+                peer: id.peer.clone(),
+                key: id.public(),
+                nonce: MessageId::fresh(),
+                at: now(),
+                op: Op::Poll {
+                    room: room.clone(),
+                    after,
+                },
+            };
+            let signature = id.sign(&encode(&body)?);
+            encode(&serde_json::json!({"body":body,"signature":signature}))
+        };
+        let udp = matches!(
+            timeout(Duration::from_secs(2), n.quic(&request()?)).await,
+            Ok(Ok(Reply::Page(_)))
+        );
+        let https = matches!(
+            timeout(Duration::from_secs(2), n.https(request()?)).await,
+            Ok(Ok(Reply::Page(_)))
+        );
+        Ok((udp, https))
+    }
+    .await;
+    ca.revoke(&certificate)?;
+    result
+}
+impl Session {
+    pub async fn profile(&mut self) -> Result<(u64, EnrollmentRole)> {
+        match self.call(Op::Profile).await? {
+            Reply::Profile { epoch, role } => Ok((epoch, role)),
+            _ => Err(Failure::Protocol),
+        }
+    }
+}

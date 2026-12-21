@@ -291,11 +291,21 @@ impl Scheduler {
             } else {
                 &scheduler.normal
             };
-            let _permit = semaphore.acquire().await.map_err(|_| Fault::Closed)?;
-            let observed_seq = scheduler
-                .writer
-                .execute(priority, move |db, a| db.claim_message(a, id))
-                .await?;
+            let (_permit, observed_seq) = loop {
+                let permit = semaphore.acquire().await.map_err(|_| Fault::Closed)?;
+                match scheduler
+                    .writer
+                    .execute(priority, move |db, a| db.claim_message(a, id))
+                    .await
+                {
+                    Ok(seq) => break (permit, seq),
+                    Err(Fault::Storage(ctxbus_core::Error::Held)) => {
+                        drop(permit);
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             scheduler
                 .queue
                 .lock()

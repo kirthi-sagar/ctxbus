@@ -1,0 +1,316 @@
+use super::*;
+use ctxbus_core::{
+    conflict::*,
+    hardware::*,
+    store::{CommitAuthority, PeerRegistration, StoreConfig},
+    *,
+};
+use std::path::PathBuf;
+use tokio_stream::StreamExt;
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn setup() -> (Fixture, Session, Vec<ConflictId>) {
+    let dir = Fixture(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(MessageId::fresh().to_string()),
+    );
+    std::fs::create_dir(&dir.0).unwrap();
+    let mut db = Store::open(
+        &dir.0.join("test.db"),
+        StoreConfig {
+            workspace: WorkspaceId::default(),
+            now_ms: 1000,
+        },
+    )
+    .unwrap();
+    let room = RoomId::parse("A:a").unwrap();
+    let root = CommitAuthority {
+        peer_id: PeerId::new("T0").unwrap(),
+        coordinator_epoch: 1,
+        now_ms: 1000,
+    };
+    let mut ids = vec![];
+    for i in 0..4 {
+        let p = PeerRegistration {
+            id: PeerId::new(&format!("T{i}")).unwrap(),
+            device_id: DeviceId::fresh(),
+            room: room.clone(),
+            mode: DeliveryMode::Auto,
+            tier: if i == 0 {
+                AccessTier::Admin
+            } else {
+                AccessTier::Member
+            },
+            public_key: [i + 1; 32],
+            hardware: HardwareProfile {
+                vcpus: 4,
+                cpu_model: "test".into(),
+                cpu_arch: "x86_64".into(),
+                cpu_score: 0,
+                cpu_bench_verified: false,
+                ram_total_mb: 1024,
+                disk_tier: DiskTier::Ssd,
+                disk_probe_source: DiskProbeSource::Platform,
+            },
+        };
+        if i == 0 {
+            db.bootstrap_admin(&p).unwrap();
+            continue;
+        }
+        db.register_peer(&root, &p).unwrap();
+        let id = ConflictId::fresh();
+        ids.push(id);
+        let a = CommitAuthority {
+            peer_id: p.id.clone(),
+            ..root.clone()
+        };
+        db.merge_offline_edit(
+            &a,
+            OfflineEdit {
+                room_id: room.clone(),
+                fact_key: FactKey::new("x").unwrap(),
+                entry: ConflictEntry {
+                    conflict_id: id,
+                    value_json: json!(i),
+                    origin_peer_id: p.id,
+                    origin_seq: 1,
+                    observed_base_version: 0,
+                    ts_utc_ms: 1000,
+                    deleted: false,
+                },
+                base_clock: Clock::new(),
+            },
+        )
+        .unwrap();
+    }
+    let session = Session::new(Board(Writer::start(db, root.peer_id).unwrap())).unwrap();
+    (dir, session, ids)
+}
+fn headers(s: &Session) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", s.token()).parse().unwrap(),
+    );
+    h.insert("x-ctxbus-csrf", s.csrf.parse().unwrap());
+    h
+}
+#[tokio::test]
+async fn hashed_air_gap() {
+    let res = index().await;
+    let policy = res.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let html = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for tag in ["style", "script"] {
+        let inner = html
+            .split_once(&format!("<{tag}>"))
+            .unwrap()
+            .1
+            .split_once(&format!("</{tag}>"))
+            .unwrap()
+            .0;
+        assert!(policy.contains(&csp_hash(inner.as_bytes())));
+    }
+    for forbidden in [
+        "https:",
+        "http:",
+        "ws:",
+        "wss:",
+        "WebSocket",
+        "innerHTML",
+        "<script src",
+        "@import",
+    ] {
+        assert!(!html.contains(forbidden))
+    }
+    assert!(policy.contains("default-src 'none'") && !policy.contains("unsafe-"));
+}
+#[tokio::test]
+async fn forged_sessions_and_csrf_are_rejected() {
+    let (_d, s, _) = setup();
+    let hold = || {
+        Json(Action::Hold {
+            room: None,
+            on: true,
+        })
+    };
+    let mut h = headers(&s);
+    assert_eq!(
+        action(State(s.clone()), HeaderMap::new(), hold())
+            .await
+            .unwrap_err(),
+        StatusCode::UNAUTHORIZED
+    );
+    h.insert("x-ctxbus-csrf", "forged".parse().unwrap());
+    assert_eq!(
+        action(State(s.clone()), h, hold()).await.unwrap_err(),
+        StatusCode::FORBIDDEN
+    );
+    let mut h = headers(&s);
+    h.insert("sec-fetch-site", "cross-site".parse().unwrap());
+    assert_eq!(
+        action(State(s.clone()), h, hold()).await.unwrap_err(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(s.board.view(0).await.unwrap()["global_hold"], false);
+    let _ = action(State(s.clone()), headers(&s), hold()).await.unwrap();
+    let v = s.board.view(0).await.unwrap();
+    assert!(
+        v["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["state"] == "held")
+    );
+}
+#[tokio::test]
+async fn live_sse_resume_and_three_sibling_cas() {
+    let (_d, s, ids) = setup();
+    let resolve = |n| {
+        Json(Action::Resolve {
+            room: RoomId::parse("A:a").unwrap(),
+            key: FactKey::new("x").unwrap(),
+            expect: ids.iter().copied().take(n).collect(),
+            keep: ids[1],
+        })
+    };
+    let mut h = headers(&s);
+    h.insert("last-event-id", "2".parse().unwrap());
+    let response = events(State(s.clone()), h, Query(Cursor { after_seq: 0 }))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    let mut stream = response.into_body().into_data_stream();
+    let frame = |data: axum::body::Bytes| -> Value {
+        let text = std::str::from_utf8(&data).unwrap();
+        serde_json::from_str(text.lines().find_map(|s| s.strip_prefix("data:")).unwrap()).unwrap()
+    };
+    let v = frame(stream.next().await.unwrap().unwrap());
+    assert_eq!(v["feed"].as_array().unwrap().len(), 1);
+    assert_eq!(v["cursor"], 3);
+    assert_eq!(
+        action(State(s.clone()), headers(&s), resolve(2))
+            .await
+            .unwrap_err(),
+        StatusCode::CONFLICT
+    );
+    let _ = action(State(s.clone()), headers(&s), resolve(3))
+        .await
+        .unwrap();
+    let v = frame(
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(v["conflicts"], 0);
+    assert_eq!(v["cursor"], 4);
+}
+#[test]
+fn digest_batches_and_deduplicates() {
+    let mut a = Alerts::default();
+    for _ in 0..10 {
+        a.record("warning".into());
+    }
+    let v = json!({"peers":[{"id":"T8","state":"waiting_on_user"}]});
+    assert!(a.update(&v, 1).is_empty());
+    assert!(a.update(&v, 9).is_empty());
+    let alerts = a.update(&v, 10);
+    assert_eq!(alerts.len(), 2);
+    assert!(alerts.contains(&"warning ×10".to_string()));
+    assert!(a.update(&v, 20).is_empty());
+}
+
+struct Pipe(Option<tokio::io::DuplexStream>);
+impl axum::serve::Listener for Pipe {
+    type Io = tokio::io::DuplexStream;
+    type Addr = ();
+    async fn accept(&mut self) -> (Self::Io, ()) {
+        if let Some(io) = self.0.take() {
+            (io, ())
+        } else {
+            std::future::pending().await
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+async fn http(s: &Session, method: &str, route: &str, body: &str, auth: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut client, server) = tokio::io::duplex(65536);
+    let app = s.clone().router();
+    let task = tokio::spawn(async move { axum::serve(Pipe(Some(server)), app).await.unwrap() });
+    let request = format!(
+        "{method} {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = vec![];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let mut buf = [0; 4096];
+            let n = client.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            response.extend_from_slice(&buf[..n]);
+            if route.starts_with("/events") && String::from_utf8_lossy(&response).contains("\n\n") {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    String::from_utf8(response).unwrap()
+}
+#[tokio::test]
+async fn dashboard_http_contract() {
+    let (_d, s, _) = setup();
+    let auth = format!("Authorization: Bearer {}\r\n", s.token());
+    let body = r#"{"action":"hold","on":true}"#;
+    assert!(
+        http(&s, "POST", "/action", body, "")
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    assert!(
+        http(&s, "POST", "/action", body, &auth)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    let session = http(&s, "POST", "/session", "", &auth).await;
+    assert!(session.contains(&s.csrf));
+    let authorized = format!("{auth}x-ctxbus-csrf: {}\r\n", s.csrf);
+    assert!(
+        http(&s, "POST", "/action", body, &authorized)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let events = http(&s, "GET", "/events?after_seq=3", "", &auth).await;
+    assert!(
+        events.contains("text/event-stream")
+            && events.contains("\"global_hold\":true")
+            && events.contains("id: 4"),
+        "{events}"
+    );
+}

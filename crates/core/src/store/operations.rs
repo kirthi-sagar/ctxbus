@@ -593,6 +593,8 @@ impl Store {
                 return Ok(());
             }
             if next==Dispatched {
+                let target:String=tx.query_row("SELECT target_room_id FROM outbound_deliveries WHERE delivery_id=?1",[id.to_string()],|r|r.get(0))?;
+                if operator::held(tx,&room)?||operator::held(tx,&target)? {return Err(Error::Held)}
                 // A lease can expire or be taken over after intent logging.
                 let current:bool=tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM outbound_deliveries d
@@ -672,6 +674,14 @@ impl Store {
     pub fn claim_message(&mut self, auth: &CommitAuthority, id: MessageId) -> Result<Seq> {
         self.write(auth, |tx, p| {
             admin(p)?;
+            let (room, priority): (String, u8) = tx.query_row(
+                "SELECT target_room_id,priority FROM inbox_messages WHERE message_id=?1",
+                [id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if priority > 0 && operator::held(tx, &room)? {
+                return Err(Error::Held);
+            }
             if tx.execute(
                 "UPDATE inbox_messages SET state='running',updated_at_ms=?2,coordinator_epoch=?3
              WHERE message_id=?1 AND state='queued'",

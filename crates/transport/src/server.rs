@@ -140,7 +140,16 @@ impl Hub {
             let cert = cert.as_ref().ok_or(Failure::Auth)?;
             self.ca.check_leaf(cert, &b.key)?;
         }
+        if matches!(&b.op, Op::Beat(_) | Op::Send(_) | Op::Poll { .. })
+            && db.enrollment_role(&b.peer)? != EnrollmentRole::Peer
+        {
+            return Err(Failure::Auth);
+        }
         match b.op {
+            Op::Profile => Ok(Reply::Profile {
+                epoch,
+                role: db.enrollment_role(&b.peer)?,
+            }),
             Op::Send(e) => {
                 if !verify(&b.key, &e.signing_bytes()?, &e.signature) {
                     return Err(Failure::Auth);
@@ -196,6 +205,13 @@ impl Hub {
                 let head = db.head()?;
                 let ready = report.applied_seq == head;
                 db.advance_cursor(&auth, &peer.room, report.applied_seq)?;
+                db.peer_sample(
+                    &auth,
+                    report.applied_seq,
+                    report.load_pct,
+                    report.ram_avail_mb,
+                    report.hardware.effective_score(),
+                )?;
                 self.live.lock().map_err(|_| Failure::Offline)?.insert(
                     b.peer,
                     Live {
@@ -372,5 +388,52 @@ impl Drop for Listeners {
             ep.close(0u32.into(), b"shutdown");
         }
         self.https.abort()
+    }
+}
+
+/// Remote operator access requires a cluster-issued, non-revoked client leaf
+/// in addition to the dashboard session. Reject bare TCP on remote binds.
+pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authority>) -> Result<()> {
+    if listener.local_addr()?.ip().is_loopback() {
+        axum::serve(listener, app).await?;
+        return Ok(());
+    }
+    loop {
+        let (socket, _) = listener.accept().await?;
+        let ca = ca.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let Ok(cfg) = ca.tls() else { return };
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+            let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_secs(5), acceptor.accept(socket)).await
+            else {
+                return;
+            };
+            let Some(cert) = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+            else {
+                return;
+            };
+            let Ok(record) = std::fs::read(ca.dir.join(canonical::digest(cert))) else {
+                return;
+            };
+            let Ok((_, until)) = decode::<([u8; 32], i64)>(&record) else {
+                return;
+            };
+            if until <= now() {
+                return;
+            }
+            let svc = hyper_util::service::TowerToHyperService::new(app);
+            let _ = tokio::time::timeout(
+                Duration::from_millis((until - now()).max(0) as u64),
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc),
+            )
+            .await;
+        });
     }
 }

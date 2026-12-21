@@ -241,6 +241,117 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+impl Identity {
+    pub fn load_or_create(path: &Path, peer: PeerId) -> Result<Self> {
+        if !path.exists() {
+            let identity = Self::generate(peer)?;
+            write_new(path, &identity.key.to_bytes())?;
+            return Ok(identity);
+        }
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() {
+            return Err(Failure::Auth);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(Failure::Auth);
+            }
+        }
+        Ok(Self::from_seed(
+            peer,
+            fs::read(path)?.try_into().map_err(|_| Failure::Auth)?,
+        ))
+    }
+}
+pub fn random_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| Failure::Auth)?;
+    Ok(B64.encode(bytes))
+}
+pub fn csp_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(bytes))
+    )
+}
+
+impl Authority {
+    /// Read the validity interval from the cluster's rcgen-generated root.
+    /// rustls remains responsible for authenticating connections.
+    pub fn expiration(&self) -> Result<String> {
+        roots(&self.root)?;
+        fn field<'a>(input: &mut &'a [u8]) -> Result<(u8, &'a [u8])> {
+            let [tag, len, mut_tail @ ..] = *input else {
+                return Err(Failure::Auth);
+            };
+            let mut rest = mut_tail;
+            let size = match *len {
+                0..=127 => *len as usize,
+                129 => {
+                    let (n, data) = rest.split_first().ok_or(Failure::Auth)?;
+                    rest = data;
+                    *n as usize
+                }
+                130 => {
+                    let [a, b, data @ ..] = rest else {
+                        return Err(Failure::Auth);
+                    };
+                    rest = data;
+                    u16::from_be_bytes([*a, *b]) as usize
+                }
+                _ => return Err(Failure::Auth),
+            };
+            let (data, tail) = rest.split_at_checked(size).ok_or(Failure::Auth)?;
+            *input = tail;
+            Ok((*tag, data))
+        }
+        let mut outer = field(&mut self.root.as_slice())?.1;
+        let mut tbs = field(&mut outer)?.1;
+        if tbs.first() == Some(&0xa0) {
+            field(&mut tbs)?;
+        }
+        for _ in 0..3 {
+            field(&mut tbs)?;
+        }
+        let mut validity = field(&mut tbs)?.1;
+        let date = |tag: u8, bytes: &[u8]| -> Result<String> {
+            let raw = std::str::from_utf8(bytes).map_err(|_| Failure::Auth)?;
+            if !raw.ends_with('Z') || !bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit) {
+                return Err(Failure::Auth);
+            }
+            match (tag, raw.len()) {
+                (23, 13) => Ok(format!(
+                    "{}{raw}",
+                    if bytes[0] >= b'5' { "19" } else { "20" }
+                )),
+                (24, 15) => Ok(raw.to_owned()),
+                _ => Err(Failure::Auth),
+            }
+        };
+        let (tag, bytes) = field(&mut validity)?;
+        let start = date(tag, bytes)?;
+        let (tag, bytes) = field(&mut validity)?;
+        let end = date(tag, bytes)?;
+        let t = time::OffsetDateTime::now_utc();
+        let stamp = format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+            t.year(),
+            t.month() as u8,
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        );
+        if stamp < start || stamp >= end {
+            return Err(Failure::Auth);
+        }
+        Ok(end)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

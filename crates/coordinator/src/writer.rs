@@ -468,3 +468,29 @@ impl Writer {
         .await
     }
 }
+
+impl Writer {
+    /// Observing a dashboard must never append a replication record.
+    pub async fn operator_view(&self, after: u64) -> Result<serde_json::Value> {
+        let (tx, rx) = oneshot::channel();
+        let writer = self.clone();
+        self.tx.send(Box::new(move|db,backend|{
+            let result=(||{
+                writer.check(Priority::P0)?;
+                let mut view=db.operator_view(&writer.auth(),after)?;
+                let health=match backend{
+                    Backend::Single=>serde_json::json!({}),
+                    Backend::Pair{standby,connected}=>serde_json::json!({
+                        "mode":"paired","active":"local","standby":if connected.load(SeqCst){"connected"}else{"disconnected"},
+                        "standby_seq":standby.head()?,"standby_epoch":standby.epoch()?
+                    }),
+                    Backend::Voters{group,node,runtime,cursor}=>runtime.block_on(group.diagnostics(*node,*cursor))?,
+                };
+                if let (Some(map),Some(info))=(view.as_object_mut(),health.as_object()){map.extend(info.clone())}
+                Ok(view)
+            })();
+            let _=tx.send(result);
+        })).await.map_err(|_|Fault::Closed)?;
+        rx.await.map_err(|_| Fault::Closed)?
+    }
+}

@@ -2,21 +2,74 @@
 
 **ctxbus.tech** · A shared-context bus for terminals, rooms and devices.
 
-The workspace contains the M1 core engine, the [M2 transport library](crates/transport/README.md), the [M3 coordinator](crates/coordinator/README.md) and [M4 adapters](crates/adapters/README.md). The console and executable belong to later milestones.
+The six workspace members provide the core store, [transport](crates/transport/README.md), [coordinator](crates/coordinator/README.md), [adapters](crates/adapters/README.md), console and one executable.
+
+## Local quickstart
+
+Run from the checkout. The default private data root is `$HOME/.ctxbus`. Set `CTXBUS_HOME` to a separate private directory for testing.
+
+```sh
+export CARGO_BUILD_JOBS=3 CARGO_INCREMENTAL=0
+cargo build --release --locked --bin ctxbus
+export PATH="$PWD/target/release:$PATH"
+ctxbus init
+ctxbus start
+```
+
+Open the private operator link printed on stderr. The randomly generated session token stays in the URL fragment until the page stores it for the tab. Protect that link and the terminal logs. The session expires after 12 hours. Restart the daemon for a fresh link. All assets are embedded. The default dashboard listens on 127.0.0.1 port 8787. Use `--no-console` for the headless daemon.
+
+In another terminal with the same PATH and data root, run
+
+```sh
+ctxbus register --cli A --ctx a --mode auto
+# Use the ID printed by register in this terminal.
+export CTXBUS_PEER=T1
+ctxbus send --to A:a --intent review --diff-ref git:HEAD "Review the latest change"
+ctxbus status --state waiting_on_user
+ctxbus peers --waiting
+ctxbus status --state idle
+ctxbus changelog --room A:a
+ctxbus conflicts
+ctxbus hold on --room A:a
+ctxbus hold off --room A:a
+ctxbus doctor
+ctxbus watch
+```
+
+Use a distinct registration and CTXBUS_PEER in each terminal. The default identity is the last selected registration when the environment variable and `--as-peer` are absent. T0 is the bootstrap operator for the local data root. Keep the directory private. Operator commands use that authority. Each workspace has its own database and CA. Use `--workspace NAME` consistently. Manual sends import history in the same room. Set your coding CLI's stdio server command to `ctxbus mcp` for an Auto identity. See the [drop-in skill](crates/adapters/skills/ctxbus/SKILL.md).
+
+A successful send records admission. The bus does not run an arbitrary command from a message. The receiving CLI polls and publishes findings. Holds block ordinary claims and new outbound dispatches while retaining history and control access. They do not undo running effects. In watch, Tab selects the room, w filters waiting terminals, h toggles room hold, H toggles global hold, n cycles conflict versions, Enter keeps the selected sibling, and q exits. Stuck means a running task has had no update for two minutes or a terminal explicitly reported that state. Hardware rows are sorted by sequence, cores, CPU score, RAM and disk. Registration alone does not establish a fresh heartbeat.
+
+## LAN and recovery
+
+Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token "$TOKEN" --room A:a`. The joined profile sends to the pinned server. The local MCP and operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
+
+Standby and voter enrollment records the requested role. M3 replication still runs within one process, uses sparse database images and has no cross-host Raft RPC. Enrollment does not start replication. Run `ctxbus demo` to exercise local isolation, CAS and actual embedded three-voter failover on disposable data. Dashboard telemetry reflects the attached writer. A standalone server reports no standby or witness.
+
+Only after externally fencing the old primary, use `ctxbus promote --standby-db PATH --fenced-epoch N` with a separate synchronized store and matching local operator key. It verifies the chain and advances that file's epoch. It leaves service cutover and re-pairing to the operator. Run `ctxbus status` for the daemon RSS when running or the invoking process RSS otherwise. Doctor checks both network lanes when the daemon is active and reports null lanes while offline.
+
+## Read-only SQLite inspection
+
+```sh
+db="${CTXBUS_HOME:-$HOME/.ctxbus}/local/bus.db"
+sqlite3 -readonly "$db" 'PRAGMA integrity_check;'
+sqlite3 -readonly "$db" 'SELECT room_id,head_seq FROM rooms ORDER BY room_id;'
+sqlite3 -readonly "$db" 'SELECT seq,room_id,event_kind,coordinator_epoch FROM context_events ORDER BY seq DESC LIMIT 20;'
+sqlite3 -readonly "$db" 'SELECT target_room_id,state,count(*) FROM inbox_messages GROUP BY target_room_id,state;'
+```
 
 ## Build and verify
 
 Use the pinned Rust 1.99.0 toolchain with Rustfmt and Clippy, a C compiler and a linker. SQLite is compiled from the bundled source. The build on Debian 13 needs neither system SQLite headers nor OpenSSL. Run from the directory containing `Cargo.lock`.
 
 ```sh
-export CARGO_BUILD_JOBS=3
+export CARGO_BUILD_JOBS=3 CARGO_INCREMENTAL=0
 cargo fetch --locked
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p core
-cargo test -p core --locked
-cargo build -p core --release --locked
-cargo tree -p core --edges features
+cargo test --workspace --locked --no-fail-fast
+cargo build --release --locked --bin ctxbus
+cargo tree -p cli --edges features --locked
 ```
 
 With a populated Cargo cache, set `CARGO_NET_OFFLINE=true` to repeat these checks without registry access. Tests use disposable file-backed databases. The busy-reader test deliberately holds a read transaction through the five-second checkpoint timeout.

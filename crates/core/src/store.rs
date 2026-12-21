@@ -3,6 +3,7 @@ mod blackboard;
 mod events;
 mod maintenance;
 mod operations;
+mod operator;
 mod routing;
 mod schema;
 use crate::{

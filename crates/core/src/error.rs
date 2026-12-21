@@ -4,6 +4,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("operator hold")]
+    Held,
     #[error("invalid {0}")]
     Invalid(&'static str),
     #[error("access denied")]

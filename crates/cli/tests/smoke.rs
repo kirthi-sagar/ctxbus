@@ -1,0 +1,247 @@
+use ctxbus_core::MessageId;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+};
+
+struct Home(PathBuf);
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Home {
+    fn new() -> Self {
+        let h = Self(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target")
+                .join(MessageId::fresh().to_string()),
+        );
+        h.ok(&["init"]);
+        h
+    }
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctxbus"));
+        cmd.env("CTXBUS_HOME", &self.0)
+            .env_remove("CTXBUS_PEER")
+            .stdin(Stdio::null());
+        cmd
+    }
+    fn raw(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
+    }
+    fn ok(&self, args: &[&str]) -> Value {
+        let o = self.raw(args);
+        assert!(
+            o.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).unwrap()
+    }
+}
+#[test]
+fn commands_and_holds() {
+    let h = Home::new();
+    assert_eq!(
+        h.ok(&[
+            "register",
+            "--cli",
+            "A",
+            "--ctx",
+            "a",
+            "--mode",
+            "auto",
+            "--disk-tier",
+            "nvme"
+        ])["peer_id"],
+        "T1"
+    );
+    let mid = MessageId::fresh().to_string();
+    let args = [
+        "send",
+        "--to",
+        "A:a",
+        "--intent",
+        "review",
+        "--diff-ref",
+        "git:123",
+        "--message-id",
+        &mid,
+        "change",
+    ];
+    assert_eq!(h.ok(&args)["duplicate"], false);
+    assert_eq!(h.ok(&args)["duplicate"], true);
+    h.ok(&[
+        "send",
+        "--to",
+        "A:a",
+        "--relation",
+        "follow_up",
+        "--target",
+        &mid,
+        "next",
+    ]);
+    h.ok(&["status", "--state", "waiting_on_user"]);
+    assert_eq!(h.ok(&["peers", "--waiting"])[0]["id"], "T1");
+    assert_eq!(
+        h.ok(&["changelog"])["changes"][0]["data"]["payload"]["diff_ref"],
+        "git:123"
+    );
+    assert_eq!(h.ok(&["conflicts"]), json!([]));
+    h.ok(&["hold", "on", "--room", "A:a"]);
+    assert_eq!(h.ok(&["status"])["held_rooms"], json!(["local:A:a"]));
+    h.ok(&["hold", "off", "--room", "A:a"]);
+    h.ok(&["hold", "on"]);
+    assert_eq!(h.ok(&["hold"])["global"], true);
+    h.ok(&["hold", "off"]);
+    assert_eq!(h.ok(&["status"])["epoch"], 1);
+    assert!(
+        !h.raw(&["send", "--to", "other:A:a", "denied"])
+            .status
+            .success()
+    );
+    assert!(
+        !h.raw(&["send", "--to", "A:a", "--auto-lww", "api=1"])
+            .status
+            .success()
+    );
+    h.ok(&[
+        "--as-peer",
+        "T0",
+        "send",
+        "--to",
+        "A:a",
+        "--auto-lww",
+        "telemetry.ephemeral.load=1",
+    ]);
+    assert_eq!(h.ok(&["doctor"])["healthy"], true);
+}
+#[test]
+fn doctor_detects_changed_history_and_corrupt_file() {
+    let h = Home::new();
+    h.ok(&["send", "--to", "A:a", "audit-marker"]);
+    let path = h.0.join("local/bus.db");
+    let mut bytes = fs::read(&path).unwrap();
+    let needle = b"audit-marker";
+    let offsets: Vec<_> = bytes
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, b)| *b == needle)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!offsets.is_empty());
+    for i in offsets {
+        bytes[i] = b'X'
+    }
+    fs::write(&path, bytes).unwrap();
+    let changed = h.raw(&["doctor"]);
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("chain"));
+    fs::write(path, b"not a database").unwrap();
+    assert!(!h.raw(&["doctor"]).status.success());
+}
+#[test]
+fn cli_mcp_roundtrip() {
+    let h = Home::new();
+    assert!(h.raw(&["mcp", "--help"]).status.success());
+    let mut child = h
+        .command()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut read = || -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}})).unwrap();
+    assert!(read()["result"]["capabilities"]["tools"].is_object());
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ctxbus_send","arguments":{"text":"hello"}}})).unwrap();
+    let response = read();
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("message_id")
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(h.ok(&["status"])["seq"], 1);
+}
+#[test]
+fn token_lifetime_and_isolation() {
+    let h = Home::new();
+    for role in ["peer", "standby", "voter"] {
+        let out = h.raw(&["token", "create", "--role", role, "--ttl", "10m"]);
+        assert!(out.status.success());
+        let token =
+            ctxbus_transport::Token::parse(std::str::from_utf8(&out.stdout).unwrap().trim())
+                .unwrap();
+        assert_eq!(token.workspace.as_str(), "local");
+    }
+    assert!(!h.raw(&["token", "create", "--ttl", "11m"]).status.success());
+    assert_eq!(
+        h.ok(&[
+            "register",
+            "--workspace",
+            "other",
+            "--cli",
+            "A",
+            "--ctx",
+            "d"
+        ])["room"],
+        "other:A:d"
+    );
+    assert_eq!(h.ok(&["peers"]).as_array().unwrap().len(), 1);
+}
+#[test]
+fn hold_fences_task_claim_and_dispatch_until_release() {
+    use ctxbus_core::{store::*, *};
+    let h = Home::new();
+    let out = h.ok(&["send", "--to", "A:a", "task"]);
+    let id = serde_json::from_value(out["message_id"].clone()).unwrap();
+    let mut db = Store::open(
+        &h.0.join("local/bus.db"),
+        StoreConfig {
+            workspace: WorkspaceId::default(),
+            now_ms: 1000,
+        },
+    )
+    .unwrap();
+    let a = CommitAuthority {
+        coordinator_epoch: 1,
+        peer_id: PeerId::new("T0").unwrap(),
+        now_ms: 1000,
+    };
+    let intent = OutboundIntent {
+        id: DeliveryId::fresh(),
+        message_id: id,
+        target: "A:a".parse().unwrap(),
+        target_peer: None,
+        idempotency_key: "job".into(),
+        external_ref: None,
+        payload: Value::Null,
+        lease: None,
+    };
+    let delivery = db.record_outbound_intent(&a, intent).unwrap();
+    h.ok(&["hold", "on"]);
+    assert!(matches!(db.claim_message(&a, id), Err(Error::Held)));
+    assert!(matches!(db.begin_dispatch(&a, delivery), Err(Error::Held)));
+    h.ok(&["hold", "off"]);
+    db.claim_message(&a, id).unwrap();
+    db.begin_dispatch(&a, delivery).unwrap();
+}
