@@ -151,3 +151,51 @@ pub(crate) async fn request(path: &Path, data: &[u8]) -> Result<Reply> {
     write(&mut socket, data).await?;
     decode(&read(&mut socket).await?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{fixture, message, peer, reopen};
+
+    // Test the production frame codec and dispatcher independently of OS binding.
+    #[tokio::test]
+    async fn framed_signed_delivery() {
+        let id = Identity::from_seed(PeerId::new("child").unwrap(), [22; 32]);
+        let (dir, mut db, root) = fixture();
+        let mut reg = peer("child", "A:a", AccessTier::Member);
+        reg.public_key = id.public();
+        db.register_peer(&root, &reg).unwrap();
+        let hub = Hub::new(
+            db,
+            Authority::open(&dir.path().join("ca")).unwrap(),
+            root.peer_id,
+        );
+
+        let (server, mut socket) = tokio::io::duplex(8192);
+        let task = tokio::spawn(serve_one(server, hub));
+        let mut e = message();
+        e.origin_peer_id = id.peer.clone();
+        e.access_tier = AccessTier::Member;
+        id.sign_envelope(&mut e).unwrap();
+        let expected = e.message_id;
+        let body = Body {
+            peer: id.peer.clone(),
+            key: id.public(),
+            nonce: MessageId::fresh(),
+            at: now(),
+            op: Op::Send(Box::new(e)),
+        };
+        let signature = id.sign(&encode(&body).unwrap());
+        write(&mut socket, &encode(&Request { body, signature }).unwrap())
+            .await
+            .unwrap();
+        let Reply::Ack(ack) = decode(&read(&mut socket).await.unwrap()).unwrap() else {
+            panic!("expected signed message acknowledgement")
+        };
+        assert_eq!(ack.message_id, expected);
+        assert_eq!(ack.seq, 1);
+
+        task.await.unwrap().unwrap();
+        assert_eq!(reopen(&dir).head().unwrap(), 1);
+    }
+}
