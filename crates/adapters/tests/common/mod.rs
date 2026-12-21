@@ -55,17 +55,31 @@ pub struct Client<R, W> {
     lines: Lines<BufReader<R>>,
     writer: W,
     id: u64,
+    inline: bool,
+    pub info: Value,
+    pub schemas: Value,
 }
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
     pub async fn init(read: R, write: W) -> Self {
+        Self::negotiate(read, write, false).await
+    }
+    pub async fn negotiate(read: R, write: W, inline: bool) -> Self {
         let mut c = Self {
             lines: BufReader::new(read).lines(),
             writer: write,
             id: 0,
+            inline,
+            info: Value::Null,
+            schemas: json!({}),
         };
-        c.request("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ctxbus-test","version":"1"}})).await;
-        c.write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-            .await;
+        c.info = if inline {
+            c.request("server/discover", json!({})).await
+        } else {
+            let info=c.request("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ctxbus-test","version":"1"}})).await;
+            c.write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .await;
+            info
+        };
         c
     }
     async fn write(&mut self, v: Value) {
@@ -75,7 +89,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
             .unwrap();
         self.writer.flush().await.unwrap()
     }
-    pub async fn request(&mut self, method: &str, params: Value) -> Value {
+    pub async fn request(&mut self, method: &str, mut params: Value) -> Value {
+        if self.inline {
+            params["_meta"] = json!({
+              "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+              "io.modelcontextprotocol/clientInfo":{"name":"ctxbus-test","version":"1"},
+              "io.modelcontextprotocol/clientCapabilities":{}
+            });
+        }
         self.id += 1;
         self.write(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))
             .await;
@@ -87,6 +108,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
                     .unwrap()
                     .unwrap();
             let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["jsonrpc"], "2.0");
             if v["id"] == self.id {
                 assert!(v.get("error").is_none(), "{v}");
                 return v["result"].clone();
@@ -101,6 +123,19 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
             )
             .await;
         assert_ne!(v["isError"], true, "{name}: {v}");
-        serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap()
+        let value = &v["structuredContent"];
+        assert!(value.is_object(), "{name}: {v}");
+        assert_eq!(v["content"][0]["type"], "text");
+        assert_eq!(v["content"][0]["text"], canonical::json(value).unwrap());
+        if self.inline {
+            assert_eq!(v["resultType"], "complete");
+        }
+        if let Some(schema) = self.schemas.get(name) {
+            for key in schema["required"].as_array().unwrap() {
+                let key = key.as_str().unwrap();
+                assert!(value.get(key).is_some(), "{name}.{key} missing");
+            }
+        }
+        value.clone()
     }
 }

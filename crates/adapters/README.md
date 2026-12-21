@@ -1,8 +1,52 @@
 # ctxbus adapters
 
-This crate exposes a library for the terminal launcher. The executable and
-console belong to M5. The [agent skill](skills/ctxbus/SKILL.md) describes the
+The CLI launches this adapter library for local and joined terminals. The [agent skill](skills/ctxbus/SKILL.md) describes the
 tool protocol for an enrolled coding CLI.
+
+## MCP over stdio in v0.2.0
+
+Run `ctxbus mcp` under the enrolled client. Both local and joined sessions
+advertise the same ten tools. The server name is `ctxbus` and its version
+comes from the workspace package version. Stdout carries JSON-RPC only.
+
+- [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+  uses `initialize`, the result's `serverInfo`, and `notifications/initialized`.
+- [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/lifecycle)
+  uses per-request protocol version, client identity and capabilities in
+  `params._meta`. The `server/discover` response provides `supportedVersions`
+  and the identity in `_meta["io.modelcontextprotocol/serverInfo"]`.
+
+Each tool publishes a title, hints and an object-rooted `outputSchema`.
+On success, `structuredContent` contains the result object. Its canonical
+JSON is also in `content[0].text`. Check `isError` before consuming a result.
+Tool errors use a bounded message without internal diagnostics.
+
+| Tool | Success fields |
+|---|---|
+| ctxbus_send | message_id, correlation_id, event_id, seq, duplicate |
+| ctxbus_publish | Fact record including room_id, fact_key, version and conflict_set |
+| ctxbus_poll | through_seq, confidence, entries |
+| ctxbus_peers | peers array with id, room and state per terminal |
+| ctxbus_snapshot, ctxbus_conflicts | room_id, seq, facts |
+| ctxbus_changelog | changes |
+| ctxbus_subscribe | subscribed |
+| ctxbus_resolve | fact |
+| ctxbus_ack | acknowledged |
+
+Treat all calls as scoped to the enrolled bus. Tool hints do not authorize
+a call. Poll, peers, snapshot, conflicts and changelog are read-only.
+Send can allocate a new message ID and must not be retried blindly.
+Publication and resolution can replace data. Their compare-and-swap checks
+reject a repeated successful write without another mutation. Duplicate
+subscriptions do nothing. Acknowledgment can clear pending changes. Cursors
+and receipts advance only for newer progress. A repeated cursor may return
+`acknowledged: false` when nothing advanced.
+
+MCP resources, prompts, SEP-2640 `skills/*` and Streamable HTTP are
+intentionally deferred. The [Agent Skills](https://agentskills.io/specification)
+file is installed locally by `ctxbus connect`. It grants no tool approvals.
+Review and back up any older installed skill before replacing it. The
+authenticated hub transport is separate from the MCP stdio interface.
 
 ## Session ownership
 

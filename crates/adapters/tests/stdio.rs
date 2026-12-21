@@ -18,21 +18,73 @@ async fn main() {
         Server::new(terminal).unwrap().stdio().await.unwrap();
         return;
     }
+    for inline in [false, true] {
+        exercise(inline).await;
+    }
+    eprintln!("test live_stdio_all_ten_tools ... ok");
+}
+
+async fn exercise(inline: bool) {
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
         .arg("--server")
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
-    let mut c = Client::init(child.stdout.take().unwrap(), child.stdin.take().unwrap()).await;
-    assert_eq!(
-        c.request("tools/list", json!({})).await["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        10
-    );
+    let mut c = Client::negotiate(
+        child.stdout.take().unwrap(),
+        child.stdin.take().unwrap(),
+        inline,
+    )
+    .await;
+    let info = &c.info;
+    let identity = if inline {
+        let versions = info["supportedVersions"].as_array().unwrap();
+        for version in ["2025-11-25", "2026-07-28"] {
+            assert!(versions.contains(&json!(version)));
+        }
+        &info["_meta"]["io.modelcontextprotocol/serverInfo"]
+    } else {
+        assert_eq!(info["protocolVersion"], "2025-11-25");
+        &info["serverInfo"]
+    };
+    assert_eq!(identity["name"], "ctxbus");
+    assert_eq!(identity["version"], env!("CARGO_PKG_VERSION"));
+    let instructions = info["instructions"].as_str().unwrap();
+    assert!(instructions.contains("room") && instructions.contains("untrusted_external_data"));
+    assert!(info["capabilities"]["tools"].is_object());
+    for key in ["resources", "prompts", "skills"] {
+        assert!(info["capabilities"].get(key).is_none());
+    }
+    let list = c.request("tools/list", json!({})).await;
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+    for t in tools {
+        let name = t["name"].as_str().unwrap().strip_prefix("ctxbus_").unwrap();
+        assert!(t["title"].as_str().is_some_and(|s| !s.trim().is_empty()));
+        let hints = &t["annotations"];
+        assert_eq!(
+            hints["readOnlyHint"],
+            matches!(
+                name,
+                "poll" | "snapshot" | "peers" | "changelog" | "conflicts"
+            )
+        );
+        assert_eq!(
+            hints["destructiveHint"],
+            matches!(name, "publish" | "resolve" | "ack")
+        );
+        assert_eq!(hints["idempotentHint"], name != "send");
+        assert_eq!(hints["openWorldHint"], false);
+        let schema = &t["outputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert!(schema["properties"].is_object());
+        assert!(!schema["required"].as_array().unwrap().is_empty());
+        assert!(c.schemas.get(name).is_none());
+        c.schemas[name] = schema.clone();
+    }
     let args = json!({"text":"amber notebook","message_id":MessageId::fresh(),"intent":"review","diff_ref":"git:a1","reply_to":"A:a","correlation_id":"job"});
     let sent = c.tool("send", args.clone()).await;
     assert_eq!(c.tool("send", args).await["duplicate"], true);
@@ -65,12 +117,26 @@ async fn main() {
         published["entries"][0]["data"]["handoff"],
         json!({"intent":"tested","diff_ref":"git:b2"})
     );
-    assert_eq!(c.tool("peers", json!({})).await, json!(["T0", "T1", "T2"]));
+    let peers = c.tool("peers", json!({})).await;
+    assert_eq!(peers["peers"].as_array().unwrap().len(), 3);
+    for (i, id) in ["T0", "T1", "T2"].iter().enumerate() {
+        assert_eq!(
+            peers["peers"][i],
+            json!({"id":id,"room":"local:A:a","state":"idle"})
+        );
+    }
+    let retry=c.request("tools/call",json!({"name":"ctxbus_publish","arguments":{"key":"api","value":"ready","expected_version":0,"intent":"tested","diff_ref":"git:b2"}})).await;
+    assert_eq!(retry["isError"], true);
     let snapshot = c.tool("snapshot", json!({})).await;
     assert_eq!(snapshot["facts"].as_array().unwrap().len(), 2);
-    c.tool("subscribe", json!({"source_room":"B:b","pattern":"api.*"}))
-        .await;
-    assert_eq!(c.tool("changelog", json!({})).await, json!([]));
+    for _ in 0..2 {
+        assert_eq!(
+            c.tool("subscribe", json!({"source_room":"B:b","pattern":"api.*"}))
+                .await["subscribed"],
+            true
+        );
+    }
+    assert_eq!(c.tool("changelog", json!({})).await, json!({"changes":[]}));
     let conflicts = c.tool("conflicts", json!({})).await;
     let ids: Vec<_> = conflicts["facts"][0]["conflict_set"]
         .as_array()
@@ -81,13 +147,27 @@ async fn main() {
     assert_eq!(ids.len(), 2);
     let stale=c.request("tools/call",json!({"name":"ctxbus_resolve","arguments":{"key":"fork","expected_conflict_ids":[ids[0]],"keep_id":ids[0]}})).await;
     assert_eq!(stale["isError"], true);
-    c.tool(
-        "resolve",
-        json!({"key":"fork","expected_conflict_ids":ids,"keep_id":ids[0]}),
-    )
-    .await;
+    let resolution = json!({"key":"fork","expected_conflict_ids":ids,"keep_id":ids[0]});
+    let resolved = c.tool("resolve", resolution.clone()).await;
+    assert_eq!(resolved["fact"]["fact_key"], "fork");
+    let retry = c
+        .request(
+            "tools/call",
+            json!({"name":"ctxbus_resolve","arguments":resolution}),
+        )
+        .await;
+    assert_eq!(retry["isError"], true);
     assert_eq!(c.tool("conflicts", json!({})).await["facts"], json!([]));
-    c.tool("ack", json!({"seq":snapshot["seq"]})).await;
+    for advanced in [true, false] {
+        assert_eq!(
+            c.tool("ack", json!({"seq":snapshot["seq"]})).await["acknowledged"],
+            advanced
+        );
+    }
+    assert_eq!(
+        c.tool("snapshot", json!({})).await["seq"],
+        snapshot["seq"].as_u64().unwrap() + 1
+    );
     drop(c);
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
@@ -96,5 +176,4 @@ async fn main() {
             .unwrap()
             .success()
     );
-    println!("test live_stdio_all_ten_tools ... ok");
 }
