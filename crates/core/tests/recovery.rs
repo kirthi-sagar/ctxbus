@@ -150,3 +150,58 @@ fn schema_checksum_and_future_versions_fail_closed() {
         ));
     }
 }
+
+#[test]
+fn second_segment_rejects_rehashed_epoch_regression() {
+    let (d, mut db, mut root) = fixture();
+    db.advance_epoch(&root, 3).unwrap();
+    root.coordinator_epoch = 3;
+    db.put_fact(&root, fact("x", "one", 0)).unwrap();
+    db.put_fact(&root, fact("x", "two", 1)).unwrap();
+    let first = db.archive(&root, 1).unwrap();
+    let e = db
+        .events_after(&root.peer_id, &room(), 1, 1)
+        .unwrap()
+        .events
+        .remove(0);
+    let hash = event_hash(
+        &first.final_hash,
+        2,
+        2,
+        [
+            "local",
+            "local:A:a",
+            "T0",
+            "fact_upsert",
+            &e.idempotency_key,
+            &json(&e.payload).unwrap(),
+        ],
+    )
+    .unwrap();
+    let conn = raw(&d);
+    conn.execute_batch("DROP TRIGGER immutable_events").unwrap();
+    conn.execute(
+        "UPDATE context_events SET coordinator_epoch=2,event_hash=?1 WHERE seq=2",
+        [&hash],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE cluster_meta SET meta_value=?1 WHERE meta_key='head_hash'",
+        [&hash],
+    )
+    .unwrap();
+    assert!(matches!(db.archive(&root, 2), Err(Error::Integrity(2))));
+    assert_eq!(db.archive_anchor().unwrap().seq, 1);
+}
+
+#[test]
+fn rotation_epoch_can_be_newer_than_both_archived_events() {
+    let (_d, mut db, mut root) = fixture();
+    db.put_fact(&root, fact("x", "one", 0)).unwrap();
+    db.put_fact(&root, fact("x", "two", 1)).unwrap();
+    db.advance_epoch(&root, 3).unwrap();
+    root.coordinator_epoch = 3;
+    db.archive(&root, 1).unwrap();
+    db.archive(&root, 2).unwrap();
+    assert_eq!(db.verify_chain().unwrap().seq, 2);
+}

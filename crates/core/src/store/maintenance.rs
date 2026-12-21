@@ -200,7 +200,16 @@ impl Store {
         if through <= old.seq || through > self.head()? {
             return Err(Error::Invalid("archive range"));
         }
-        self.verify_chain()?;
+        // Rotation can happen after promotion. Use the final archived event,
+        // not the epoch of the operator that ran the previous rotation.
+        let mut prior_epoch = (old.seq == 0).then_some(1);
+        self.walk_verified(|event| {
+            if event.seq == old.seq {
+                prior_epoch = Some(event.coordinator_epoch);
+            }
+            Ok(())
+        })?;
+        let prior_epoch = prior_epoch.ok_or(Error::Integrity(old.seq))?;
         let id = Uuid::now_v7().to_string();
         fs::create_dir_all(&self.archive_dir)?;
         let tmp = self.archive_dir.join(format!("{id}.tmp"));
@@ -210,7 +219,7 @@ impl Store {
         let mut hash = Sha256::new();
         let mut prev = old.hash.clone();
         let mut seq = old.seq + 1;
-        let mut epoch = 1;
+        let mut epoch = prior_epoch;
         {
             let mut stmt = self.db.prepare(
                 "SELECT *
@@ -246,7 +255,7 @@ impl Store {
             file_hash: canonical::hex(&hash.finalize()),
             epoch: auth.coordinator_epoch,
         };
-        verify_segment(&manifest, 1, &mut |_| Ok(()))?;
+        verify_segment(&manifest, prior_epoch, &mut |_| Ok(()))?;
         fs::rename(&manifest.path, &path)?;
         manifest.path = path;
         #[cfg(unix)]

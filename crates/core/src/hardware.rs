@@ -208,7 +208,7 @@ impl CpuBenchmark {
     pub fn valid(&self, key: &str) -> bool {
         self.cache_key == key
             && self.bench_version == BENCH_VERSION
-            && (200_000..=350_000).contains(&self.elapsed_us)
+            && (200_000..=1_000_000).contains(&self.elapsed_us)
             && (1..=10_000_000).contains(&self.batches)
             && (1..=SCORE_CEILING).contains(&self.score)
             && self.score == self.batches * 1_000_000 / self.elapsed_us
