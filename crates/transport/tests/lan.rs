@@ -204,3 +204,35 @@ async fn signed_hardware_catchup_and_ttl() {
     tokio::time::advance(Duration::from_secs(7)).await;
     assert!(!hub.eligible(&peer.peer));
 }
+
+#[tokio::test]
+async fn joined_room_reads_and_writes_across_fallback() {
+    use ctxbus_core::store::RoomRequest as R;
+    let (_d, hub) = setup();
+    let mut listeners = listen(hub.clone()).await;
+    let mut first = join(&token(&hub, &listeners), id("P1")).await.unwrap();
+    let mut second = join(&token(&hub, &listeners), id("P2")).await.unwrap();
+    let publish = |version| R::Publish {
+        key: "shared".into(),
+        value: serde_json::json!(version),
+        version,
+        intent: None,
+        diff_ref: None,
+    };
+    first.room_request(1, publish(0)).await.unwrap();
+    assert_eq!(first.lane(), Lane::Quic);
+    listeners.disable_quic();
+    let snap = second
+        .room_request(1, R::Snapshot { conflicts: false })
+        .await
+        .unwrap();
+    assert_eq!(snap["facts"][0]["version"], 1);
+    assert_eq!(second.lane(), Lane::Https);
+    second.room_request(1, publish(1)).await.unwrap();
+    let page = first
+        .room_request(1, R::Events { after: 1, limit: 8 })
+        .await
+        .unwrap();
+    assert_eq!(page["events"][0]["origin_peer_id"], "P2");
+    assert_eq!(first.lane(), Lane::Https);
+}

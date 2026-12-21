@@ -2,11 +2,72 @@
 
 **ctxbus.tech** helps you stop copy-pasting between terminals and losing context across tabs and machines. Terminals in the same workspace and room share a notebook. Other rooms receive only authorized updates.
 
+## Start with setup
+
+Install the native executable from a release or follow the source build below. Put it at a stable location on PATH. In one terminal run
+
+```sh
+ctxbus setup
+```
+
+Choose **local** for one computer, **lan** to host on a reachable private IP, or **join** to enroll with an existing hub. Choose one or more coding CLIs separated by commas and enter the shared room, for example `A:a`. Use the same room in different tools. Choosing a different CLI program does not require changing the room name. Confirm whether to configure MCP and install the skill.
+
+A new hub stays in the foreground without the web console. Keep that terminal open. Setup reuses an existing daemon in the same workspace. Use `ctxbus start` separately first if you want the dashboard. Restart your coding CLI to load the configuration.
+
+In another terminal run
+
+```sh
+ctxbus card
+```
+
+Paste the prompt into an enrolled coding CLI. It includes a shell fallback for clients without MCP. The default card shares the room name and hub address. It contains no credentials. Check those details before sharing them.
+
+## Connect another CLI
+
+```sh
+ctxbus connect codex --room A:a --dry-run
+ctxbus connect codex --room A:a
+ctxbus connect claude --room A:a
+ctxbus connect gemini --room A:a
+ctxbus connect opencode --room A:a
+```
+
+Pick only the tools you use. Each local connection registers an Auto peer. Joined connections reuse the selected remote identity. The MCP entry pins the executable, data directory, workspace and peer, so later registrations do not switch a configured client. Dry runs preview paths without creating files.
+
+| CLI | User configuration | Skill directory |
+|---|---|---|
+| [Codex](https://developers.openai.com/codex/mcp/) | `$CODEX_HOME/config.toml` or `~/.codex/config.toml` | `~/.agents/skills/ctxbus` |
+| [Claude Code](https://code.claude.com/docs/en/mcp) | `~/.claude.json` | `~/.claude/skills/ctxbus` |
+| [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) | `~/.gemini/settings.json` | `~/.gemini/skills/ctxbus` |
+| [OpenCode](https://opencode.ai/docs/mcp-servers/) | `~/.config/opencode/opencode.json` | `~/.config/opencode/skills/ctxbus` |
+
+OpenCode respects XDG_CONFIG_HOME. Close config editors before installing. Existing JSON settings are merged and reformatted. Codex receives an appended TOML table. Changed configurations get a sibling backup with a unique .bak suffix. Conflicting ctxbus entries, edited skills and symlinks are refused. Merge JSONC or unusual TOML manually. A multi-client setup writes one client at a time. If a later installation fails, earlier installations remain in place.
+
+## Connect another computer
+
+Start a hub with a concrete private address on the host. The dashboard stays on loopback by default. Allow the chosen hub port over UDP and TCP between the machines.
+
+```sh
+ctxbus start --lan 192.168.1.10:8788 --room A:a --invite
+```
+
+You can also run `ctxbus card --invite` on a host with a selected local peer. Send the private join command separately from the public prompt. Each invite works once for five minutes in its assigned workspace and room. Prefer the hidden token prompt in `ctxbus setup` on shared machines since command arguments can appear in history. After running the join command on the other computer, use
+
+```sh
+ctxbus connect gemini
+ctxbus status
+ctxbus peers
+ctxbus watch --once
+ctxbus send --to A:a --intent review "Please review the changes"
+```
+
+Joined peers use the authenticated hub for all ten MCP tools, sends, peer lists, changes, conflict inspection and CAS resolution, watch and status. Remote watch prints a room snapshot and recent history, then streams new events until Ctrl-C. The remote status and peer views omit operator diagnostics. Direct room views are limited to the enrolled room. Sends, subscriptions and receipts require the corresponding permissions. Use `--workspace NAME` throughout for a non-default workspace. Remote enrollment does not create a replica.
+
 The six workspace members provide the core store, [transport](crates/transport/README.md), [coordinator](crates/coordinator/README.md), [adapters](crates/adapters/README.md), console and one executable.
 
 [Apache-2.0](LICENSE) · [Contributor instructions](AGENTS.md) · [Codex evidence](docs/codex-evidence-pack.md)
 
-## Local quickstart
+## Source build and manual setup
 
 Run from the checkout. The default private data root is `$HOME/.ctxbus`. Set `CTXBUS_HOME` to a separate private directory for testing.
 
@@ -14,8 +75,7 @@ Run from the checkout. The default private data root is `$HOME/.ctxbus`. Set `CT
 export CARGO_BUILD_JOBS=3 CARGO_INCREMENTAL=0
 cargo build --release --locked --bin ctxbus
 export PATH="$PWD/target/release:$PATH"
-ctxbus init
-ctxbus start
+ctxbus start  # initializes the workspace on first use
 ```
 
 Open the private operator link printed on stderr. The randomly generated session token stays in the URL fragment until the page stores it for the tab. Protect that link and the terminal logs. The session expires after 12 hours. Restart the daemon for a fresh link. All assets are embedded. The default dashboard listens on 127.0.0.1 port 8787. Use `--no-console` for the headless daemon.
@@ -50,7 +110,7 @@ For a disposable isolation, conflict resolution and failover walkthrough, run `c
 
 The CLI and adapters submit signed envelopes through local IPC or QUIC with HTTPS fallback. Core stores the event log, shared facts and private delivery state in SQLite WAL. The coordinator handles leases, scheduling and embedded replication. The console displays operator state over SSE and submits authenticated POST actions. See the [security model](docs/security.md) and [43-case test matrix](docs/edge-cases.md).
 
-The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 500-message single-sender burst and 1.129 ms median fact commit time on a 4-vCPU VM. The operator verified **199 passed, 0 failed, 0 ignored** on instabox-gfg (4 AMD EPYC vCPUs, 8 GiB RAM).
+The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 500-message single-sender burst and 1.129 ms median fact commit time on a 4-vCPU VM. For v0.1, the operator verified **199 passed, 0 failed, 0 ignored** on instabox-gfg (4 AMD EPYC vCPUs, 8 GiB RAM).
 
 | Live profile | Result |
 |---|---|
@@ -68,7 +128,7 @@ The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 5
 
 ## LAN and recovery
 
-Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token "$TOKEN" --room A:a`. The joined profile sends to the pinned server. The local MCP and operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
+Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token "$TOKEN" --room A:a`. The joined profile uses the pinned server. Operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
 
 Standby and voter enrollment records the requested role. M3 replication still runs within one process, uses sparse database images and has no cross-host Raft RPC. Enrollment does not start replication. Run `ctxbus demo` to exercise local isolation, CAS and actual embedded three-voter failover on disposable data. Dashboard telemetry reflects the attached writer. A standalone server reports no standby or witness.
 
@@ -83,6 +143,10 @@ sqlite3 -readonly "$db" 'SELECT room_id,head_seq FROM rooms ORDER BY room_id;'
 sqlite3 -readonly "$db" 'SELECT seq,room_id,event_kind,coordinator_epoch FROM context_events ORDER BY seq DESC LIMIT 20;'
 sqlite3 -readonly "$db" 'SELECT target_room_id,state,count(*) FROM inbox_messages GROUP BY target_room_id,state;'
 ```
+
+## Release archives
+
+The [release workflow](.github/workflows/release.yml) packages the native runner architecture on Linux, macOS and Windows. A v-prefixed version tag or a manual dispatch with an existing version tag triggers the build. Download the matching archive and SHA256SUMS from the same GitHub release. Compare the digest before extracting. On Linux use `sha256sum ARCHIVE`, on macOS use `shasum -a 256 ARCHIVE`, and on Windows use `Get-FileHash ARCHIVE -Algorithm SHA256`.
 
 ## Build and verify
 

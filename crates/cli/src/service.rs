@@ -23,7 +23,13 @@ fn rss(pid: u32) -> Option<u64> {
         .parse()
         .ok()
 }
-pub async fn start(h: &Home, no_console: bool, bind: SocketAddr, lan: SocketAddr) -> Result<()> {
+pub async fn start(
+    h: &Home,
+    no_console: bool,
+    bind: SocketAddr,
+    lan: SocketAddr,
+    invite: Option<(RoomId, bool)>,
+) -> Result<()> {
     let _guard = h.lock("daemon.lock")?;
     h.init()?;
     let board = h.board()?;
@@ -61,6 +67,9 @@ pub async fn start(h: &Home, no_console: bool, bind: SocketAddr, lan: SocketAddr
         eprintln!("Private operator link {url}/#{}", s.token());
         Some((listener, s.router(), Arc::new(h.ca()?)))
     };
+    if let Some((room, issue)) = invite {
+        onboarding::show(h, addr, &room, issue)?;
+    }
     let dashboard = async move {
         match web {
             Some((l, app, ca)) => transport::serve_dashboard(l, app, ca).await,

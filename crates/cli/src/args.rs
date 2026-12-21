@@ -18,6 +18,22 @@ pub struct Options {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// Walk through a local hub, LAN hub or remote connection.
+    Setup,
+    /// Register this CLI and install its MCP configuration and skill.
+    Connect {
+        #[arg(value_parser=["codex","claude","gemini","opencode"])]
+        target: String,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Print connection instructions without credentials unless requested.
+    Card {
+        #[arg(long)]
+        invite: bool,
+    },
     /// Initialize this workspace and private CA.
     Init,
     /// Run embedded IPC, QUIC/HTTPS and the operator dashboard.
@@ -28,6 +44,11 @@ pub enum Command {
         bind: SocketAddr,
         #[arg(long, default_value = "127.0.0.1:8788")]
         lan: SocketAddr,
+        /// Print a single-use room invite for five minutes.
+        #[arg(long)]
+        invite: bool,
+        #[arg(long, default_value = "A:a")]
+        room: String,
     },
     /// Mint an enrollment credential.
     Token {
@@ -96,6 +117,9 @@ pub enum Command {
     },
     /// Interactive terminal swimlanes.
     Watch {
+        /// Print one remote sample and exit.
+        #[arg(long)]
+        once: bool,
         #[arg(long)]
         room: Option<String>,
     },
@@ -120,6 +144,8 @@ pub enum TokenAction {
         ttl: String,
         #[arg(long)]
         address: Option<SocketAddr>,
+        #[arg(long, default_value = "A:a")]
+        room: String,
     },
 }
 #[derive(Args)]

@@ -41,14 +41,28 @@ impl Hub {
         self.ca.revoke(cert)
     }
     pub fn token(&self, address: SocketAddr, role: EnrollmentRole, ttl_ms: i64) -> Result<Token> {
+        self.scoped_token(address, role, ttl_ms, None)
+    }
+    pub fn scoped_token(
+        &self,
+        address: SocketAddr,
+        role: EnrollmentRole,
+        ttl_ms: i64,
+        room: Option<&RoomId>,
+    ) -> Result<Token> {
         let mut db = self.db.lock().map_err(|_| Failure::Offline)?;
         let auth = CommitAuthority {
             peer_id: self.operator.clone(),
             now_ms: now(),
             coordinator_epoch: db.epoch()?,
         };
-        let secret =
-            db.issue_enrollment_token(&auth, role, &Sha256::digest(&self.ca.root).into(), ttl_ms)?;
+        let secret = db.issue_scoped_token(
+            &auth,
+            role,
+            &Sha256::digest(&self.ca.root).into(),
+            ttl_ms,
+            room,
+        )?;
         Ok(Token {
             address,
             workspace: db.workspace().clone(),
@@ -140,12 +154,23 @@ impl Hub {
             let cert = cert.as_ref().ok_or(Failure::Auth)?;
             self.ca.check_leaf(cert, &b.key)?;
         }
-        if matches!(&b.op, Op::Beat(_) | Op::Send(_) | Op::Poll { .. })
-            && db.enrollment_role(&b.peer)? != EnrollmentRole::Peer
+        if matches!(
+            &b.op,
+            Op::Room { .. } | Op::Beat(_) | Op::Send(_) | Op::Poll { .. }
+        ) && db.enrollment_role(&b.peer)? != EnrollmentRole::Peer
         {
             return Err(Failure::Auth);
         }
         match b.op {
+            Op::Room {
+                epoch: expected,
+                request,
+            } => {
+                if expected != epoch {
+                    return Err(Failure::Auth);
+                }
+                Ok(Reply::Room(db.room_request(&auth, *request)?))
+            }
             Op::Profile => Ok(Reply::Profile {
                 epoch,
                 role: db.enrollment_role(&b.peer)?,
@@ -249,6 +274,9 @@ impl Hub {
             match decode(&data).and_then(|r| self.handle(remote, r)) {
                 Ok(reply) => reply,
                 Err(Failure::Auth | Failure::Store(ctxbus_core::Error::Denied)) => Reply::Denied,
+                Err(Failure::Store(
+                    ctxbus_core::Error::Conflict | ctxbus_core::Error::StaleVersion,
+                )) => Reply::Conflict,
                 Err(_) => Reply::Rejected,
             }
         })

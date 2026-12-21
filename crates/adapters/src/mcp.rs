@@ -1,18 +1,25 @@
 use super::{
-    Deserialize, Error, FactKey, FactStatus, Failure, Fault, Handoff, Result as BusResult,
-    Serialize, TaintLevel, Terminal, Value, canonical, json, store,
+    Deserialize, Error, FactKey, Failure, Fault, Handoff, Result as BusResult, Serialize,
+    TaintLevel, Terminal, Value, canonical, json, store,
 };
 use crate::context::render;
-use ctxbus_core::conflict::Resolution;
+use ctxbus_core::{
+    AccessTier, DeliveryMode, EnrollmentRole, RoomId, acl::Principal, store::RoomRequest as R,
+};
+use ctxbus_transport::{Identity, Session};
 use rmcp::{
     ServiceExt, handler::server::wrapper::Parameters, schemars::JsonSchema, tool, tool_router,
 };
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 type Output = std::result::Result<String, String>;
 fn output<T: Serialize>(v: BusResult<T>) -> Output {
     v.and_then(|x| Ok(canonical::json(&x)?))
         .map_err(|e| match e {
-            Failure::Core(e) | Failure::Coordinator(Fault::Storage(e)) => match e {
+            Failure::Core(e)
+            | Failure::Transport(ctxbus_transport::Failure::Store(e))
+            | Failure::Coordinator(Fault::Storage(e)) => match e {
                 Error::Denied | Error::Missing => "access denied or unavailable".into(),
                 Error::Conflict | Error::StaleVersion => {
                     "conflict or stale version, refresh before retrying".into()
@@ -81,11 +88,84 @@ struct Ack {
 }
 
 #[derive(Clone)]
-pub struct Server(Terminal);
+pub struct Server(Backend);
+#[derive(Clone)]
+enum Backend {
+    Local(Terminal),
+    Remote {
+        session: Arc<Mutex<Session>>,
+        identity: Arc<Identity>,
+        actor: Principal,
+        epoch: u64,
+    },
+}
+fn protected(v: &Value) -> BusResult<Value> {
+    Ok(render(v, serde_json::from_value(v["taint_level"].clone())?))
+}
+
 impl Server {
     pub fn new(t: Terminal) -> BusResult<Self> {
         t.automatic()?;
-        Ok(Self(t))
+        Ok(Self(Backend::Local(t)))
+    }
+    pub async fn remote(
+        mut session: Session,
+        identity: Arc<Identity>,
+        room: RoomId,
+    ) -> BusResult<Self> {
+        let (epoch, role) = session.profile().await?;
+        if role != EnrollmentRole::Peer {
+            return Err(Error::Denied.into());
+        }
+        let status = session
+            .room_request(epoch, R::Status { state: None })
+            .await?;
+        if status["room"] != room.canonical() || status["peer_id"] != identity.peer.as_str() {
+            return Err(Error::Denied.into());
+        }
+        let actor = Principal {
+            peer_id: identity.peer.clone(),
+            room,
+            tier: AccessTier::Member,
+            mode: DeliveryMode::Auto,
+        };
+        Ok(Self(Backend::Remote {
+            session: Arc::new(Mutex::new(session)),
+            identity,
+            actor,
+            epoch,
+        }))
+    }
+    async fn request(&self, r: R) -> BusResult<Value> {
+        match &self.0 {
+            Backend::Local(t) => t.run(move |db, a, _| db.room_request(a, r)).await,
+            Backend::Remote { session, epoch, .. } => {
+                Ok(session.lock().await.room_request(*epoch, r).await?)
+            }
+        }
+    }
+    async fn send(&self, h: Handoff) -> BusResult<Value> {
+        let kind = crate::EventKind::UserInput;
+        let (e, mut receipt) = match &self.0 {
+            Backend::Local(t) => {
+                let e = t.envelope(h, kind)?;
+                let v = json!(t.commit(e.clone()).await?);
+                (e, v)
+            }
+            Backend::Remote {
+                session,
+                identity,
+                actor,
+                epoch,
+            } => {
+                let e = Terminal::signed(actor, identity, *epoch, h, kind)?;
+                let v = json!(session.lock().await.send(&e).await?);
+                (e, v)
+            }
+        };
+        receipt["message_id"] = json!(e.message_id);
+        receipt["correlation_id"] = json!(e.correlation_id);
+        Ok(receipt)
     }
     pub async fn stdio(self) -> BusResult<()> {
         tracing::debug!("starting ctxbus MCP stdio service");
@@ -101,18 +181,14 @@ impl Server {
     }
     async fn facts(&self, conflicts: bool) -> Output {
         output(
-            self.0
-                .run(move |db, a, p| {
-                    let snap = db.snapshot(&a.peer_id, &p.room)?;
-                    let entries = snap
-                        .facts
-                        .values()
-                        .filter(|v| !conflicts || v.status == FactStatus::Conflicted)
-                        .map(|v| render(v.as_ref(), v.taint_level))
-                        .collect::<Vec<_>>();
-                    Ok(json!({"room_id":p.room,"seq":snap.seq,"facts":entries}))
-                })
-                .await,
+            async {
+                let mut v = self.request(R::Snapshot { conflicts }).await?;
+                for entry in v["facts"].as_array_mut().ok_or(Error::Invalid("facts"))? {
+                    *entry = protected(entry)?;
+                }
+                Ok(v)
+            }
+            .await,
         )
     }
 }
@@ -145,11 +221,7 @@ impl Server {
     async fn ctxbus_send(&self, Parameters(x): Parameters<SendArgs>) -> Output {
         let result = async {
             let handoff: Handoff = serde_json::from_value(serde_json::to_value(x)?)?;
-            let e = self.0.envelope(handoff, crate::EventKind::UserInput)?;
-            let mut receipt = json!(self.0.commit(e.clone()).await?);
-            receipt["message_id"] = json!(e.message_id);
-            receipt["correlation_id"] = json!(e.correlation_id);
-            Ok(receipt)
+            self.send(handoff).await
         }
         .await;
         output(result)
@@ -158,54 +230,63 @@ impl Server {
     #[tool]
     async fn ctxbus_publish(&self, Parameters(x): Parameters<Publish>) -> Output {
         output(
-            self.0
-                .publish(&x.key, x.value, x.expected_version, x.intent, x.diff_ref)
-                .await,
+            self.request(R::Publish {
+                key: x.key,
+                value: x.value,
+                version: x.expected_version,
+                intent: x.intent,
+                diff_ref: x.diff_ref,
+            })
+            .await,
         )
     }
     /// Read an authorized event page. Optional query checks literal evidence on this page.
     #[tool]
     async fn ctxbus_poll(&self, Parameters(x): Parameters<Poll>) -> Output {
-        let result = self
-            .0
-            .run(move |db, a, p| {
-                let page = db.events_after(
-                    &a.peer_id,
-                    &p.room,
-                    x.after_seq.unwrap_or(0),
-                    x.limit.unwrap_or(100).min(512),
-                )?;
-                let query = x.query.unwrap_or_default().trim().to_lowercase();
-                let entries = page
-                    .events
-                    .iter()
-                    .filter(|e| {
-                        x.correlation_id.as_ref().is_none_or(|id| {
-                            e.correlation_id.as_ref().is_some_and(|c| c.as_str() == id)
-                        })
+        let result = async {
+            let mut page = self
+                .request(R::Events {
+                    after: x.after_seq.unwrap_or(0),
+                    limit: x.limit.unwrap_or(100),
+                })
+                .await?;
+            let events: Vec<store::ContextEvent> = serde_json::from_value(page["events"].take())?;
+            let query = x.query.unwrap_or_default().trim().to_lowercase();
+            let entries = events
+                .iter()
+                .filter(|e| {
+                    x.correlation_id.as_ref().is_none_or(|id| {
+                        e.correlation_id.as_ref().is_some_and(|c| c.as_str() == id)
                     })
-                    .filter_map(|e| recall(e, &query))
-                    .collect::<Vec<_>>();
-                let confidence = if entries.is_empty() {
-                    "no_answer"
-                } else if entries.iter().any(|v| v["confidence"] == "supported") {
-                    "supported"
-                } else {
-                    "related"
-                };
-                Ok(json!({
-                    "through_seq":page.through_seq,
-                    "confidence":confidence,
-                    "entries":entries
-                }))
-            })
-            .await;
+                })
+                .filter_map(|e| recall(e, &query))
+                .collect::<Vec<_>>();
+            let confidence = if entries.is_empty() {
+                "no_answer"
+            } else if entries.iter().any(|v| v["confidence"] == "supported") {
+                "supported"
+            } else {
+                "related"
+            };
+            Ok(json!({
+                "through_seq":page["through_seq"],
+                "confidence":confidence,
+                "entries":entries
+            }))
+        }
+        .await;
         output(result)
     }
     /// List registered non-revoked room peers.
     #[tool]
     async fn ctxbus_peers(&self) -> Output {
-        output(self.0.run(|db, a, _| db.room_peers(&a.peer_id)).await)
+        output(self.request(R::Peers).await.map(|v| {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| p["id"].clone())
+                .collect::<Vec<_>>()
+        }))
     }
     /// Read the authorized room notebook.
     #[tool]
@@ -216,27 +297,29 @@ impl Server {
     #[tool]
     async fn ctxbus_changelog(&self) -> Output {
         output(
-            self.0
-                .run(|db, a, _| {
-                    Ok(db
-                        .pending_changelogs(&a.peer_id, a.now_ms)?
-                        .iter()
-                        .map(|n| render(n, n.taint_level))
-                        .collect::<Vec<_>>())
-                })
-                .await,
+            async {
+                let v = self.request(R::Changes).await?;
+                v.as_array()
+                    .ok_or(Error::Invalid("changes"))?
+                    .iter()
+                    .map(protected)
+                    .collect::<BusResult<Vec<_>>>()
+            }
+            .await,
         )
     }
     /// Subscribe to a permitted key or topic in another room of this workspace.
     #[tool]
     async fn ctxbus_subscribe(&self, Parameters(x): Parameters<Subscribe>) -> Output {
         output(
-            self.0
-                .run(move |db, a, _| {
-                    db.subscribe(a, &x.source_room.parse()?, &x.pattern)?;
-                    Ok(true)
+            async {
+                self.request(R::Subscribe {
+                    source: x.source_room.parse()?,
+                    pattern: x.pattern,
                 })
-                .await,
+                .await
+            }
+            .await,
         )
     }
     /// List unresolved facts with every sibling ID.
@@ -248,36 +331,36 @@ impl Server {
     #[tool]
     async fn ctxbus_resolve(&self, Parameters(x): Parameters<Resolve>) -> Output {
         output(
-            self.0
-                .run(move |db, a, p| {
-                    let ids = serde_json::from_value(json!(x.expected_conflict_ids))?;
-                    let keep = serde_json::from_value(json!(x.keep_id))?;
-                    let row = db.resolve_conflict(
-                        a,
-                        &p.room,
-                        &FactKey::new(&x.key)?,
-                        &ids,
-                        Resolution::Keep(keep),
-                    )?;
-                    Ok(render(&row, row.taint_level))
-                })
-                .await,
+            async {
+                let v = self
+                    .request(R::Resolve {
+                        key: FactKey::new(&x.key)?,
+                        expected: serde_json::from_value(json!(x.expected_conflict_ids))?,
+                        keep: serde_json::from_value(json!(x.keep_id))?,
+                    })
+                    .await?;
+                protected(&v)
+            }
+            .await,
         )
     }
     /// Acknowledge durable room progress or a cross-room fact receipt with source_room and key.
     #[tool]
     async fn ctxbus_ack(&self, Parameters(x): Parameters<Ack>) -> Output {
         output(
-            self.0
-                .run(move |db, a, p| match (x.source_room, x.key) {
-                    (None, None) => db.advance_cursor(a, &p.room, x.seq),
-                    (Some(room), Some(key)) => {
-                        db.record_receipt(a, &room.parse()?, &FactKey::new(&key)?, x.seq)?;
-                        Ok(true)
-                    }
-                    _ => Err(Error::Invalid("receipt")),
+            async {
+                let receipt = match (x.source_room, x.key) {
+                    (None, None) => None,
+                    (Some(r), Some(k)) => Some((r.parse()?, FactKey::new(&k)?)),
+                    _ => return Err(Error::Invalid("receipt").into()),
+                };
+                self.request(R::Ack {
+                    seq: x.seq,
+                    receipt,
                 })
-                .await,
+                .await
+            }
+            .await,
         )
     }
 }

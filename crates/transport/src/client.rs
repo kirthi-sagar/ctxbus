@@ -286,6 +286,7 @@ impl Session {
         };
         match result {
             Reply::Denied => Err(Failure::Auth),
+            Reply::Conflict => Err(Failure::Store(ctxbus_core::Error::Conflict)),
             Reply::Rejected => Err(Failure::Protocol),
             r => Ok(r),
         }
@@ -412,6 +413,24 @@ impl Session {
     pub async fn profile(&mut self) -> Result<(u64, EnrollmentRole)> {
         match self.call(Op::Profile).await? {
             Reply::Profile { epoch, role } => Ok((epoch, role)),
+            _ => Err(Failure::Protocol),
+        }
+    }
+}
+impl Session {
+    pub async fn room_request(
+        &mut self,
+        epoch: u64,
+        request: store::RoomRequest,
+    ) -> Result<serde_json::Value> {
+        match self
+            .call(Op::Room {
+                epoch,
+                request: Box::new(request),
+            })
+            .await?
+        {
+            Reply::Room(value) => Ok(value),
             _ => Err(Failure::Protocol),
         }
     }

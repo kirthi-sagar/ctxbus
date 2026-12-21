@@ -103,6 +103,10 @@ pub struct HeartbeatAck {
 }
 #[derive(Serialize, Deserialize)]
 enum Op {
+    Room {
+        epoch: u64,
+        request: Box<store::RoomRequest>,
+    },
     Profile,
     Join {
         token: String,
@@ -153,9 +157,11 @@ impl Update {
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Room(serde_json::Value),
     Profile { epoch: u64, role: EnrollmentRole },
     Denied,
     Rejected,
+    Conflict,
     Leaf(Vec<u8>),
     Ack(DeliveryAck),
     Page(Vec<Update>),
@@ -179,6 +185,118 @@ mod tests {
         };
         let signature = id.sign(&encode(&body).unwrap());
         encode(&Request { body, signature }).unwrap()
+    }
+    #[tokio::test]
+    async fn signed_room_actions_enforce_scope_epoch_visibility_and_revocation() {
+        use store::RoomRequest as R;
+        let (dir, mut db, admin) = fixture();
+        fixtures::join(&mut db, &admin, "hidden", "A:d");
+        let mut private = fixtures::fact("private", "operator-only", 0);
+        private.visibility_tier = Some(AccessTier::Admin);
+        db.put_fact(&admin, private).unwrap();
+        let hub = Hub::new(
+            db,
+            Authority::open(&dir.path().join("ca")).unwrap(),
+            admin.peer_id.clone(),
+        );
+        let token = hub
+            .scoped_token(
+                "127.0.0.1:8788".parse().unwrap(),
+                EnrollmentRole::Peer,
+                60000,
+                Some(&room()),
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+        let id = Identity::generate(PeerId::new("remote").unwrap()).unwrap();
+        let enroll = |room| {
+            let mut hw = hardware();
+            hw.cpu_bench_verified = false;
+            hw.cpu_score = 0;
+            hub.clone().dispatch(
+                Remote::Network(None),
+                frame(
+                    &id,
+                    Op::Join {
+                        token: token.clone(),
+                        room,
+                        device: DeviceId::fresh(),
+                        mode: DeliveryMode::Auto,
+                        hardware: hw,
+                    },
+                ),
+            )
+        };
+        assert!(matches!(
+            enroll("A:d".parse().unwrap()).await,
+            Reply::Denied
+        ));
+        let Reply::Leaf(cert) = enroll(room()).await else {
+            panic!("enrollment failed")
+        };
+        assert!(matches!(enroll(room()).await, Reply::Denied));
+        let call = |epoch, request| {
+            hub.clone().dispatch(
+                Remote::Network(Some(cert.clone())),
+                frame(
+                    &id,
+                    Op::Room {
+                        epoch,
+                        request: Box::new(request),
+                    },
+                ),
+            )
+        };
+        assert!(matches!(call(2, R::Peers).await, Reply::Denied));
+        let Reply::Room(peers) = call(1, R::Peers).await else {
+            panic!("peers")
+        };
+        assert_eq!(peers.as_array().unwrap().len(), 2);
+        assert!(!peers.to_string().contains("hidden"));
+        for source in ["A:d", "other:A:a"] {
+            assert!(matches!(
+                call(
+                    1,
+                    R::Subscribe {
+                        source: source.parse().unwrap(),
+                        pattern: "api.*".into()
+                    }
+                )
+                .await,
+                Reply::Denied | Reply::Rejected
+            ));
+        }
+        let publish = || R::Publish {
+            key: "api".into(),
+            value: serde_json::json!("ready"),
+            version: 0,
+            intent: None,
+            diff_ref: None,
+        };
+        assert!(matches!(call(1, publish()).await, Reply::Room(_)));
+        assert!(matches!(call(1, publish()).await, Reply::Conflict));
+        for req in [
+            R::Snapshot { conflicts: false },
+            R::Events {
+                after: 0,
+                limit: 10,
+            },
+        ] {
+            let Reply::Room(data) = call(1, req).await else {
+                panic!("read")
+            };
+            assert!(!data.to_string().contains("operator-only"));
+            assert!(data.to_string().contains("ready"));
+        }
+        let mut db = fixtures::reopen(&dir);
+        assert!(
+            db.fact(&admin.peer_id, &room(), &FactKey::new("api").unwrap())
+                .unwrap()
+                .is_some()
+        );
+        db.revoke_room_access(&admin, &id.peer, &room()).unwrap();
+        assert!(matches!(call(1, R::Peers).await, Reply::Denied));
     }
     #[tokio::test]
     async fn authenticated_dispatch_replay_and_snapshot() {

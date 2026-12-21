@@ -100,7 +100,15 @@ impl Terminal {
             .await?)
     }
     fn envelope(&self, h: Handoff, kind: EventKind) -> Result<Envelope> {
-        let p = &self.actor;
+        Self::signed(&self.actor, &self.identity, self.writer.epoch(), h, kind)
+    }
+    fn signed(
+        p: &Principal,
+        identity: &Identity,
+        epoch: u64,
+        h: Handoff,
+        kind: EventKind,
+    ) -> Result<Envelope> {
         let id = h.message_id.unwrap_or_else(MessageId::fresh);
         let mut e = Envelope {
             envelope_version: "2.0".into(),
@@ -125,7 +133,7 @@ impl Terminal {
             hop_count: 0,
             max_hops: 6,
             observed_seq: h.observed_seq.unwrap_or(0),
-            coordinator_epoch: self.writer.epoch(),
+            coordinator_epoch: epoch,
             fencing_token: None,
             affected_paths: vec![],
             external_ref: h.external_ref,
@@ -138,7 +146,7 @@ impl Terminal {
             },
             signature: String::new(),
         };
-        self.identity.sign_envelope(&mut e)?;
+        identity.sign_envelope(&mut e)?;
         Ok(e)
     }
     async fn commit(&self, e: Envelope) -> Result<CommitOutcome> {

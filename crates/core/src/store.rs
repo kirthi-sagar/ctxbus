@@ -1,4 +1,6 @@
 //! One synchronous writer per local workspace. No transaction spans external I/O.
+mod room;
+pub use room::RoomRequest;
 mod blackboard;
 mod events;
 mod maintenance;

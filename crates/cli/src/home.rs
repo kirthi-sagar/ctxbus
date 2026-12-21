@@ -40,6 +40,12 @@ pub fn private_write(path: &Path, data: &[u8]) -> Result<()> {
 }
 impl Home {
     pub fn new(ws: WorkspaceId) -> Result<Self> {
+        let h = Self::paths(ws)?;
+        transport::local::private_dir(h.dir.parent().ok_or("invalid home")?)?;
+        transport::local::private_dir(&h.dir)?;
+        Ok(h)
+    }
+    pub fn paths(ws: WorkspaceId) -> Result<Self> {
         let base = if let Some(d) = std::env::var_os("CTXBUS_HOME") {
             PathBuf::from(d)
         } else {
@@ -50,9 +56,9 @@ impl Home {
             )
             .join(".ctxbus")
         };
-        transport::local::private_dir(&base)?;
+
         let dir = base.join(ws.as_str());
-        transport::local::private_dir(&dir)?;
+
         Ok(Self { dir, ws })
     }
     pub fn path(&self) -> PathBuf {

@@ -159,6 +159,19 @@ impl Store {
         ca: &Hash256,
         ttl_ms: i64,
     ) -> Result<EnrollmentSecret> {
+        self.issue_scoped_token(auth, role, ca, ttl_ms, None)
+    }
+    pub fn issue_scoped_token(
+        &mut self,
+        auth: &CommitAuthority,
+        role: EnrollmentRole,
+        ca: &Hash256,
+        ttl_ms: i64,
+        room: Option<&RoomId>,
+    ) -> Result<EnrollmentSecret> {
+        if room.is_some_and(|r| r.workspace() != self.workspace()) {
+            return Err(Error::Denied);
+        }
         if !(1..=600_000).contains(&ttl_ms) {
             return Err(Error::Invalid("token lifetime"));
         }
@@ -184,6 +197,14 @@ impl Store {
                     fp
                 ],
             )?;
+            if let Some(room) = room {
+                set_meta(
+                    tx,
+                    &format!("invite:{}", canonical::digest(secret)),
+                    room.canonical(),
+                    auth.now_ms,
+                )?;
+            }
             Ok(EnrollmentSecret(secret))
         })
     }
@@ -204,6 +225,20 @@ impl Store {
                 return Err(Error::Denied);
             }
             let hash = canonical::digest(secret.0);
+            let scope = format!("invite:{hash}");
+            let bound: Option<String> = tx
+                .query_row(
+                    "SELECT meta_value FROM cluster_meta WHERE meta_key=?1",
+                    [&scope],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(name) = bound {
+                if name != reg.room.canonical() {
+                    return Err(Error::Denied);
+                }
+                tx.execute("DELETE FROM cluster_meta WHERE meta_key=?1", [scope])?;
+            }
             let role: String = tx
                 .query_row(
                     "SELECT role

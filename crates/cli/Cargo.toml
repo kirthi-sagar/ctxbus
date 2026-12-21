@@ -10,6 +10,7 @@ name = "ctxbus"
 path = "src/main.rs"
 
 [dependencies]
+crossterm = "0.29.0"
 clap = { version = "4.6", features = ["derive"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
 ctxbus-adapters = { package = "adapters", path = "../adapters" }

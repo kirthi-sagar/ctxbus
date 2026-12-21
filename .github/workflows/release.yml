@@ -1,0 +1,75 @@
+name: Release ctxbus
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing v* tag to build
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "3"
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Validate release tag
+        shell: bash
+        run: '[[ "$TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - run: cargo build --release --locked --bin ctxbus
+      - name: Package native executable
+        shell: bash
+        run: |
+          triple=$(rustc -vV | sed -n 's/^host: //p')
+          name="ctxbus-$TAG-$triple"
+          mkdir "$name" dist
+          cp LICENSE README.md "$name/"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp target/release/ctxbus.exe "$name/"
+            7z a -tzip "dist/$name.zip" "$name"
+          else
+            cp target/release/ctxbus "$name/"
+            tar -czf "dist/$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Attach archives and SHA-256 manifest
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.tar.gz *.zip SHA256SUMS --clobber
+          else
+            gh release create "$TAG" --verify-tag --title "ctxbus $TAG" --generate-notes *.tar.gz *.zip SHA256SUMS
+          fi

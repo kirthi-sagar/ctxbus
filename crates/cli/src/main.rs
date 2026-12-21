@@ -1,6 +1,8 @@
 mod args;
 mod demo;
 mod home;
+mod onboarding;
+mod remote;
 mod service;
 use args::{Command, Options, TokenAction};
 use clap::Parser;
@@ -41,9 +43,39 @@ fn print(v: Value) -> Result<()> {
     Ok(())
 }
 async fn run(o: Options) -> Result<()> {
-    let h = Home::new(WorkspaceId::new(&o.workspace)?)?;
+    let ws = WorkspaceId::new(&o.workspace)?;
+    if let Command::Connect {
+        target,
+        room,
+        dry_run: true,
+    } = &o.command
+    {
+        return onboarding::connect(&Home::paths(ws)?, target, room.as_deref(), o.as_peer, true);
+    }
+    let h = Home::new(ws)?;
+    if matches!(
+        o.command,
+        Command::Mcp
+            | Command::Watch { .. }
+            | Command::Status { .. }
+            | Command::Changelog { .. }
+            | Command::Conflicts { .. }
+            | Command::Peers { .. }
+    ) {
+        let id = h.selected(o.as_peer.clone())?;
+        if let Some((session, room)) = remote::open(&h, &id)? {
+            return remote::run(&h, id, session, room, o.command).await;
+        }
+    }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
+        Command::Setup => onboarding::setup(&h).await,
+        Command::Connect {
+            target,
+            room,
+            dry_run,
+        } => onboarding::connect(&h, &target, room.as_deref(), o.as_peer, dry_run),
+        Command::Card { invite } => onboarding::card(&h, o.as_peer, invite),
         Command::Init => {
             h.init()?;
             print(json!({"database":h.path(),"workspace":h.ws}))
@@ -52,9 +84,29 @@ async fn run(o: Options) -> Result<()> {
             no_console,
             bind,
             lan,
-        } => service::start(&h, no_console, bind, lan).await,
+            invite,
+            room,
+        } => {
+            service::start(
+                &h,
+                no_console,
+                bind,
+                lan,
+                invite
+                    .then(|| h.room(&room))
+                    .transpose()?
+                    .map(|r| (r, true)),
+            )
+            .await
+        }
         Command::Token {
-            command: TokenAction::Create { role, ttl, address },
+            command:
+                TokenAction::Create {
+                    role,
+                    ttl,
+                    address,
+                    room,
+                },
         } => {
             let ttl = ttl
                 .strip_suffix('m')
@@ -70,8 +122,13 @@ async fn run(o: Options) -> Result<()> {
             let hub = transport::Hub::new(h.db()?, h.ca()?, root());
             println!(
                 "{}",
-                hub.token(address.unwrap_or(h.address()?), role.parse()?, ttl)?
-                    .encode()?
+                hub.scoped_token(
+                    address.unwrap_or(h.address()?),
+                    role.parse()?,
+                    ttl,
+                    Some(&h.room(&room)?)
+                )?
+                .encode()?
             );
             Ok(())
         }
@@ -213,7 +270,25 @@ async fn run(o: Options) -> Result<()> {
                 )
             }
         }
-        Command::Watch { room } => ctxbus_console::tui::watch(h.board()?, scope(room)?).await,
+        Command::Watch { once: true, room } => {
+            use corebus::store::RoomRequest as R;
+            let id = h.selected(o.as_peer)?;
+            let mut db = h.db()?;
+            let p = db.registered_peer(&id.peer, &id.public())?;
+            if scope(room)?.is_some_and(|r| r != p.room) {
+                return Err("select the enrolled room".into());
+            }
+            let a = CommitAuthority {
+                peer_id: id.peer.clone(),
+                ..auth(&db)?
+            };
+            print(
+                json!({"snapshot":db.room_request(&a,R::Snapshot{conflicts:false})?,"status":db.room_request(&a,R::Status{state:None})?,"peers":db.room_request(&a,R::Peers)?,"recent":db.room_request(&a,R::Recent)?}),
+            )
+        }
+        Command::Watch { room, once: false } => {
+            ctxbus_console::tui::watch(h.board()?, scope(room)?).await
+        }
         Command::Mcp => {
             let terminal =
                 ctxbus_adapters::Terminal::attach(h.board()?.0, h.selected(o.as_peer)?).await?;

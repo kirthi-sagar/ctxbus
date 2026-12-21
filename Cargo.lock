@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adapters"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "coordinator",
  "core",
@@ -376,13 +376,14 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adapters",
  "clap",
  "console",
  "coordinator",
  "core",
+ "crossterm",
  "rmcp",
  "rusqlite",
  "serde_json",
@@ -418,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "console"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "coordinator",
@@ -451,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "core",
  "openraft",
@@ -467,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.4",
  "imbl",
@@ -2933,7 +2934,7 @@ dependencies = [
 
 [[package]]
 name = "transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64",
