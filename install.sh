@@ -1,0 +1,65 @@
+#!/bin/sh
+set -eu
+
+fail() { printf 'ctxbus: %s\n' "$*" >&2; exit 1; }
+download() { curl -qfsSL --proto '=https' --proto-redir '=https' -o "$2" "$1"; }
+
+main() {
+    os=$(uname -s)
+    arch=$(uname -m)
+    case "$os/$arch" in
+        Linux/x86_64) target=x86_64-unknown-linux-gnu ;;
+        Darwin/arm64) target=aarch64-apple-darwin ;;
+        *) fail "Unsupported target $os/$arch. Releases support Linux x86_64 and macOS arm64." ;;
+    esac
+
+    base=https://github.com/kirthi-sagar/ctxbus/releases
+    tag=${CTXBUS_VERSION:-}
+    case "$tag" in
+        '') manifest=$base/latest/download/SHA256SUMS ;;
+        *[!0-9A-Za-z._-]*) fail "Invalid CTXBUS_VERSION" ;;
+        v[0-9]*) manifest=$base/download/$tag/SHA256SUMS ;;
+        *) fail "Expected a release tag such as v0.2.1" ;;
+    esac
+
+    tmp=$(mktemp -d)
+    stage=''
+    trap 'rm -rf "$tmp"; if [ -n "$stage" ]; then rm -f "$stage"; fi' 0
+    trap 'exit 1' HUP INT TERM
+    download "$manifest" "$tmp/sums"
+    # Pin the archive URL to the tag in this manifest even if latest changes.
+    suffix="-$target.tar.gz"
+    file=$(awk -v suffix="$suffix" 'NF == 2 && substr($2, length($2)-length(suffix)+1) == suffix {print $2}' "$tmp/sums")
+    version=${file#ctxbus-}
+    version=${version%"$suffix"}
+    case "$version" in
+        *[!0-9A-Za-z._-]*) fail "Invalid or duplicate archive for $target" ;;
+        v[0-9]*) ;;
+        *) fail "No release archive for $target" ;;
+    esac
+    [ "$file" = "ctxbus-${tag:-$version}$suffix" ] || fail "Unexpected archive name"
+    expected=$(awk -v name="$file" '$2 == name {print $1}' "$tmp/sums")
+    download "$base/download/$version/$file" "$tmp/archive"
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest=$(sha256sum < "$tmp/archive")
+    else
+        digest=$(shasum -a 256 < "$tmp/archive")
+    fi
+    [ "${digest%% *}" = "$expected" ] || fail "SHA-256 mismatch for $file"
+
+    bin=${HOME:?}/.local/bin
+    mkdir -p "$bin"
+    [ ! -d "$bin/ctxbus" ] || fail "$bin/ctxbus is a directory"
+    stage=$(mktemp "$bin/.ctxbus.XXXXXXXX")
+    tar -xOzf "$tmp/archive" "${file%.tar.gz}/ctxbus" > "$stage"
+    [ -s "$stage" ] || fail "Missing executable"
+    chmod 755 "$stage"
+    mv -f "$stage" "$bin/ctxbus"
+    stage=''
+    printf 'Installed ctxbus %s at %s/ctxbus\n' "$version" "$bin"
+    case ":${PATH}:" in
+        *:"$bin":*) ;;
+        *) printf '%s\n' 'Add this line to your shell profile and run it now: export PATH="$HOME/.local/bin:$PATH"' ;;
+    esac
+}
+main

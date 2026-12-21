@@ -2,9 +2,27 @@
 
 **ctxbus.tech** helps you stop copy-pasting between terminals and losing context across tabs and machines. Terminals in the same workspace and room share a notebook. Other rooms receive only authorized updates.
 
+## Install
+
+Linux x86_64 (GNU) or macOS arm64, using curl and tar
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kirthi-sagar/ctxbus/main/install.sh | sh
+```
+
+Windows x64, using PowerShell
+
+```powershell
+$f = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).ps1"; try { Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/kirthi-sagar/ctxbus/main/install.ps1 -OutFile $f -ErrorAction Stop; & $f } finally { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue }
+```
+
+The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
+
+To pin a release, run `export CTXBUS_VERSION=v0.2.1` or `$env:CTXBUS_VERSION = 'v0.2.1'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
+
 ## Start with setup
 
-Install the native executable from a release or follow the source build below. Put it at a stable location on PATH. In one terminal run
+In one terminal run
 
 ```sh
 ctxbus setup
