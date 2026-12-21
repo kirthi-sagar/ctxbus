@@ -244,6 +244,7 @@ pub struct Listeners {
     pub address: SocketAddr,
     https: tokio::task::JoinHandle<()>,
     udp: Option<quinn::Endpoint>,
+    accepting: tokio::sync::watch::Sender<bool>,
     hub: Arc<Hub>,
 }
 impl Listeners {
@@ -298,18 +299,20 @@ impl Listeners {
             address,
             https,
             udp: None,
+            accepting: tokio::sync::watch::channel(true).0,
             hub,
         };
         out.enable_quic()?;
         Ok(out)
     }
     pub fn disable_quic(&mut self) {
-        if let Some(ep) = self.udp.take() {
-            ep.close(0u32.into(), b"shutdown")
-        }
+        // Keep ownership of the socket while established connections drain.
+        // Silently drop Initial packets so callers exercise the UDP deadline.
+        self.accepting.send_replace(false);
     }
     pub fn enable_quic(&mut self) -> Result<()> {
         if self.udp.is_some() {
+            self.accepting.send_replace(true);
             return Ok(());
         }
         let config = quinn::crypto::rustls::QuicServerConfig::try_from(self.hub.ca.tls()?)
@@ -319,9 +322,15 @@ impl Listeners {
             self.address,
         )?;
         let listener = ep.clone();
+        let accepting = self.accepting.clone();
         let hub = self.hub.clone();
         tokio::spawn(async move {
             while let Some(incoming) = listener.accept().await {
+                let mut enabled = accepting.subscribe();
+                if !*enabled.borrow_and_update() {
+                    incoming.ignore();
+                    continue;
+                }
                 let hub = hub.clone();
                 tokio::spawn(async move {
                     let Ok(conn) = incoming.await else { return };
@@ -329,7 +338,15 @@ impl Listeners {
                         .peer_identity()
                         .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
                         .and_then(|v| v.first().map(|c| c.to_vec()));
-                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    loop {
+                        let (mut send, mut recv) = tokio::select! {
+                            biased;
+                            _=enabled.changed()=>{
+                                conn.close(0u32.into(),b"lane paused");
+                                break
+                            }
+                            result=conn.accept_bi()=>match result{Ok(pair)=>pair,Err(_)=>break}
+                        };
                         let hub = hub.clone();
                         let remote = Remote::Network(cert.clone());
                         tokio::spawn(async move {
@@ -351,7 +368,9 @@ impl Listeners {
 }
 impl Drop for Listeners {
     fn drop(&mut self) {
-        self.disable_quic();
+        if let Some(ep) = self.udp.take() {
+            ep.close(0u32.into(), b"shutdown");
+        }
         self.https.abort()
     }
 }
