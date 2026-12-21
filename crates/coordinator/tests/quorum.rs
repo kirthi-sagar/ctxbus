@@ -1,12 +1,56 @@
 use ctxbus_coordinator::replication::Quorum;
-use tokio::time::{Duration, sleep};
+use tokio::time::{Duration, Instant, sleep, timeout};
+
+// One election (up to 2.25s), several ReadIndex probes (3s each), promotion
+// and projection writes (6s each), plus catch-up and Windows WAL flushes.
+// These are outer test budgets only. No operation is retried on timeout.
+const RAFT_WAIT: Duration = Duration::from_secs(30);
+const WRITER_WAIT: Duration = Duration::from_secs(60);
+
+async fn phase<T>(name: &str, budget: Duration, work: impl Future<Output = T>) -> T {
+    let start = Instant::now();
+    let result = timeout(budget, work).await;
+    eprintln!("{name}: {:?}", start.elapsed());
+    result.unwrap_or_else(|_| panic!("{name} timed out after {budget:?}"))
+}
+
+async fn wait_writer(
+    live: &mut tokio::sync::watch::Receiver<Option<(u64, ctxbus_coordinator::Writer)>>,
+    name: &str,
+    matches: impl Fn(Option<(u64, u64)>) -> bool,
+) -> Option<(u64, ctxbus_coordinator::Writer)> {
+    let start = Instant::now();
+    let mut last = None;
+    let mut samples = 0;
+    let result = timeout(
+        WRITER_WAIT,
+        live.wait_for(|value| {
+            samples += 1;
+            last = value.as_ref().map(|(node, w)| (*node, w.epoch()));
+            matches(last)
+        }),
+    )
+    .await;
+    eprintln!(
+        "{name}: {:?}, samples={samples}, last (node, epoch)={last:?}",
+        start.elapsed()
+    );
+    result
+        .unwrap_or_else(|_| {
+            panic!("{name} timed out after {WRITER_WAIT:?}, last (node, epoch)={last:?}")
+        })
+        .unwrap_or_else(|_| panic!("{name}: supervisor closed"))
+        .clone()
+}
+
 async fn active(q: &Quorum) -> (u64, u64) {
     // Require fresh majority checks on consecutive probes before
     // using a fixture. Never retry a write or replace a fenced handle.
-    tokio::time::timeout(Duration::from_secs(12), async {
-        let mut previous = None;
+    let mut previous = None;
+    let mut last_error = None;
+    timeout(RAFT_WAIT, async {
         loop {
-            let current = q.active().await.ok();
+            let current = q.active().await.map_err(|e| last_error = Some(e)).ok();
             if let Some(owner) = current
                 && previous == current
             {
@@ -17,7 +61,7 @@ async fn active(q: &Quorum) -> (u64, u64) {
         }
     })
     .await
-    .expect("no stable active data node")
+    .unwrap_or_else(|_| panic!("no stable active data node after {RAFT_WAIT:?}, last owner={previous:?}, last error={last_error:?}"))
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn witness_recovers_a_missed_commit() {
@@ -108,15 +152,20 @@ async fn monitor_promotes_and_recovers_after_full_restart() {
     let q = Arc::new(Quorum::open(dir.path(), 3, None).await.unwrap());
     let stop = tokio_util::sync::CancellationToken::new();
     let mut ready = q.monitor(stop.clone());
-    let (a, e) = tokio::time::timeout(Duration::from_secs(8), async {
+    let (a, e) = timeout(RAFT_WAIT, async {
         ready.wait_for(Option::is_some).await.unwrap().unwrap()
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "initial monitor readiness timed out after {RAFT_WAIT:?}, last owner={:?}",
+            *ready.borrow()
+        )
+    });
     assert_eq!(active(&q).await, (a, e));
     assert_eq!(q.append(a, e, vec![42]).await.unwrap().seq, 1);
     q.stop(a).await.unwrap();
-    let (b, next) = tokio::time::timeout(Duration::from_secs(8), async {
+    let (b, next) = timeout(RAFT_WAIT, async {
         ready
             .wait_for(|x| x.is_some_and(|(node, epoch)| node != a && epoch > e))
             .await
@@ -124,7 +173,7 @@ async fn monitor_promotes_and_recovers_after_full_restart() {
             .unwrap()
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("monitor promotion after stopping node {a} at epoch {e} timed out after {RAFT_WAIT:?}, last owner={:?}", *ready.borrow()));
     stop.cancel();
     for i in 1..=3 {
         if i != a {
@@ -147,6 +196,7 @@ async fn automated_writer_handoff_rejects_minority_dispatch() {
     use ctxbus_coordinator::Writer;
     use ctxbus_core::{PeerId, Priority};
     use std::sync::Arc;
+    let setup = Instant::now();
     let d = tempfile::tempdir().unwrap();
     let q = Arc::new(Quorum::open(d.path(), 3, None).await.unwrap());
     let dirs: Vec<_> = (0..3).map(|_| fixture().0).collect();
@@ -157,33 +207,45 @@ async fn automated_writer_handoff_rejects_minority_dispatch() {
         move |id| Ok(reopen(&dirs[id as usize - 1])),
         stop.clone(),
     );
-    let (a, w) = tokio::time::timeout(Duration::from_secs(12), async {
-        live.wait_for(Option::is_some)
-            .await
-            .unwrap()
-            .clone()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    assert_eq!(active(&q).await, (a, w.epoch()));
-    assert_eq!(w.heartbeat().await.unwrap(), (w.epoch(), 0));
-    w.execute(Priority::P2, |db, a| db.put_fact(a, fact("x", "one", 0)))
+    eprintln!("fixture setup: {:?}", setup.elapsed());
+    let (a, w) = wait_writer(&mut live, "initial writer", |v| v.is_some())
         .await
         .unwrap();
-    q.isolate(a, true).unwrap();
-    let intent = minority_intent();
-    assert!(
-        w.dispatch(intent, |_, _| async { panic!("minority dispatch") })
+    let epoch = w.epoch();
+    eprintln!("initial owner={a}, epoch={epoch}");
+    let probe = Instant::now();
+    assert_eq!(active(&q).await, (a, epoch));
+    eprintln!("stable ownership checks: {:?}", probe.elapsed());
+    assert_eq!(
+        phase("initial heartbeat", RAFT_WAIT, w.heartbeat())
             .await
-            .is_err()
+            .unwrap(),
+        (epoch, 0)
     );
-    let (_, next) = tokio::time::timeout(Duration::from_secs(12), async {
-        live.wait_for(|x| x.as_ref().is_some_and(|(node, _)| *node != a))
-            .await
-            .unwrap()
-            .clone()
-            .unwrap()
+    phase(
+        "replicated fact write",
+        WRITER_WAIT,
+        w.execute(Priority::P2, |db, a| db.put_fact(a, fact("x", "one", 0))),
+    )
+    .await
+    .unwrap();
+    q.isolate(a, true).unwrap();
+    // Dispatch checks active() before recording intent. That probe may itself
+    // drive promotion, so measure it separately from supervisor recovery.
+    let rejected = phase(
+        "isolated dispatch authority check",
+        RAFT_WAIT,
+        w.dispatch(minority_intent(), |_, _| async {
+            panic!("minority dispatch")
+        }),
+    )
+    .await;
+    assert!(
+        matches!(rejected, Err(ctxbus_coordinator::Fault::Fenced)),
+        "unexpected dispatch result: {rejected:?}"
+    );
+    let (_, next) = wait_writer(&mut live, "writer handoff after isolation", |v| {
+        v.is_some_and(|(node, _)| node != a)
     })
     .await
     .unwrap();
@@ -222,7 +284,6 @@ async fn quorum_gap_withdraws_readiness_without_retiring_same_epoch_writer() {
     use ctxbus_coordinator::{Fault, Writer};
     use ctxbus_core::{PeerId, Priority};
     use std::sync::Arc;
-    use tokio::time::timeout;
 
     let d = tempfile::tempdir().unwrap();
     let q = Arc::new(Quorum::open(d.path(), 3, None).await.unwrap());
@@ -234,12 +295,8 @@ async fn quorum_gap_withdraws_readiness_without_retiring_same_epoch_writer() {
         move |id| Ok(reopen(&dirs[id as usize - 1])),
         stop.clone(),
     );
-    let limit = Duration::from_secs(12);
-    let (a, w) = timeout(limit, live.wait_for(Option::is_some))
+    let (a, w) = wait_writer(&mut live, "initial writer before gap", |v| v.is_some())
         .await
-        .unwrap()
-        .unwrap()
-        .clone()
         .unwrap();
     let epoch = w.epoch();
     // No majority can elect a replacement. A cached handle must still fail closed.
@@ -248,12 +305,10 @@ async fn quorum_gap_withdraws_readiness_without_retiring_same_epoch_writer() {
             q.isolate(id, true).unwrap();
         }
     }
-    drop(
-        timeout(limit, live.wait_for(Option::is_none))
-            .await
-            .unwrap()
-            .unwrap(),
-    );
+    wait_writer(&mut live, "withdraw readiness on quorum loss", |v| {
+        v.is_none()
+    })
+    .await;
     assert!(matches!(w.heartbeat().await, Err(Fault::Fenced)));
     assert!(matches!(
         w.execute::<()>(Priority::P0, |_, _| panic!("minority write"))
@@ -270,11 +325,8 @@ async fn quorum_gap_withdraws_readiness_without_retiring_same_epoch_writer() {
     for id in 1..=3 {
         q.isolate(id, false).unwrap();
     }
-    let (owner, recovered) = timeout(limit, live.wait_for(Option::is_some))
+    let (owner, recovered) = wait_writer(&mut live, "same-epoch recovery", |v| v.is_some())
         .await
-        .unwrap()
-        .unwrap()
-        .clone()
         .unwrap();
     assert_eq!((owner, recovered.epoch()), (a, epoch));
     w.execute(Priority::P2, |db, a| {
@@ -284,12 +336,7 @@ async fn quorum_gap_withdraws_readiness_without_retiring_same_epoch_writer() {
     .unwrap();
     assert_eq!(recovered.heartbeat().await.unwrap(), (epoch, 1));
     stop.cancel();
-    drop(
-        timeout(limit, live.wait_for(Option::is_none))
-            .await
-            .unwrap()
-            .unwrap(),
-    );
+    wait_writer(&mut live, "withdraw readiness on shutdown", |v| v.is_none()).await;
     assert!(matches!(w.check(Priority::P0), Err(Fault::Fenced)));
     for id in 1..=3 {
         q.stop(id).await.unwrap();
