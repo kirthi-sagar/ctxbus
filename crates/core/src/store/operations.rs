@@ -733,3 +733,27 @@ impl Store {
         self.transition_delivery(auth, id, DeliveryState::Dispatched)
     }
 }
+
+impl Store {
+    pub fn room_peers(&self, id: &PeerId) -> Result<Vec<PeerId>> {
+        let actor = principal(&self.db, id)?;
+        if !policy(&self.db, &actor, &actor.room)?.capabilities.read {
+            return Err(Error::Denied);
+        }
+        let mut stmt=self.db.prepare("SELECT peer_id FROM peers WHERE room_id=?1 AND workspace_id=?2 AND revoked_at_ms IS NULL ORDER BY peer_id")?;
+        stmt.query_map(
+            params![actor.room.canonical(), actor.room.workspace().as_str()],
+            |r| r.get::<_, String>(0),
+        )?
+        .map(|s| PeerId::new(&s?))
+        .collect()
+    }
+    pub fn auto_reply_allowed(&self, auth: &CommitAuthority, id: MessageId) -> Result<bool> {
+        self.inbox_state(auth, id)?;
+        Ok(self.db.query_row(
+            "SELECT auto_reply_allowed FROM inbox_messages WHERE message_id=?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )?)
+    }
+}

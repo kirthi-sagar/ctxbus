@@ -267,9 +267,23 @@ impl FactMutation {
         })
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_ref: Option<String>,
+}
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Payload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<RoomId>,
     pub text: String,
     #[serde(default)]
     pub facts: Vec<FactMutation>,
@@ -318,6 +332,11 @@ impl Envelope {
         }
         if self.workspace_id != *self.from_room.workspace()
             || !self.to_room.same_workspace(&self.from_room)
+            || self
+                .payload
+                .reply_to
+                .as_ref()
+                .is_some_and(|r| !r.same_workspace(&self.from_room))
             || self
                 .payload
                 .explicit_targets

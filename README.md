@@ -2,7 +2,7 @@
 
 **ctxbus.tech** · A shared-context bus for terminals, rooms and devices.
 
-The workspace contains the M1 core engine, the [M2 transport library](crates/transport/README.md) and the [M3 coordinator](crates/coordinator/README.md). Adapters, the console and the executable belong to later milestones.
+The workspace contains the M1 core engine, the [M2 transport library](crates/transport/README.md), the [M3 coordinator](crates/coordinator/README.md) and [M4 adapters](crates/adapters/README.md). The console and executable belong to later milestones.
 
 ## Build and verify
 
@@ -28,7 +28,7 @@ The lockfile fixes the resolved dependency set. `rusqlite` enables `bundled`, `c
 - `RoomId::parse("A:a")` and `RoomId::parse("local:A:a")` identify the same room. The full identity includes the workspace, CLI and context. Each workspace has its own local database and sequence. A workspace mismatch is rejected even for the operator.
 - `Store::open` checks the migration version and checksum. Bootstrap the first registered admin exactly once. Use authenticated, locally constructed `CommitAuthority` values. Network callers must never choose the authority, clock, effective role or epoch. Host the synchronous store behind one database owner per workspace.
 - `Store::commit` takes a verifier callback over the enrolled public key in lowercase hex, canonical signing bytes and wire signature. The transport library supplies Ed25519 verification. The tests inject a controlled verifier. Parse raw wire bytes with `canonical::parse` before typed deserialization to reject duplicate keys and unsafe numeric values.
-- An incoming message records an immutable event and a queued inbox row. Proposed facts remain proposals. Ordinary arrivals never alter a running message. An authorized control request consumes a persistent sender allowance only on its first successful commit. M3 will perform cooperative checkpoint handling.
+- An incoming message records an immutable event and a queued inbox row. Proposed facts remain proposals. Ordinary arrivals never alter a running message. An authorized control request consumes a persistent sender allowance only on its first successful commit. M3 performs cooperative checkpoint handling.
 - Use `put_fact` for trusted local writes and `publish` to pass provenance and explicit targets. An absent expected version or zero creates a new fact. Updates require its current version. `expire_due` is bounded and skips pinned and conflicted facts. Consumers must schedule expiry and checkpoint maintenance.
 - The notebook is an immutable snapshot shared by room and clearance. Every lookup checks current permissions. Changed keys update a persistent map, so prior snapshots remain valid for active work. A private `SessionScratchpad` records in-flight tool pairs.
 - Route healthy, authenticated, caught-up candidates with `PeerRanker`. Feed `observe` once per heartbeat. Break full rank ties using `PeerBalancer`. `BenchmarkCache::start_once` returns immediately with a worker handle on a cache miss. An unverified score ranks as zero. The benchmark checks consistency and bounds. It cannot establish trust in a remote machine.

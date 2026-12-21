@@ -92,6 +92,7 @@ fn next_edit(
     })
 }
 struct Change<'a> {
+    handoff: Option<HandoffMetadata>,
     before: Option<BlackboardEntry>,
     after: BlackboardEntry,
     targets: &'a [RoomId],
@@ -104,6 +105,7 @@ fn save(
     change: Change<'_>,
 ) -> Result<BlackboardEntry> {
     let Change {
+        handoff,
         before,
         mut after,
         targets,
@@ -152,12 +154,11 @@ fn save(
         EventKind::FactUpsert
     };
     after.updated_by_seq = counter(tx, "head_seq")? + 1;
-    let mut draft = Draft::local(
-        room,
-        kind,
-        after.visibility_tier,
-        object!({"fact":after,"targets":targets}),
-    );
+    let mut data = object!({"fact":after,"targets":targets});
+    if let Some(metadata) = handoff {
+        data["handoff"] = SecretScrubber.scrub_json(&object!(metadata))?;
+    }
+    let mut draft = Draft::local(room, kind, after.visibility_tier, data);
     draft.taint = after.taint_level;
     append(tx, auth, p, draft)?;
     project(tx, &after, auth.coordinator_epoch)?;
@@ -312,6 +313,16 @@ impl Store {
         taint: TaintLevel,
         targets: &[RoomId],
     ) -> Result<BlackboardEntry> {
+        self.publish_handoff(auth, m, taint, targets, None)
+    }
+    pub fn publish_handoff(
+        &mut self,
+        auth: &CommitAuthority,
+        m: FactMutation,
+        taint: TaintLevel,
+        targets: &[RoomId],
+        handoff: Option<HandoffMetadata>,
+    ) -> Result<BlackboardEntry> {
         self.write(auth, |tx, p| {
             let acl = policy(tx, p, &p.room)?;
             let before = load(tx, &p.room, &m.key)?;
@@ -363,6 +374,7 @@ impl Store {
                 auth,
                 p,
                 Change {
+                    handoff,
                     before,
                     after: row,
                     targets,
@@ -501,6 +513,7 @@ impl Store {
                 auth,
                 p,
                 Change {
+                    handoff: None,
                     before,
                     after: row,
                     targets: &[],
@@ -538,6 +551,7 @@ impl Store {
                 auth,
                 p,
                 Change {
+                    handoff: None,
                     before: Some(before),
                     after: row,
                     taint: TaintLevel::Trusted,
@@ -580,6 +594,7 @@ impl Store {
                     auth,
                     p,
                     Change {
+                        handoff: None,
                         before: Some(before),
                         after,
                         taint: TaintLevel::Trusted,

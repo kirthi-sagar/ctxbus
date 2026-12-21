@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const RECEIPT: u8 = 1;
 pub const TOPIC: u8 = 2;
 pub const EXPLICIT: u8 = 4;
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ChangelogEntry {
     pub source_room: RoomId,
     pub key: FactKey,
