@@ -23,5 +23,14 @@ jobs:
       - run: rustup show active-toolchain
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked --no-fail-fast
+      # Keep independent Windows WAL fixtures from starving each other's Raft timers.
+      # This controls libtest only. Each scenario retains all its tasks and voters.
+      - name: Workspace tests
+        if: runner.os != 'Windows'
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Workspace tests (Windows)
+        if: runner.os == 'Windows'
+        env:
+          RUST_TEST_THREADS: "1"
+        run: cargo test --workspace --locked --no-fail-fast
       - run: cargo build --release --locked --bin ctxbus

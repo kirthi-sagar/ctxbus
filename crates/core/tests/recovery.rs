@@ -205,3 +205,15 @@ fn rotation_epoch_can_be_newer_than_both_archived_events() {
     db.archive(&root, 2).unwrap();
     assert_eq!(db.verify_chain().unwrap().seq, 2);
 }
+
+#[test]
+fn free_space_finds_the_database_volume_after_canonicalization() {
+    let (dir, db, _) = fixture();
+    let path = dir.path().join("bus.db").canonicalize().unwrap();
+    assert!(path.is_file());
+    let free = db
+        .free_space()
+        .expect("workspace volume must be discoverable");
+    assert!(free > 0, "test workspace needs writable disk capacity");
+    assert!(reopen(&dir).free_space().unwrap() > 0);
+}

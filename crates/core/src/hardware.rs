@@ -279,18 +279,37 @@ impl BenchmarkCache {
         Ok(BenchmarkStatus::Started(job))
     }
 }
+/// Compare canonical database paths with the deepest matching volume.
+/// On Windows canonicalize() produces a verbatim path, while sysinfo
+/// normally reports drive roots in ordinary DOS syntax.
+pub(crate) fn containing_disk<'a>(
+    disks: &'a sysinfo::Disks,
+    canonical_path: &std::path::Path,
+) -> Option<&'a sysinfo::Disk> {
+    disks
+        .list()
+        .iter()
+        .filter_map(|disk| {
+            let mount = disk.mount_point();
+            #[cfg(windows)]
+            let canonical_mount = mount.canonicalize().ok()?;
+            #[cfg(windows)]
+            let mount = canonical_mount.as_path();
+            canonical_path
+                .starts_with(mount)
+                .then(|| (mount.components().count(), disk))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, disk)| disk)
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn disk_kind(path: &std::path::Path) -> DiskTier {
     let Some(real) = path.ancestors().find_map(|p| p.canonicalize().ok()) else {
         return DiskTier::Unknown;
     };
     let disks = sysinfo::Disks::new_with_refreshed_list();
-    let Some(disk) = disks
-        .list()
-        .iter()
-        .filter(|d| real.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().components().count())
-    else {
+    let Some(disk) = containing_disk(&disks, &real) else {
         return DiskTier::Unknown;
     };
     let rotation = match disk.kind() {

@@ -490,13 +490,16 @@ impl Store {
     }
     pub fn free_space(&self) -> Result<u64> {
         let path = Path::new(self.db.path().ok_or(Error::Schema)?).canonicalize()?;
-        sysinfo::Disks::new_with_refreshed_list()
-            .list()
-            .iter()
-            .filter(|d| path.starts_with(d.mount_point()))
-            .max_by_key(|d| d.mount_point().components().count())
-            .map(|d| d.available_space())
-            .ok_or(Error::Missing)
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        hardware::containing_disk(&disks, &path)
+            .map(sysinfo::Disk::available_space)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no mounted volume matches the workspace database",
+                )
+                .into()
+            })
     }
 }
 pub struct StagedStore {

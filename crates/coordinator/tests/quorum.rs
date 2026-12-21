@@ -1,22 +1,32 @@
 use ctxbus_coordinator::replication::Quorum;
 use tokio::time::{Duration, sleep};
 async fn active(q: &Quorum) -> (u64, u64) {
-    for _ in 0..150 {
-        if let Ok(r) = q.active().await {
-            return r;
+    // Require fresh majority checks across several heartbeat intervals before
+    // using a fixture. Never retry a write or replace a fenced handle.
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let mut previous = None;
+        loop {
+            let current = q.active().await.ok();
+            if let Some(owner) = current
+                && previous == current
+            {
+                return owner;
+            }
+            previous = current;
+            sleep(Duration::from_millis(150)).await;
         }
-        sleep(Duration::from_millis(40)).await
-    }
-    panic!("no active data node")
+    })
+    .await
+    .expect("no stable active data node")
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn witness_recovers_a_missed_commit() {
     let dir = tempfile::tempdir().unwrap();
     let q = Quorum::open(dir.path(), 3, Some(3)).await.unwrap();
     let (a, e) = active(&q).await;
     let b = 3 - a;
     q.isolate(b, true).unwrap();
-    active(&q).await;
+    assert_eq!(active(&q).await, (a, e));
     let receipt = q.append(a, e, b"acknowledged".to_vec()).await.unwrap();
     assert!(receipt.index > receipt.seq);
     assert!(q.records_after(3, 0).await.is_err());
@@ -35,7 +45,7 @@ async fn witness_recovers_a_missed_commit() {
         q.stop(id).await.unwrap()
     }
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn active_kill_and_minority_fencing() {
     let dir = tempfile::tempdir().unwrap();
     let q = Quorum::open(dir.path(), 3, None).await.unwrap();
@@ -70,7 +80,7 @@ async fn promoted_writer_installs_witness_image() {
         .await
         .unwrap();
     q.isolate(b, true).unwrap();
-    active(&q).await;
+    assert_eq!(active(&q).await, (a, e));
     w.execute(Priority::P2, |db, a| db.put_fact(a, fact("x", "first", 0)))
         .await
         .unwrap();
@@ -91,7 +101,7 @@ async fn promoted_writer_installs_witness_image() {
     q.stop(b).await.unwrap();
     q.stop(3).await.unwrap();
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn monitor_promotes_and_recovers_after_full_restart() {
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();
@@ -103,7 +113,8 @@ async fn monitor_promotes_and_recovers_after_full_restart() {
     })
     .await
     .unwrap();
-    q.append(a, e, vec![42]).await.unwrap();
+    assert_eq!(active(&q).await, (a, e));
+    assert_eq!(q.append(a, e, vec![42]).await.unwrap().seq, 1);
     q.stop(a).await.unwrap();
     let (b, next) = tokio::time::timeout(Duration::from_secs(8), async {
         ready
@@ -155,6 +166,8 @@ async fn automated_writer_handoff_rejects_minority_dispatch() {
     })
     .await
     .unwrap();
+    assert_eq!(active(&q).await, (a, w.epoch()));
+    assert_eq!(w.heartbeat().await.unwrap(), (w.epoch(), 0));
     w.execute(Priority::P2, |db, a| db.put_fact(a, fact("x", "one", 0)))
         .await
         .unwrap();
