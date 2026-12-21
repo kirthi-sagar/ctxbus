@@ -4,6 +4,8 @@
 
 The six workspace members provide the core store, [transport](crates/transport/README.md), [coordinator](crates/coordinator/README.md), [adapters](crates/adapters/README.md), console and one executable.
 
+[Apache-2.0](LICENSE) · [Contributor instructions](AGENTS.md) · [Codex evidence](docs/codex-evidence-pack.md)
+
 ## Local quickstart
 
 Run from the checkout. The default private data root is `$HOME/.ctxbus`. Set `CTXBUS_HOME` to a separate private directory for testing.
@@ -44,15 +46,25 @@ For a disposable isolation, conflict resolution and failover walkthrough, run `c
 
 ## Architecture
 
+![Two terminals share A:a while A:d stays isolated, with all six workspace components](docs/architecture.svg)
+
 The CLI and adapters submit signed envelopes through local IPC or QUIC with HTTPS fallback. Core stores the event log, shared facts and private delivery state in SQLite WAL. The coordinator handles leases, scheduling and embedded replication. The console displays operator state over SSE and submits authenticated POST actions. See the [security model](docs/security.md) and [43-case test matrix](docs/edge-cases.md).
 
-The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 500-message single-sender burst and 1.129 ms median fact commit time on a 4-vCPU VM. Idle daemon RSS and network measurements await a host with socket permissions.
+The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 500-message single-sender burst and 1.129 ms median fact commit time on a 4-vCPU VM. The operator verified **199 passed, 0 failed, 0 ignored** on instabox-gfg (4 AMD EPYC vCPUs, 8 GiB RAM).
+
+| Live profile | Result |
+|---|---|
+| One idle room, `--no-console` | 15,472 KiB (15.11 MiB) |
+| Web console without a browser | 16,080 KiB (15.70 MiB), +608 KiB (+0.59 MiB) |
+| UDS round trip, 100 sends | p50 1,257 µs, p95 2,529 µs, p99 3,303 µs |
+| QUIC/TLS | 738.57 send/s, 665.14 send+drain/s |
+| HTTPS SSE+POST | 650.42 send/s, 345.63 send+drain/s |
 
 ## Known limitations
 
 - Embedded voters share a process. Cross-host Raft RPC is absent. Replicating sparse database images increases disk and memory use with history size.
 - Virtual disks can report Unknown. Override the tier only with reliable storage information.
-- Live Windows and macOS verification is pending. The CI matrix has not run on those hosts yet.
+- Live Windows and macOS verification is pending.
 
 ## LAN and recovery
 
@@ -128,4 +140,4 @@ Numbers refer to Section 12 of the corrected v2.0 baseline. Cases spanning miles
 | [Relations](crates/core/tests/relations.rs) | 1, 42 | Ordinary arrivals, causal parents, control authorization, completion races and sender limits |
 | [Audit and recovery](crates/core/tests/recovery.rs) | 21, 27, 41 | Golden hash, retries, chain gaps, tampering, archive continuity and busy WAL checkpoint retry |
 
-Linux also has a filesystem fixture for partitions and mixed device-mapper backing disks. macOS and Windows probes require verification on their respective systems. See the [measurement notes](docs/benchmarks.md) for completed and pending profiles.
+Linux also has a filesystem fixture for partitions and mixed device-mapper backing disks. macOS and Windows probes require verification on their respective systems. See the [measurement notes](docs/benchmarks.md) for profile details.

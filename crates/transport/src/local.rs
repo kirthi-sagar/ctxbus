@@ -2,13 +2,15 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub fn private_dir(path: &Path) -> Result<()> {
-    let mut options = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        options.mode(0o700);
-    }
     if !path.exists() {
+        let options = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let options = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = options;
+            builder.mode(0o700);
+            builder
+        };
         options.create(path)?
     }
     let meta = path.symlink_metadata()?;

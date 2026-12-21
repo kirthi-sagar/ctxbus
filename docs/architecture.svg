@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 660" role="img" aria-labelledby="title description">
+  <title id="title">ctxbus terminal and storage architecture</title>
+  <desc id="description">T0 and T4 share local:A:a across machines. Tn uses a separate notebook in local:A:d. All terminals can send and receive. The CLI composes five libraries.</desc>
+  <style>
+    text{font:16px sans-serif;fill:#20334c}
+    .heading{font:bold 23px sans-serif}
+    .key{font:bold 17px monospace}
+    .small{font:14px sans-serif}
+    .label{font:bold 13px sans-serif;letter-spacing:1px;fill:#116456}
+    .wire{stroke:#496580;stroke-width:2;fill:none}
+    .box{fill:#fff;stroke:#afc4d6}
+  </style>
+  <rect width="960" height="660" rx="18" fill="#f3f7fb"/>
+  <text x="32" y="40" class="heading">ctxbus / symmetric terminals T0..Tn</text>
+  <text x="928" y="39" text-anchor="end" class="label">WORKSPACE  local</text>
+  <rect x="32" y="64" width="574" height="136" rx="12" fill="#dcf5ed" stroke="#52a992"/>
+  <text x="54" y="92" class="label">A:a  /  SHARED NOTEBOOK</text>
+  <rect x="54" y="110" width="184" height="66" rx="8" class="box"/>
+  <rect x="400" y="110" width="184" height="66" rx="8" class="box"/>
+  <g text-anchor="middle">
+    <text x="146" y="149" class="key">T0 · PC-A</text>
+    <text x="492" y="149" class="key">T4 · PC-B</text>
+    <text x="319" y="134" class="small">same room</text>
+    <path d="M253 151H385m-8 -6 8 6 -8 6M261 145l-8 6 8 6" class="wire"/>
+  </g>
+  <rect x="632" y="64" width="296" height="136" rx="12" fill="#fff2db" stroke="#c69241"/>
+  <text x="654" y="92" class="key">A:d / isolated</text>
+  <text x="654" y="130">Tn · PC-M</text>
+  <text x="654" y="160" class="small">No implicit access to A:a</text>
+  <path class="wire" d="M319 200V232M780 200V232M319 302V328M319 398V424M319 494V520M780 302V328M606 458H632"/>
+  <rect x="32" y="232" width="574" height="70" rx="10" class="box"/>
+  <text x="54" y="260" class="key">adapters</text>
+  <text x="54" y="284">Manual import · CLI hook · MCP stdio · context compiler</text>
+  <rect x="632" y="232" width="296" height="70" rx="10" class="box"/>
+  <text x="654" y="260" class="key">cli</text>
+  <text x="654" y="284">ctxbus commands and daemon</text>
+  <rect x="32" y="328" width="574" height="70" rx="10" class="box"/>
+  <text x="54" y="356" class="key">transport</text>
+  <text x="54" y="380">UDS or pipe · QUIC/TLS · HTTPS SSE + POST fallback</text>
+  <rect x="32" y="424" width="574" height="70" rx="10" class="box"/>
+  <text x="54" y="452" class="key">coordinator</text>
+  <text x="54" y="476">Scheduler · epoch fencing · writer · embedded OpenRaft</text>
+  <rect x="632" y="328" width="296" height="166" rx="10" class="box"/>
+  <text x="654" y="356" class="key">console</text>
+  <text x="654" y="390">Terminal and web views</text>
+  <text x="654" y="420">SSE + authenticated POST</text>
+  <text x="654" y="450">Conflicts · diagnostics · holds</text>
+  <rect x="32" y="520" width="896" height="112" rx="12" fill="#20334c"/>
+  <text x="54" y="552" class="key" style="fill:white">core / SQLite WAL · one store per workspace</text>
+  <g text-anchor="middle">
+    <rect x="54" y="570" width="260" height="42" rx="6" fill="#dcf5ed"/>
+    <rect x="332" y="570" width="278" height="42" rx="6" fill="#dcf5ed"/>
+    <rect x="628" y="570" width="278" height="42" rx="6" fill="#dcf5ed"/>
+    <text x="184" y="597">1 · Event history</text>
+    <text x="471" y="597">2 · Shared blackboard</text>
+    <text x="767" y="597">3 · Inbox, outbox and leases</text>
+  </g>
+</svg>
