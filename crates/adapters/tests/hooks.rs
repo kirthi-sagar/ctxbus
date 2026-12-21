@@ -149,6 +149,17 @@ async fn shared_history_across_reopened_connections_and_mcp() {
     .unwrap();
     let events = c.tool("poll", json!({"correlation_id":"shared"})).await;
     assert_eq!(events["entries"].as_array().unwrap().len(), 2);
+    let evidence = c.tool("poll", json!({"query":"one"})).await;
+    assert_eq!(evidence["entries"][0]["confidence"], "supported");
+    assert_eq!(evidence["entries"][0]["seq"], first.seq);
+    assert_eq!(
+        c.tool("poll", json!({"query":"one comet"})).await["confidence"],
+        "related"
+    );
+    assert_eq!(
+        c.tool("poll", json!({"query":"absent"})).await["confidence"],
+        "no_answer"
+    );
     assert_eq!(w.heartbeat().await.unwrap().1, 2);
     drop(c);
     service.await.unwrap();

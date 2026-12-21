@@ -383,12 +383,17 @@ dependencies = [
  "console",
  "coordinator",
  "core",
+ "rmcp",
+ "rusqlite",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "transport",
+ "uuid",
 ]
 
 [[package]]

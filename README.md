@@ -1,6 +1,6 @@
 # ctxbus
 
-**ctxbus.tech** · A shared-context bus for terminals, rooms and devices.
+**ctxbus.tech** helps you stop copy-pasting between terminals and losing context across tabs and machines. Terminals in the same workspace and room share a notebook. Other rooms receive only authorized updates.
 
 The six workspace members provide the core store, [transport](crates/transport/README.md), [coordinator](crates/coordinator/README.md), [adapters](crates/adapters/README.md), console and one executable.
 
@@ -40,6 +40,20 @@ Use a distinct registration and CTXBUS_PEER in each terminal. The default identi
 
 A successful send records admission. The bus does not run an arbitrary command from a message. The receiving CLI polls and publishes findings. Holds block ordinary claims and new outbound dispatches while retaining history and control access. They do not undo running effects. In watch, Tab selects the room, w filters waiting terminals, h toggles room hold, H toggles global hold, n cycles conflict versions, Enter keeps the selected sibling, and q exits. Stuck means a running task has had no update for two minutes or a terminal explicitly reported that state. Hardware rows are sorted by sequence, cores, CPU score, RAM and disk. Registration alone does not establish a fresh heartbeat.
 
+For a disposable isolation, conflict resolution and failover walkthrough, run `ctxbus demo`. Run `ctxbus mcp` under an MCP client that owns stdin and stdout.
+
+## Architecture
+
+The CLI and adapters submit signed envelopes through local IPC or QUIC with HTTPS fallback. Core stores the event log, shared facts and private delivery state in SQLite WAL. The coordinator handles leases, scheduling and embedded replication. The console displays operator state over SSE and submits authenticated POST actions. See the [security model](docs/security.md) and [43-case test matrix](docs/edge-cases.md).
+
+The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 500-message single-sender burst and 1.129 ms median fact commit time on a 4-vCPU VM. Idle daemon RSS and network measurements await a host with socket permissions.
+
+## Known limitations
+
+- Embedded voters share a process. Cross-host Raft RPC is absent. Replicating sparse database images increases disk and memory use with history size.
+- Virtual disks can report Unknown. Override the tier only with reliable storage information.
+- Live Windows and macOS verification is pending. The CI matrix has not run on those hosts yet.
+
 ## LAN and recovery
 
 Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token "$TOKEN" --room A:a`. The joined profile sends to the pinned server. The local MCP and operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
@@ -68,6 +82,7 @@ cargo fetch --locked
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked --no-fail-fast
+cargo test -p cli --test invariants --locked --no-fail-fast
 cargo build --release --locked --bin ctxbus
 cargo tree -p cli --edges features --locked
 ```
@@ -113,4 +128,4 @@ Numbers refer to Section 12 of the corrected v2.0 baseline. Cases spanning miles
 | [Relations](crates/core/tests/relations.rs) | 1, 42 | Ordinary arrivals, causal parents, control authorization, completion races and sender limits |
 | [Audit and recovery](crates/core/tests/recovery.rs) | 21, 27, 41 | Golden hash, retries, chain gaps, tampering, archive continuity and busy WAL checkpoint retry |
 
-Linux also has a filesystem fixture for partitions and mixed device-mapper backing disks. macOS and Windows probes require verification on their respective systems. The release daemon's idle RSS and the transport, scheduler and HA benchmarks require the corresponding runtime milestones.
+Linux also has a filesystem fixture for partitions and mixed device-mapper backing disks. macOS and Windows probes require verification on their respective systems. See the [measurement notes](docs/benchmarks.md) for completed and pending profiles.

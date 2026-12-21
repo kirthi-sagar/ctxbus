@@ -108,6 +108,9 @@ impl Authority {
         local::private_dir(dir)?;
         let path = dir.join("ca.key");
         let mut params = CertificateParams::default();
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::minutes(1);
+        params.not_after = now + time::Duration::days(3652);
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params
             .distinguished_name
@@ -354,6 +357,16 @@ impl Authority {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn root_expires_in_ten_years_and_reopens_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("ca");
+        let ca = Authority::open(&path).unwrap();
+        let year = ca.expiration().unwrap()[..4].parse::<i32>().unwrap();
+        let delta = year - time::OffsetDateTime::now_utc().year();
+        assert!((9..=10).contains(&delta));
+        assert_eq!(Authority::open(&path).unwrap().root_der(), ca.root_der());
+    }
     use super::*;
     #[tokio::test]
     async fn mutual_tls_and_untrusted_root() {
