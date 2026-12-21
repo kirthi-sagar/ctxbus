@@ -1,0 +1,694 @@
+use super::events::{Draft, append};
+use super::*;
+use crate::conflict::{BlackboardEntry, Clock, ConflictEntry, OfflineEdit, Resolution};
+use std::collections::BTreeSet;
+
+pub(super) fn load(
+    db: &Connection,
+    room: &RoomId,
+    key: &FactKey,
+) -> Result<Option<BlackboardEntry>> {
+    let mut q = db.prepare_cached(
+        "SELECT *
+            FROM shared_blackboard
+            WHERE workspace_id=?1
+            AND room_id=?2
+            AND fact_key=?3",
+    )?;
+    let mut rows = q.query(params![
+        room.workspace().as_str(),
+        room.canonical(),
+        key.as_str()
+    ])?;
+    let Some(r) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_row(r, room, key)?))
+}
+fn decode_row(r: &rusqlite::Row<'_>, room: &RoomId, key: &FactKey) -> Result<BlackboardEntry> {
+    let clock: Value = serde_json::from_str(&r.get::<_, String>("causal_clock_json")?)?;
+    Ok(BlackboardEntry {
+        room_id: room.clone(),
+        fact_key: key.clone(),
+        value_json: r
+            .get::<_, Option<String>>("value_json")?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?,
+        conflict_set: serde_json::from_str(&r.get::<_, String>("conflict_set_json")?)?,
+        version: r.get("version")?,
+        visibility_tier: r.get::<_, u8>("visibility_tier")?.try_into()?,
+        owner_tier: r.get::<_, u8>("owner_tier")?.try_into()?,
+        auto_lww: r.get("auto_lww")?,
+        pinned: r.get("pinned")?,
+        updated_by_peer: PeerId::new(&r.get::<_, String>("updated_by_peer")?)?,
+        updated_by_seq: r.get("updated_by_seq")?,
+        ttl_expires_ms: r.get("ttl_expires_ms")?,
+        status: r.get::<_, String>("status")?.parse()?,
+        taint_level: r.get::<_, String>("taint_level")?.parse()?,
+        causal_clock: serde_json::from_value(clock["clock"].clone())?,
+        active: serde_json::from_value(clock["active"].clone())?,
+    })
+}
+fn empty(room: &RoomId, key: &FactKey, peer: &PeerId) -> BlackboardEntry {
+    let pinned = key.as_str().starts_with("holds.") || key.as_str().starts_with("constraints.");
+    BlackboardEntry {
+        room_id: room.clone(),
+        fact_key: key.clone(),
+        value_json: None,
+        conflict_set: vec![],
+        version: 0,
+        visibility_tier: AccessTier::Restricted,
+        owner_tier: if pinned {
+            AccessTier::RoomOwner
+        } else {
+            AccessTier::Restricted
+        },
+        taint_level: TaintLevel::Trusted,
+        auto_lww: false,
+        pinned,
+        updated_by_peer: peer.clone(),
+        updated_by_seq: 0,
+        ttl_expires_ms: None,
+        status: FactStatus::Active,
+        causal_clock: Clock::new(),
+        active: None,
+    }
+}
+fn next_edit(
+    row: &BlackboardEntry,
+    auth: &CommitAuthority,
+    value: Option<Value>,
+) -> Result<ConflictEntry> {
+    let n = row.causal_clock.get(&auth.peer_id).copied().unwrap_or(0) + 1;
+    checked(n)?;
+    Ok(ConflictEntry {
+        conflict_id: ConflictId::fresh(),
+        value_json: SecretScrubber.scrub_json(&value.clone().unwrap_or_default())?,
+        deleted: value.is_none(),
+        origin_peer_id: auth.peer_id.clone(),
+        origin_seq: n,
+        observed_base_version: row.version,
+        ts_utc_ms: auth.now_ms,
+    })
+}
+struct Change<'a> {
+    before: Option<BlackboardEntry>,
+    after: BlackboardEntry,
+    targets: &'a [RoomId],
+    taint: TaintLevel,
+}
+fn save(
+    tx: &Transaction<'_>,
+    auth: &CommitAuthority,
+    p: &Principal,
+    change: Change<'_>,
+) -> Result<BlackboardEntry> {
+    let Change {
+        before,
+        mut after,
+        targets,
+        taint,
+    } = change;
+    // Conservatively retain the provenance of any unresolved sibling, including
+    // values selected during conflict resolution.
+    after.taint_level = if after.status == FactStatus::Conflicted
+        || before
+            .as_ref()
+            .is_some_and(|r| r.status == FactStatus::Conflicted)
+    {
+        before
+            .as_ref()
+            .map_or(taint, |r| r.taint_level.combine(taint))
+    } else {
+        taint
+    };
+    let room = &after.room_id;
+    SecretScrubber.safe_identifier(after.fact_key.as_str())?;
+    if targets.iter().any(|t| !room.same_workspace(t)) {
+        return Err(Error::Denied);
+    }
+    if after.pinned && after.ttl_expires_ms.is_some() {
+        return Err(Error::Invalid("pinned TTL"));
+    }
+    if after.auto_lww
+        && (!after.fact_key.as_str().starts_with("telemetry.ephemeral.") || after.pinned)
+    {
+        return Err(Error::Denied);
+    }
+    let kind = if after.status == FactStatus::Conflicted {
+        EventKind::ConflictDetected
+    } else if before
+        .as_ref()
+        .is_some_and(|b| b.status == FactStatus::Conflicted)
+    {
+        EventKind::ConflictResolved
+    } else if after.fact_key.as_str().starts_with("holds.") {
+        if after.value_json == Some(Value::Bool(false)) {
+            EventKind::HoldClear
+        } else {
+            EventKind::HoldSet
+        }
+    } else {
+        EventKind::FactUpsert
+    };
+    after.updated_by_seq = counter(tx, "head_seq")? + 1;
+    let mut draft = Draft::local(
+        room,
+        kind,
+        after.visibility_tier,
+        object!({"fact":after,"targets":targets}),
+    );
+    draft.taint = after.taint_level;
+    append(tx, auth, p, draft)?;
+    project(tx, &after, auth.coordinator_epoch)?;
+    routing::queue(tx, auth, before.as_ref(), &after, targets, kind)?;
+    Ok(after)
+}
+fn project(tx: &Transaction<'_>, after: &BlackboardEntry, epoch: CoordinatorEpoch) -> Result<()> {
+    let room = &after.room_id;
+    tx.execute(
+        "INSERT INTO shared_blackboard(workspace_id, room_id, fact_key, value_json,
+            conflict_set_json, version, visibility_tier, owner_tier, auto_lww, pinned,
+            updated_by_peer, updated_by_seq, ttl_expires_ms, status, current_edit_id,
+            causal_clock_json, coordinator_epoch, taint_level)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18) ON
+            CONFLICT(workspace_id, room_id, fact_key) DO UPDATE
+        SET value_json=excluded.value_json, conflict_set_json=excluded.conflict_set_json,
+            version=excluded.version, visibility_tier=excluded.visibility_tier,
+            owner_tier=excluded.owner_tier, auto_lww=excluded.auto_lww,
+            pinned=excluded.pinned, updated_by_peer=excluded.updated_by_peer,
+            updated_by_seq=excluded.updated_by_seq,
+            ttl_expires_ms=excluded.ttl_expires_ms, status=excluded.status,
+            current_edit_id=excluded.current_edit_id,
+            causal_clock_json=excluded.causal_clock_json,
+            coordinator_epoch=excluded.coordinator_epoch, taint_level=excluded.taint_level",
+        params![
+            room.workspace().as_str(),
+            room.canonical(),
+            after.fact_key.as_str(),
+            after.value_json.as_ref().map(json).transpose()?,
+            json(&after.conflict_set)?,
+            after.version,
+            after.visibility_tier as u8,
+            after.owner_tier as u8,
+            after.auto_lww,
+            after.pinned,
+            after.updated_by_peer.as_str(),
+            after.updated_by_seq,
+            after.ttl_expires_ms,
+            after.status.as_str(),
+            after.active.as_ref().map(|h| h.conflict_id.to_string()),
+            json(&object!({"clock":after.causal_clock,"active":after.active}))?,
+            epoch,
+            after.taint_level.as_str()
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn decode_fact(payload: &Value) -> Result<BlackboardEntry> {
+    let mut row: BlackboardEntry = serde_json::from_value(payload["data"]["fact"].clone())?;
+    if row.status == FactStatus::Active && row.value_json.is_none() {
+        row.value_json = Some(Value::Null)
+    }
+    Ok(row)
+}
+
+fn save_offline(
+    tx: &Transaction<'_>,
+    p: &Principal,
+    auth: &CommitAuthority,
+    edit: &OfflineEdit,
+) -> Result<String> {
+    let c = &edit.entry;
+    if c.origin_peer_id != p.peer_id || edit.room_id != p.room || c.origin_seq == 0 {
+        return Err(Error::Denied);
+    }
+    for id in edit.base_clock.keys() {
+        SecretScrubber.safe_identifier(id.as_str())?;
+    }
+    let value = json(&SecretScrubber.scrub_json(&c.value_json)?)?;
+    let operation = if c.deleted { "delete" } else { "put" };
+    tx.execute(
+        "INSERT INTO offline_edits
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'pending',NULL)
+        ON CONFLICT(edit_id) DO NOTHING",
+        params![
+            c.conflict_id.to_string(),
+            p.room.workspace().as_str(),
+            p.room.canonical(),
+            edit.fact_key.as_str(),
+            p.peer_id.as_str(),
+            c.origin_seq,
+            c.observed_base_version,
+            json(&edit.base_clock)?,
+            value,
+            operation,
+            auth.coordinator_epoch,
+            c.ts_utc_ms
+        ],
+    )?;
+    tx.query_row(
+        "SELECT merge_state
+        FROM offline_edits
+        WHERE edit_id=?1
+        AND room_id=?2
+        AND fact_key=?3
+        AND origin_peer_id=?4
+        AND origin_seq=?5
+        AND observed_base_version=?6
+        AND base_clock_json=?7
+        AND value_json=?8
+        AND operation=?9
+        AND ts_utc_ms=?10",
+        params![
+            c.conflict_id.to_string(),
+            edit.room_id.canonical(),
+            edit.fact_key.as_str(),
+            p.peer_id.as_str(),
+            c.origin_seq,
+            c.observed_base_version,
+            json(&edit.base_clock)?,
+            value,
+            operation,
+            c.ts_utc_ms
+        ],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or(Error::DuplicateMismatch)
+}
+
+impl Store {
+    pub fn fact(
+        &self,
+        id: &PeerId,
+        room: &RoomId,
+        key: &FactKey,
+    ) -> Result<Option<BlackboardEntry>> {
+        let tx = self.db.unchecked_transaction()?;
+        let acl = policy(&tx, &principal(&tx, id)?, room)?;
+        let item = load(&tx, room, key)?;
+        if !acl.readable(
+            room,
+            item.as_ref()
+                .map_or(AccessTier::Restricted, |i| i.visibility_tier),
+        ) {
+            return Err(Error::Denied);
+        }
+        Ok(item)
+    }
+    pub fn put_fact(
+        &mut self,
+        auth: &CommitAuthority,
+        mutation: FactMutation,
+    ) -> Result<BlackboardEntry> {
+        self.publish(auth, mutation, TaintLevel::Trusted, &[])
+    }
+    pub fn publish(
+        &mut self,
+        auth: &CommitAuthority,
+        m: FactMutation,
+        taint: TaintLevel,
+        targets: &[RoomId],
+    ) -> Result<BlackboardEntry> {
+        self.write(auth, |tx, p| {
+            let acl = policy(tx, p, &p.room)?;
+            let before = load(tx, &p.room, &m.key)?;
+            let mut row = before
+                .clone()
+                .unwrap_or_else(|| empty(&p.room, &m.key, &p.peer_id));
+            acl.check_write(&m.key, row.owner_tier, taint)?;
+            if !acl.readable(&p.room, row.visibility_tier) {
+                return Err(Error::Denied);
+            }
+            if row.status == FactStatus::Conflicted {
+                return Err(Error::Conflict);
+            }
+            if m.expected_version.unwrap_or(0) != row.version {
+                return Err(Error::StaleVersion);
+            }
+            if let Some(t) = m.owner_tier {
+                if t < acl.tier
+                    || row.version > 0 && acl.tier > AccessTier::RoomOwner && t != row.owner_tier
+                {
+                    return Err(Error::Denied);
+                }
+                row.owner_tier = t;
+            }
+            if let Some(t) = m.visibility_tier {
+                if t < acl.tier
+                    || row.version > 0
+                        && acl.tier > AccessTier::RoomOwner
+                        && t != row.visibility_tier
+                {
+                    return Err(Error::Denied);
+                }
+                row.visibility_tier = t;
+            }
+            if m.auto_lww != row.auto_lww && acl.tier != AccessTier::Admin {
+                return Err(Error::Denied);
+            }
+            acl.check_write(&m.key, row.owner_tier, taint)?;
+            if m.pinned && acl.tier > AccessTier::RoomOwner {
+                return Err(Error::Denied);
+            }
+            row.pinned |= m.pinned;
+            row.auto_lww = m.auto_lww;
+            row.ttl_expires_ms = m.ttl_expires_ms;
+            let edit = next_edit(&row, auth, Some(m.value))?;
+            row.apply(edit, None)?;
+            save(
+                tx,
+                auth,
+                p,
+                Change {
+                    before,
+                    after: row,
+                    targets,
+                    taint,
+                },
+            )
+        })
+    }
+    pub fn stage_offline_edit(&mut self, auth: &CommitAuthority, edit: &OfflineEdit) -> Result<()> {
+        self.write(auth, |tx, p| {
+            SecretScrubber.safe_identifier(edit.fact_key.as_str())?;
+            let base = load(tx, &edit.room_id, &edit.fact_key)?
+                .unwrap_or_else(|| empty(&edit.room_id, &edit.fact_key, &p.peer_id));
+            let acl = policy(tx, p, &edit.room_id)?;
+            if !acl.readable(&edit.room_id, base.visibility_tier) {
+                return Err(Error::Denied);
+            }
+            acl.check_write(&edit.fact_key, base.owner_tier, TaintLevel::Trusted)?;
+            save_offline(tx, p, auth, edit)?;
+            Ok(())
+        })
+    }
+    /// Resume this origin's durable spool in causal order after restart.
+    pub fn pending_offline_edits(
+        &self,
+        auth: &CommitAuthority,
+        limit: usize,
+    ) -> Result<Vec<OfflineEdit>> {
+        if !(1..=4096).contains(&limit) {
+            return Err(Error::Invalid("page size"));
+        }
+        if self.epoch()? != auth.coordinator_epoch {
+            return Err(Error::StaleEpoch);
+        }
+        let p = principal(&self.db, &auth.peer_id)?;
+        let acl = policy(&self.db, &p, &p.room)?;
+        if !acl.capabilities.read || !acl.capabilities.write {
+            return Err(Error::Denied);
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT e.* FROM offline_edits e LEFT JOIN shared_blackboard b
+             ON b.workspace_id=e.workspace_id AND b.room_id=e.room_id AND b.fact_key=e.fact_key
+             WHERE e.workspace_id=?1 AND e.room_id=?2 AND e.origin_peer_id=?3
+             AND e.merge_state='pending' AND COALESCE(b.visibility_tier,3)>=?4
+             ORDER BY e.origin_seq LIMIT ?5",
+        )?;
+        let mut rows = stmt.query(params![
+            self.workspace.as_str(),
+            p.room.canonical(),
+            p.peer_id.as_str(),
+            acl.tier as u8,
+            limit
+        ])?;
+        let mut result = Vec::new();
+        while let Some(r) = rows.next()? {
+            let cid =
+                Uuid::parse_str(&r.get::<_, String>("edit_id")?).map_err(|_| Error::Schema)?;
+            result.push(OfflineEdit {
+                room_id: p.room.clone(),
+                fact_key: FactKey::new(&r.get::<_, String>("fact_key")?)?,
+                base_clock: serde_json::from_str(&r.get::<_, String>("base_clock_json")?)?,
+                entry: ConflictEntry {
+                    conflict_id: ConflictId(cid),
+                    value_json: serde_json::from_str(&r.get::<_, String>("value_json")?)?,
+                    origin_peer_id: p.peer_id.clone(),
+                    origin_seq: r.get("origin_seq")?,
+                    observed_base_version: r.get("observed_base_version")?,
+                    ts_utc_ms: r.get("ts_utc_ms")?,
+                    deleted: r.get::<_, String>("operation")? == "delete",
+                },
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn merge_offline_edit(
+        &mut self,
+        auth: &CommitAuthority,
+        edit: OfflineEdit,
+    ) -> Result<BlackboardEntry> {
+        if auth.peer_id != edit.entry.origin_peer_id || edit.room_id.workspace() != &self.workspace
+        {
+            return Err(Error::Denied);
+        }
+        let previous: Option<Seq> = self
+            .db
+            .query_row(
+                "SELECT merged_seq FROM offline_edits
+             WHERE edit_id=?1 AND origin_peer_id=?2 AND merge_state='merged'",
+                params![edit.entry.conflict_id.to_string(), auth.peer_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let archived = match previous {
+            Some(seq) if seq <= self.archive_anchor()?.seq => Some(self.archived_event(seq)?),
+            _ => None,
+        };
+        self.write(auth, |tx, p| {
+            let before = load(tx, &edit.room_id, &edit.fact_key)?;
+            let mut row = before
+                .clone()
+                .unwrap_or_else(|| empty(&p.room, &edit.fact_key, &p.peer_id));
+            let acl = policy(tx, p, &edit.room_id)?;
+            acl.check_write(&edit.fact_key, row.owner_tier, TaintLevel::Trusted)?;
+            if !acl.readable(&edit.room_id, row.visibility_tier) {
+                return Err(Error::Denied);
+            }
+            if save_offline(tx, p, auth, &edit)? == "merged" {
+                let seq = previous.ok_or(Error::StaleVersion)?;
+                let payload = if let Some(ev) = archived {
+                    ev.payload
+                } else {
+                    let body: String = tx.query_row(
+                        "SELECT payload_json FROM context_events WHERE seq=?1 AND room_id=?2",
+                        params![seq, p.room.canonical()],
+                        |r| r.get(0),
+                    )?;
+                    serde_json::from_str(&body)?
+                };
+                let original = decode_fact(&payload)?;
+                if original.room_id != p.room
+                    || original.fact_key != edit.fact_key
+                    || original.updated_by_seq != seq
+                    || !acl.readable(&p.room, original.visibility_tier)
+                {
+                    return Err(Error::Denied);
+                }
+                return Ok(original);
+            }
+            let mut entry = edit.entry;
+            entry.value_json = SecretScrubber.scrub_json(&entry.value_json)?;
+            let id = entry.conflict_id;
+            row.apply(entry, Some(&edit.base_clock))?;
+            let merged = save(
+                tx,
+                auth,
+                p,
+                Change {
+                    before,
+                    after: row,
+                    targets: &[],
+                    taint: TaintLevel::Trusted,
+                },
+            )?;
+            tx.execute(
+                "UPDATE offline_edits SET merge_state='merged',merged_seq=?2 WHERE edit_id=?1",
+                params![id.to_string(), merged.updated_by_seq],
+            )?;
+            Ok(merged)
+        })
+    }
+    pub fn resolve_conflict(
+        &mut self,
+        auth: &CommitAuthority,
+        room: &RoomId,
+        key: &FactKey,
+        expected: &BTreeSet<ConflictId>,
+        choice: Resolution,
+    ) -> Result<BlackboardEntry> {
+        self.write(auth, |tx, p| {
+            let acl = policy(tx, p, room)?;
+            let before = load(tx, room, key)?.ok_or(Error::Missing)?;
+            acl.check_write(key, before.owner_tier, TaintLevel::Trusted)?;
+            if !acl.readable(room, before.visibility_tier) {
+                return Err(Error::Denied);
+            }
+            let value = before.resolve(expected, choice)?;
+            let mut row = before.clone();
+            let entry = next_edit(&row, auth, value)?;
+            row.apply(entry, None)?;
+            save(
+                tx,
+                auth,
+                p,
+                Change {
+                    before: Some(before),
+                    after: row,
+                    taint: TaintLevel::Trusted,
+                    targets: &[],
+                },
+            )
+        })
+    }
+    /// Expire a bounded batch under the same epoch and audit rules as a write.
+    /// Unresolved conflicts and pinned constraints require an explicit operation.
+    pub fn expire_due(&mut self, auth: &CommitAuthority, limit: usize) -> Result<usize> {
+        if !(1..=4096).contains(&limit) {
+            return Err(Error::Invalid("expiry limit"));
+        }
+        self.write(auth, |tx, p| {
+            admin(p)?;
+            let mut query = tx.prepare(
+                "SELECT room_id, fact_key
+                    FROM shared_blackboard
+                    WHERE status='active'
+                    AND pinned=0
+                    AND ttl_expires_ms<=?1
+                    ORDER BY ttl_expires_ms, room_id, fact_key
+                    LIMIT ?2",
+            )?;
+            let keys = query
+                .query_map(params![auth.now_ms, limit], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (room, key) in &keys {
+                let before =
+                    load(tx, &room.parse()?, &FactKey::new(key)?)?.ok_or(Error::Missing)?;
+                let mut after = before.clone();
+                after.apply(next_edit(&before, auth, None)?, None)?;
+                after.status = FactStatus::Expired;
+                after.ttl_expires_ms = None;
+                save(
+                    tx,
+                    auth,
+                    p,
+                    Change {
+                        before: Some(before),
+                        after,
+                        taint: TaintLevel::Trusted,
+                        targets: &[],
+                    },
+                )?;
+            }
+            Ok(keys.len())
+        })
+    }
+
+    /// Replay both archive and hot history before swapping the fact projection.
+    /// No filesystem operations are performed inside the write transaction.
+    pub fn rebuild_blackboard(&mut self, auth: &CommitAuthority) -> Result<usize> {
+        admin(&principal(&self.db, &auth.peer_id)?)?;
+        let mut latest = BTreeMap::new();
+        let head = self.walk_verified(|ev| {
+            if matches!(
+                ev.event_kind,
+                EventKind::FactUpsert
+                    | EventKind::ConflictDetected
+                    | EventKind::ConflictResolved
+                    | EventKind::HoldSet
+                    | EventKind::HoldClear
+            ) {
+                let row = decode_fact(&ev.payload)?;
+                if row.updated_by_seq != ev.seq || row.room_id != ev.room_id {
+                    return Err(Error::Integrity(ev.seq));
+                }
+                latest.insert(
+                    (row.room_id.clone(), row.fact_key.clone()),
+                    (row, ev.coordinator_epoch),
+                );
+            }
+            Ok(())
+        })?;
+        self.snapshots.clear();
+        self.write(auth, |tx, p| {
+            admin(p)?;
+            if head.seq != counter(tx, "head_seq")? || head.hash != meta(tx, "head_hash")? {
+                return Err(Error::StaleVersion);
+            }
+            tx.execute(
+                "DELETE FROM shared_blackboard WHERE workspace_id=?1",
+                [p.room.workspace().as_str()],
+            )?;
+            for (row, epoch) in latest.values() {
+                project(tx, row, *epoch)?;
+            }
+            Ok(latest.len())
+        })
+    }
+    pub fn snapshot(&mut self, id: &PeerId, room: &RoomId) -> Result<Arc<RoomSnapshot>> {
+        let version: i64 = self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if self.data_version != version {
+            self.snapshots.clear();
+            self.data_version = version;
+        }
+        let tx = self.db.transaction()?;
+        let acl = policy(&tx, &principal(&tx, id)?, room)?;
+        if !acl.capabilities.read {
+            return Err(Error::Denied);
+        }
+        let seq = tx.query_row(
+            "SELECT head_seq FROM rooms WHERE workspace_id=?1 AND room_id=?2",
+            params![room.workspace().as_str(), room.canonical()],
+            |r| r.get(0),
+        )?;
+        // A room has at most four projections. Re-authorize every read, including
+        // cache hits, and share unchanged subtrees with ongoing executions.
+        let key = (room.clone(), acl.tier);
+        let prior = self.snapshots.get(&key);
+        if let Some(snap) = prior
+            && snap.seq == seq
+        {
+            return Ok(snap.clone());
+        }
+        let mut facts = prior.map(|s| s.facts.clone()).unwrap_or_default();
+        let since = prior.map_or(0, |s| s.seq);
+        {
+            let mut query = tx.prepare_cached(
+                "SELECT * FROM shared_blackboard WHERE workspace_id=?1 AND room_id=?2
+                 AND updated_by_seq>?3",
+            )?;
+            let mut rows =
+                query.query(params![room.workspace().as_str(), room.canonical(), since])?;
+            while let Some(r) = rows.next()? {
+                let k = FactKey::new(&r.get::<_, String>("fact_key")?)?;
+                let tier = AccessTier::try_from(r.get::<_, u8>("visibility_tier")?)?;
+                if acl.readable(room, tier)
+                    && matches!(
+                        r.get::<_, String>("status")?.as_str(),
+                        "active" | "conflicted"
+                    )
+                {
+                    let row = decode_row(r, room, &k)?;
+                    facts.insert(k, Arc::new(row));
+                } else {
+                    facts.remove(&k);
+                }
+            }
+        }
+        tx.commit()?;
+        let snap = Arc::new(RoomSnapshot {
+            room_id: room.clone(),
+            seq,
+            facts,
+        });
+        self.snapshots.insert(key, snap.clone());
+        Ok(snap)
+    }
+}

@@ -1,0 +1,578 @@
+use super::*;
+use crate::canonical::{digest, event_hash};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextEvent {
+    pub seq: Seq,
+    pub event_id: EventId,
+    pub room_id: RoomId,
+    pub ts_utc_ms: i64,
+    pub coordinator_epoch: CoordinatorEpoch,
+    pub origin_peer_id: PeerId,
+    pub from_room: RoomId,
+    pub access_tier: AccessTier,
+    pub event_kind: EventKind,
+    pub taint_level: TaintLevel,
+    pub relation: Option<MessageRelation>,
+    pub causal_parents: Vec<EventId>,
+    pub affected_paths: Vec<String>,
+    pub hop_count: u16,
+    pub max_hops: u16,
+    pub idempotency_key: String,
+    pub payload: Value,
+    pub summary_text: String,
+    pub message_id: Option<MessageId>,
+    pub correlation_id: Option<CorrelationId>,
+    pub observed_seq: Seq,
+    pub reasoned_seq: Option<Seq>,
+    pub visibility_tier: AccessTier,
+    pub prev_hash: String,
+    pub event_hash: String,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CommitOutcome {
+    pub seq: Seq,
+    pub event_id: EventId,
+    pub duplicate: bool,
+}
+#[derive(Debug)]
+pub struct EventPage {
+    pub events: Vec<ContextEvent>,
+    pub through_seq: Seq,
+}
+impl ContextEvent {
+    pub(super) fn calculate(&self) -> Result<String> {
+        let payload = json(&self.payload)?;
+        event_hash(
+            &self.prev_hash,
+            self.seq,
+            self.coordinator_epoch,
+            [
+                self.room_id.workspace().as_str(),
+                &self.room_id.canonical(),
+                self.origin_peer_id.as_str(),
+                self.event_kind.as_str(),
+                &self.idempotency_key,
+                &payload,
+            ],
+        )
+    }
+    fn audit(&self) -> Value {
+        object!({
+            "event":self.event_id, "from":self.from_room, "time":self.ts_utc_ms,
+            "tier":self.access_tier, "taint":self.taint_level,
+            "relation":self.relation, "causal":self.causal_parents, "paths":self.affected_paths,
+            "hops":self.hop_count, "limit":self.max_hops, "summary":self.summary_text,
+            "message":self.message_id, "correlation":self.correlation_id,
+            "observed":self.observed_seq, "reasoned":self.reasoned_seq,
+            "visibility":self.visibility_tier
+        })
+    }
+    pub(super) fn verify(&self, seq: u64, prev: &str, epoch: u64) -> Result<()> {
+        if self.seq != seq
+            || self.prev_hash != prev
+            || self.coordinator_epoch < epoch
+            || self.calculate()? != self.event_hash
+            || self.payload["audit"] != self.audit()
+        {
+            return Err(Error::Integrity(seq));
+        }
+        Ok(())
+    }
+}
+pub(super) struct Draft<'a> {
+    pub room: &'a RoomId,
+    pub kind: EventKind,
+    pub visibility: AccessTier,
+    pub data: Value,
+    pub request: Option<(&'a Envelope, String)>,
+    pub taint: TaintLevel,
+}
+impl<'a> Draft<'a> {
+    pub fn local(room: &'a RoomId, kind: EventKind, visibility: AccessTier, data: Value) -> Self {
+        Self {
+            room,
+            kind,
+            visibility,
+            data,
+            request: None,
+            taint: TaintLevel::Trusted,
+        }
+    }
+}
+pub(super) fn append(
+    tx: &Transaction<'_>,
+    auth: &CommitAuthority,
+    p: &Principal,
+    d: Draft<'_>,
+) -> Result<CommitOutcome> {
+    let seq = counter(tx, "head_seq")?
+        .checked_add(1)
+        .ok_or(Error::Overflow)?;
+    checked(seq)?;
+    let id = EventId::fresh();
+    let env = d.request.as_ref().map(|(e, _)| *e);
+    let mut ev = ContextEvent {
+        seq,
+        event_id: id,
+        room_id: d.room.clone(),
+        ts_utc_ms: auth.now_ms,
+        coordinator_epoch: auth.coordinator_epoch,
+        origin_peer_id: p.peer_id.clone(),
+        from_room: p.room.clone(),
+        access_tier: p.tier,
+        event_kind: d.kind,
+        taint_level: d.taint,
+        relation: env.and_then(|e| e.relation),
+        causal_parents: vec![],
+        affected_paths: env.map(|e| e.affected_paths.clone()).unwrap_or_default(),
+        hop_count: env.map_or(0, |e| e.hop_count),
+        max_hops: env.map_or(6, |e| e.max_hops),
+        idempotency_key: env
+            .map_or_else(|| format!("internal:{id}"), |e| e.idempotency_key.clone()),
+        payload: Value::Null,
+        summary_text: d.kind.as_str().into(),
+        message_id: env.map(|e| e.message_id),
+        correlation_id: env.map(|e| e.correlation_id.clone()),
+        observed_seq: env.map_or(seq - 1, |e| e.observed_seq),
+        reasoned_seq: env.map(|e| e.observed_seq),
+        visibility_tier: d.visibility,
+        prev_hash: meta(tx, "head_hash")?,
+        event_hash: String::new(),
+    };
+    if let Some(parent) = ev.relation.and_then(MessageRelation::target) {
+        let key: String = tx.query_row(
+            "SELECT k.event_id
+            FROM event_keys k JOIN inbox_messages i ON k.committed_seq=i.created_seq
+            WHERE i.message_id=?1",
+            [parent.to_string()],
+            |r| r.get(0),
+        )?;
+        ev.causal_parents
+            .push(EventId(Uuid::parse_str(&key).map_err(|_| Error::Schema)?));
+    }
+    ev.payload = object!({"audit":ev.audit(),"data":d.data});
+    ev.event_hash = ev.calculate()?;
+    let payload = json(&ev.payload)?;
+    tx.execute(
+        "INSERT INTO context_events(seq, event_id, workspace_id, room_id, ts_utc_ms,
+            coordinator_epoch, origin_peer_id, from_room, access_tier, event_kind,
+            taint_level, relation_json, causal_parents, affected_paths, hop_count,
+            max_hops, idempotency_key, payload_json, summary_text, prev_hash, event_hash,
+            message_id, correlation_id, observed_seq, reasoned_seq, visibility_tier)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
+               ?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+        params![
+            seq,
+            id.to_string(),
+            d.room.workspace().as_str(),
+            d.room.canonical(),
+            auth.now_ms,
+            auth.coordinator_epoch,
+            p.peer_id.as_str(),
+            p.room.canonical(),
+            p.tier as u8,
+            d.kind.as_str(),
+            d.taint.as_str(),
+            ev.relation.as_ref().map(json).transpose()?,
+            json(&ev.causal_parents)?,
+            json(&ev.affected_paths)?,
+            ev.hop_count,
+            ev.max_hops,
+            ev.idempotency_key,
+            payload,
+            ev.summary_text,
+            ev.prev_hash,
+            ev.event_hash,
+            ev.message_id.map(|x| x.to_string()),
+            ev.correlation_id.as_ref().map(|x| x.as_str()),
+            ev.observed_seq,
+            ev.reasoned_seq,
+            d.visibility as u8
+        ],
+    )?;
+    let outcome = CommitOutcome {
+        seq,
+        event_id: id,
+        duplicate: false,
+    };
+    let hash = d.request.map_or_else(|| digest(&payload), |(_, hash)| hash);
+    tx.execute(
+        "INSERT INTO event_keys VALUES(?1,?2,?3,?4,?5)",
+        params![
+            id.to_string(),
+            ev.idempotency_key,
+            hash,
+            seq,
+            json(&outcome)?
+        ],
+    )?;
+    tx.execute(
+        "UPDATE rooms SET head_seq=?1 WHERE workspace_id=?2 AND room_id=?3",
+        params![seq, d.room.workspace().as_str(), d.room.canonical()],
+    )?;
+    set_meta(tx, "head_seq", seq, auth.now_ms)?;
+    set_meta(tx, "head_hash", &ev.event_hash, auth.now_ms)?;
+    Ok(outcome)
+}
+
+pub(super) fn decode(row: &rusqlite::Row<'_>) -> Result<ContextEvent> {
+    let string = |key: &str| row.get::<_, String>(key);
+    let opt = |key: &str| row.get::<_, Option<String>>(key);
+    let seq = row.get("seq")?;
+    let room_id: RoomId = string("room_id")?.parse()?;
+    let payload = string("payload_json")?;
+    let val: Value = serde_json::from_str(&payload)?;
+    if room_id.workspace().as_str() != string("workspace_id")? || json(&val)? != payload {
+        return Err(Error::Integrity(seq));
+    }
+    Ok(ContextEvent {
+        seq,
+        event_id: EventId(
+            Uuid::parse_str(&string("event_id")?).map_err(|_| Error::Integrity(seq))?,
+        ),
+        room_id,
+        ts_utc_ms: row.get("ts_utc_ms")?,
+        coordinator_epoch: row.get("coordinator_epoch")?,
+        origin_peer_id: PeerId::new(&string("origin_peer_id")?)?,
+        from_room: string("from_room")?.parse()?,
+        access_tier: AccessTier::try_from(row.get::<_, u8>("access_tier")?)?,
+        event_kind: string("event_kind")?.parse()?,
+        taint_level: string("taint_level")?.parse()?,
+        relation: opt("relation_json")?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?,
+        causal_parents: serde_json::from_str(&string("causal_parents")?)?,
+        affected_paths: serde_json::from_str(&string("affected_paths")?)?,
+        hop_count: row.get("hop_count")?,
+        max_hops: row.get("max_hops")?,
+        idempotency_key: string("idempotency_key")?,
+        payload: val,
+        summary_text: string("summary_text")?,
+        message_id: opt("message_id")?
+            .map(|s| {
+                Uuid::parse_str(&s)
+                    .map(MessageId)
+                    .map_err(|_| Error::Integrity(seq))
+            })
+            .transpose()?,
+        correlation_id: opt("correlation_id")?
+            .map(|s| CorrelationId::new(&s))
+            .transpose()?,
+        observed_seq: row.get("observed_seq")?,
+        reasoned_seq: row.get("reasoned_seq")?,
+        visibility_tier: row.get::<_, u8>("visibility_tier")?.try_into()?,
+        prev_hash: string("prev_hash")?,
+        event_hash: string("event_hash")?,
+    })
+}
+impl Store {
+    pub fn events_after(
+        &self,
+        id: &PeerId,
+        room: &RoomId,
+        after: Seq,
+        limit: usize,
+    ) -> Result<EventPage> {
+        let tx = self.db.unchecked_transaction()?;
+        let p = principal(&tx, id)?;
+        let access = policy(&tx, &p, room)?;
+        if !access.capabilities.read {
+            return Err(Error::Denied);
+        }
+        if !(1..=4096).contains(&limit) {
+            return Err(Error::Invalid("page size"));
+        }
+        if after < counter(&tx, "archive_anchor_seq")? {
+            return Err(Error::Invalid("snapshot required"));
+        }
+        let mut stmt = tx.prepare(
+            "SELECT *
+            FROM context_events
+            WHERE workspace_id=?1
+            AND room_id=?2
+            AND seq>?3
+            ORDER BY seq
+            LIMIT ?4",
+        )?;
+        let mut rows = stmt.query(params![
+            room.workspace().as_str(),
+            room.canonical(),
+            after,
+            limit
+        ])?;
+        let mut page = EventPage {
+            events: vec![],
+            through_seq: after,
+        };
+        while let Some(row) = rows.next()? {
+            let ev = decode(row)?;
+            page.through_seq = ev.seq;
+            if access.readable(room, ev.visibility_tier) {
+                page.events.push(ev)
+            }
+        }
+        Ok(page)
+    }
+    /// Accept only envelopes verified by the embedding transport with the enrolled key.
+    pub fn commit(
+        &mut self,
+        auth: &CommitAuthority,
+        e: &Envelope,
+        verify: impl FnOnce(&str, &[u8], &str) -> bool,
+    ) -> Result<CommitOutcome> {
+        let bytes = e.signing_bytes()?;
+        if auth.peer_id != e.origin_peer_id || e.signature.is_empty() {
+            return Err(Error::Denied);
+        }
+        if e.coordinator_epoch != auth.coordinator_epoch {
+            return Err(Error::StaleEpoch);
+        }
+        let public: String = self
+            .db
+            .query_row(
+                "SELECT public_key_ed25519 FROM peers WHERE peer_id=?1 AND revoked_at_ms IS NULL",
+                [auth.peer_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Denied)?;
+        if !verify(&public, &bytes, &e.signature) {
+            return Err(Error::Denied);
+        }
+        let mut raw = serde_json::to_value(e)?;
+        let obj = raw.as_object_mut().ok_or(Error::Invalid("envelope"))?;
+        obj.remove("signature");
+        obj.remove("coordinator_epoch");
+        let hash = digest(json(&raw)?);
+        SecretScrubber.safe_identifier(&e.idempotency_key)?;
+        SecretScrubber.safe_identifier(e.correlation_id.as_str())?;
+        for path in &e.affected_paths {
+            SecretScrubber.safe_identifier(path)?;
+        }
+        let data = SecretScrubber.scrub_json(&raw)?;
+        self.write(auth, |tx, p| {
+            let access = policy(tx, p, &e.to_room)?;
+            if !access.capabilities.send
+                || p.room != e.from_room
+                || p.tier != e.access_tier
+                || p.mode != e.delivery_mode
+                || e.idempotency_key.starts_with("internal:")
+            {
+                return Err(Error::Denied);
+            }
+            if !matches!(
+                e.event_kind,
+                EventKind::UserInput
+                    | EventKind::Reply
+                    | EventKind::AmendRequest
+                    | EventKind::CancelRequest
+                    | EventKind::Ack
+            ) {
+                return Err(Error::Denied);
+            }
+            // A retry has no new effects, including rate-limit consumption.
+            if let Some(result) = retry(tx, e, &hash)? {
+                return Ok(result);
+            }
+            if e.observed_seq > counter(tx, "head_seq")? {
+                return Err(Error::StaleVersion);
+            }
+            let mut allow_auto =
+                e.delivery_mode == DeliveryMode::Auto && e.event_kind == EventKind::UserInput;
+            if let Some(target) = &e.target_peer_id {
+                let target = principal(tx, target)?;
+                if target.room != e.to_room || !policy(tx, &target, &e.to_room)?.capabilities.read {
+                    return Err(Error::Denied);
+                }
+                allow_auto &= target.mode == DeliveryMode::Auto;
+            }
+            authorize_relation(tx, auth, &access, e)?;
+            let visibility = authorize_payload(tx, &access, e)?;
+            let body = json(&data)?;
+            let draft = Draft {
+                room: &e.to_room,
+                kind: e.event_kind,
+                visibility,
+                data,
+                request: Some((e, hash)),
+                taint: e.taint_level,
+            };
+            let out = append(tx, auth, p, draft)?;
+            enqueue(tx, auth, e, &body, out.seq, allow_auto)?;
+            Ok(out)
+        })
+    }
+}
+fn retry(tx: &Transaction<'_>, e: &Envelope, hash: &str) -> Result<Option<CommitOutcome>> {
+    let existing = tx
+        .query_row(
+            "SELECT request_hash,result_json FROM event_keys WHERE idempotency_key=?1",
+            [&e.idempotency_key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((old, result)) = existing {
+        if hash != old {
+            return Err(Error::DuplicateMismatch);
+        }
+        let mut out: CommitOutcome = serde_json::from_str(&result)?;
+        out.duplicate = true;
+        return Ok(Some(out));
+    }
+    let used: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbox_messages WHERE message_id=?1)",
+        [e.message_id.to_string()],
+        |r| r.get(0),
+    )?;
+    if used {
+        return Err(Error::DuplicateMismatch);
+    }
+    Ok(None)
+}
+fn authorize_relation(
+    tx: &Transaction<'_>,
+    auth: &CommitAuthority,
+    access: &AccessPolicy,
+    e: &Envelope,
+) -> Result<()> {
+    let Some(id) = e.relation.and_then(MessageRelation::target) else {
+        return Ok(());
+    };
+    let (sender, room, destination): (String, String, String) = tx
+        .query_row(
+            "SELECT origin_peer_id,from_room,target_room_id FROM inbox_messages
+         WHERE workspace_id=?1 AND message_id=?2",
+            params![e.workspace_id.as_str(), id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(Error::Missing)?;
+    if destination != e.to_room.canonical() {
+        return Err(Error::Denied);
+    }
+    let sender = principal(tx, &PeerId::new(&sender)?)?;
+    if e.relation.is_some_and(MessageRelation::control) {
+        access.check_control(&sender.peer_id, &room.parse()?, sender.tier, e.taint_level)?;
+        operations::rate_limit(tx, &access.principal, auth.now_ms)?;
+    } else if sender.peer_id != auth.peer_id && !access.capabilities.read {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+/// A proposed mutation is not a committed fact. Constrain its visibility even
+/// while queued. The eventual writer checks CAS again on authoritative apply.
+fn authorize_payload(
+    tx: &Transaction<'_>,
+    access: &AccessPolicy,
+    e: &Envelope,
+) -> Result<AccessTier> {
+    let p = &access.principal;
+    let mut visibility = AccessTier::Restricted;
+    for target in &e.payload.explicit_targets {
+        if !policy(tx, p, target)?.capabilities.send {
+            return Err(Error::Denied);
+        }
+    }
+    for k in e
+        .payload
+        .referenced_keys
+        .iter()
+        .chain(e.payload.facts.iter().map(|f| &f.key))
+    {
+        SecretScrubber.safe_identifier(k.as_str())?;
+        if let Some(entry) = blackboard::load(tx, &e.from_room, k)? {
+            if e.from_room != e.to_room && entry.visibility_tier != AccessTier::Restricted {
+                return Err(Error::Denied);
+            }
+            if !policy(tx, p, &p.room)?.readable(&p.room, entry.visibility_tier) {
+                return Err(Error::Denied);
+            }
+            if entry.taint_level == TaintLevel::UntrustedExternal
+                && e.taint_level != TaintLevel::UntrustedExternal
+            {
+                return Err(Error::Denied);
+            }
+            visibility = visibility.min(entry.visibility_tier);
+        }
+    }
+    for f in &e.payload.facts {
+        let current = blackboard::load(tx, &e.to_room, &f.key)?;
+        let default_owner =
+            if f.key.as_str().starts_with("constraints.") || f.key.as_str().starts_with("holds.") {
+                AccessTier::RoomOwner
+            } else {
+                AccessTier::Restricted
+            };
+        let owner = current.as_ref().map_or(default_owner, |x| x.owner_tier);
+        access.check_write(&f.key, owner, e.taint_level)?;
+        if let Some(t) = f.owner_tier {
+            access.check_write(&f.key, t, e.taint_level)?;
+        }
+        if let Some(fact) = current {
+            if !access.readable(&e.to_room, fact.visibility_tier) {
+                return Err(Error::Denied);
+            }
+            visibility = visibility.min(fact.visibility_tier);
+        }
+        if let Some(tier) = f.visibility_tier {
+            if tier < access.tier {
+                return Err(Error::Denied);
+            }
+            visibility = visibility.min(tier);
+        }
+        if f.pinned && access.tier > AccessTier::RoomOwner {
+            return Err(Error::Denied);
+        }
+        if f.auto_lww
+            && (access.tier != AccessTier::Admin
+                || !f.key.as_str().starts_with("telemetry.ephemeral."))
+        {
+            return Err(Error::Denied);
+        }
+    }
+    if let Some(id) = &e.target_peer_id {
+        let dest = policy(tx, &principal(tx, id)?, &e.to_room)?;
+        if !dest.readable(&e.to_room, visibility) {
+            return Err(Error::Denied);
+        }
+    }
+    Ok(visibility)
+}
+fn enqueue(
+    tx: &Transaction<'_>,
+    auth: &CommitAuthority,
+    e: &Envelope,
+    body: &str,
+    seq: Seq,
+    allow_auto: bool,
+) -> Result<()> {
+    let control = e.relation.is_some_and(MessageRelation::control);
+    let target = e.relation.and_then(MessageRelation::target);
+    tx.execute(
+        "INSERT INTO inbox_messages( message_id, workspace_id, target_room_id,
+                target_peer_id, from_room, priority, event_kind, relation_json, state,
+                payload_json, created_seq, updated_at_ms, origin_peer_id, correlation_id,
+                related_message_id, auto_reply_allowed, coordinator_epoch )
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![
+            e.message_id.to_string(),
+            e.workspace_id.as_str(),
+            e.to_room.canonical(),
+            e.target_peer_id.as_ref().map(PeerId::as_str),
+            e.from_room.canonical(),
+            if control { 0 } else { 2 },
+            e.event_kind.as_str(),
+            e.relation.as_ref().map(json).transpose()?,
+            body,
+            seq,
+            auth.now_ms,
+            e.origin_peer_id.as_str(),
+            e.correlation_id.as_str(),
+            target.map(|id| id.to_string()),
+            allow_auto,
+            auth.coordinator_epoch
+        ],
+    )?;
+    Ok(())
+}

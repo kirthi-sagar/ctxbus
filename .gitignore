@@ -1,0 +1,14 @@
+/target/
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.pem
+*.key
+.env
+.ctxbus/
+*.archives/
+*.crt
+*.der
+*.p12
+benchmark-cache/
