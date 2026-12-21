@@ -2,7 +2,7 @@
 
 **ctxbus.tech** · A shared-context bus for terminals, rooms and devices.
 
-This workspace implements the M1 foundation of the six-milestone v2.0 design. Cargo package `core` exports the Rust library `ctxbus_core`. Transport, replication, task execution, adapters, the console and the `ctxbus` executable belong to later milestones.
+This workspace contains the M1 foundation and the [M2 transport library](crates/transport/README.md). Cargo package `core` exports the Rust library `ctxbus_core`. Replication, task execution, adapters, the console and the `ctxbus` executable belong to later milestones.
 
 ## Build and verify
 
@@ -27,7 +27,7 @@ The lockfile fixes the resolved dependency set. `rusqlite` enables `bundled`, `c
 
 - `RoomId::parse("A:a")` and `RoomId::parse("local:A:a")` identify the same room. The full identity includes the workspace, CLI and context. Each workspace has its own local database and sequence. A workspace mismatch is rejected even for the operator.
 - `Store::open` checks the migration version and checksum. Bootstrap the first registered admin exactly once. Use authenticated, locally constructed `CommitAuthority` values. Network callers must never choose the authority, clock, effective role or epoch. Host the synchronous store behind one database owner per workspace.
-- `Store::commit` takes a verifier callback over the enrolled public key in lowercase hex, canonical signing bytes and wire signature. M2 must supply Ed25519 verification. The tests inject a controlled verifier. Parse raw wire bytes with `canonical::parse` before typed deserialization to reject duplicate keys and unsafe numeric values.
+- `Store::commit` takes a verifier callback over the enrolled public key in lowercase hex, canonical signing bytes and wire signature. The transport library supplies Ed25519 verification. The tests inject a controlled verifier. Parse raw wire bytes with `canonical::parse` before typed deserialization to reject duplicate keys and unsafe numeric values.
 - An incoming message records an immutable event and a queued inbox row. Proposed facts remain proposals. Ordinary arrivals never alter a running message. An authorized control request consumes a persistent sender allowance only on its first successful commit. M3 will perform cooperative checkpoint handling.
 - Use `put_fact` for trusted local writes and `publish` to pass provenance and explicit targets. An absent expected version or zero creates a new fact. Updates require its current version. `expire_due` is bounded and skips pinned and conflicted facts. Consumers must schedule expiry and checkpoint maintenance.
 - The notebook is an immutable snapshot shared by room and clearance. Every lookup checks current permissions. Changed keys update a persistent map, so prior snapshots remain valid for active work. A private `SessionScratchpad` records in-flight tool pairs.
@@ -35,7 +35,7 @@ The lockfile fixes the resolved dependency set. `rusqlite` enables `bundled`, `c
 - `stage_offline_edit` persists a local proposal. Resume through `pending_offline_edits`, preserving stable origin counters, edit IDs and causal clocks. `merge_offline_edit` retains concurrent updates and deletions. Resolve only with the complete observed set of conflict IDs. Automatic last-writer-wins is restricted to opted-in `telemetry.ephemeral.*` facts.
 - Synchronize same-room readers using `events_after` and snapshots. Advance a cursor only after applying a page. An archived cursor requires a fresh snapshot. Cross-room changes combine acknowledged references, topic matches and explicit targets. `pending_changelogs` checks permission again and coalesces changes until `record_receipt` acknowledges the actual delivered fact sequence.
 - Acquire leases in one transaction. `renew_leases` retains the fence. Save an outbound intent before dispatch and preserve its external reference. Expired fences, stale epochs and superseded directives cannot authorize new effects. Reconcile uncertain external outcomes before retrying.
-- Enrollment secrets are random, single-use, short-lived and stored as hashes bound to a CA fingerprint. Actual CA issuance, leaf rotation and revocation are transport work. `advance_epoch` requires a trusted promotion decision from the future coordinator.
+- Enrollment secrets are random, single-use, short-lived and stored as hashes bound to a CA fingerprint. The transport library handles CA issuance, peer leaf rotation and revocation. `advance_epoch` requires a trusted promotion decision from the future coordinator.
 
 ## Persistence and recovery
 

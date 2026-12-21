@@ -1,0 +1,276 @@
+use super::*;
+use rcgen::{CertificateParams, ExtendedKeyUsagePurpose as Usage, Issuer, KeyPair};
+use std::{fs, io::Write};
+
+pub struct Identity {
+    pub peer: PeerId,
+    key: ed25519_dalek::SigningKey,
+}
+impl Identity {
+    pub fn generate(peer: PeerId) -> Result<Self> {
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).map_err(|_| Failure::Auth)?;
+        Ok(Self::from_seed(peer, seed))
+    }
+    pub fn from_seed(peer: PeerId, seed: [u8; 32]) -> Self {
+        Self {
+            peer,
+            key: ed25519_dalek::SigningKey::from_bytes(&seed),
+        }
+    }
+    pub fn public(&self) -> [u8; 32] {
+        self.key.verifying_key().to_bytes()
+    }
+    pub fn sign(&self, data: &[u8]) -> String {
+        format!("ed25519:{}", B64.encode(self.key.sign(data).to_bytes()))
+    }
+    pub fn sign_envelope(&self, e: &mut Envelope) -> Result<()> {
+        if e.origin_peer_id != self.peer {
+            return Err(Failure::Auth);
+        }
+        e.signature = self.sign(&e.signing_bytes()?);
+        Ok(())
+    }
+    pub fn attest(&self, report: &Report) -> Result<String> {
+        report.validate()?;
+        Ok(self.sign(&encode(report)?))
+    }
+    pub(crate) fn tls_key(&self) -> PrivateKeyDer<'static> {
+        // RFC 8410 PKCS#8 Ed25519 seed wrapper.
+        let mut der = vec![0x30, 46, 2, 1, 0, 0x30, 5, 6, 3, 43, 101, 112, 4, 34, 4, 32];
+        der.extend(self.key.to_bytes());
+        PrivatePkcs8KeyDer::from(der).into()
+    }
+}
+pub fn verify(key: &[u8; 32], data: &[u8], sig: &str) -> bool {
+    let Some(s) = sig
+        .strip_prefix("ed25519:")
+        .and_then(|s| B64.decode(s).ok())
+        .and_then(|s| Signature::from_slice(&s).ok())
+    else {
+        return false;
+    };
+    VerifyingKey::from_bytes(key).is_ok_and(|k| k.verify_strict(data, &s).is_ok())
+}
+struct Public([u8; 32]);
+impl rcgen::PublicKeyData for Public {
+    fn der_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ED25519
+    }
+}
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Token {
+    pub address: SocketAddr,
+    pub workspace: WorkspaceId,
+    pub fingerprint: String,
+    pub root: Vec<u8>,
+    pub(crate) secret: [u8; 32],
+}
+impl Token {
+    pub fn encode(&self) -> Result<String> {
+        Ok(B64.encode(encode(self)?))
+    }
+    pub fn parse(token: &str) -> Result<Self> {
+        let t: Self = decode(&B64.decode(token).map_err(|_| Failure::Auth)?)?;
+        t.pin()?;
+        Ok(t)
+    }
+    pub(crate) fn pin(&self) -> Result<()> {
+        if canonical::digest(&self.root) != self.fingerprint {
+            return Err(Failure::Auth);
+        }
+        Ok(())
+    }
+}
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+pub struct Authority {
+    pub(crate) root: Vec<u8>,
+    issuer: Issuer<'static, KeyPair>,
+    pub(crate) dir: PathBuf,
+}
+impl Authority {
+    pub fn open(dir: &Path) -> Result<Self> {
+        local::private_dir(dir)?;
+        let path = dir.join("ca.key");
+        let mut params = CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "ctxbus cluster CA");
+        let key = if path.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if path.symlink_metadata()?.permissions().mode() & 0o077 != 0 {
+                    return Err(Failure::Auth);
+                }
+            }
+            KeyPair::try_from(fs::read(&path)?.as_slice())?
+        } else {
+            let key = KeyPair::generate()?;
+            write_new(&path, &key.serialize_der())?;
+            key
+        };
+        let cert = dir.join("ca.der");
+        let root = if cert.exists() {
+            fs::read(cert)?
+        } else {
+            let der = params.self_signed(&key)?.der().to_vec();
+            write_new(&cert, &der)?;
+            der
+        };
+        Ok(Self {
+            root,
+            issuer: Issuer::new(params, key),
+            dir: dir.into(),
+        })
+    }
+    pub fn root_der(&self) -> Vec<u8> {
+        self.root.clone()
+    }
+    pub(crate) fn issue(&self, key: [u8; 32]) -> Result<Vec<u8>> {
+        let params = self.leaf(false)?;
+        let expires = params.not_after.unix_timestamp() * 1000;
+        let cert = params.signed_by(&Public(key), &self.issuer)?.der().to_vec();
+        write_new(
+            &self.dir.join(canonical::digest(&cert)),
+            &encode(&(key, expires))?,
+        )?;
+        Ok(cert)
+    }
+    fn leaf(&self, server: bool) -> Result<CertificateParams> {
+        let names: Vec<String> = if server {
+            vec!["ctxbus.internal".into()]
+        } else {
+            vec![]
+        };
+        let mut p = CertificateParams::new(names)?;
+        p.distinguished_name.push(
+            rcgen::DnType::CommonName,
+            if server {
+                "ctxbus server"
+            } else {
+                "ctxbus peer"
+            },
+        );
+        let t = time::OffsetDateTime::now_utc();
+        p.not_before = t - time::Duration::minutes(1);
+        p.not_after = t + time::Duration::hours(24);
+        p.extended_key_usages = vec![if server {
+            Usage::ServerAuth
+        } else {
+            Usage::ClientAuth
+        }];
+        p.serial_number = Some(rcgen::SerialNumber::from_slice(
+            MessageId::fresh().0.as_bytes(),
+        ));
+        Ok(p)
+    }
+    pub(crate) fn check_leaf(&self, cert: &[u8], key: &[u8; 32]) -> Result<()> {
+        let record = fs::read(self.dir.join(canonical::digest(cert))).map_err(|_| Failure::Auth)?;
+        let (stored, expires): ([u8; 32], i64) = decode(&record)?;
+        if stored != *key || expires <= now() {
+            return Err(Failure::Auth);
+        }
+        Ok(())
+    }
+    pub fn revoke(&self, cert: &[u8]) -> Result<()> {
+        let file = self.dir.join(canonical::digest(cert));
+        fs::rename(&file, file.with_extension("revoked"))?;
+        Ok(())
+    }
+    pub(crate) fn tls(&self) -> Result<ServerConfig> {
+        let key = KeyPair::generate()?;
+        let cert = self.leaf(true)?.signed_by(&key, &self.issuer)?;
+        let provider = ring_provider();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots(&self.root)?),
+            provider.clone(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .map_err(|_| Failure::Auth)?;
+        let mut cfg = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )?;
+        cfg.max_early_data_size = 0;
+        cfg.send_tls13_tickets = 0;
+        Ok(cfg)
+    }
+}
+fn roots(root: &[u8]) -> Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(root.to_vec()))?;
+    Ok(roots)
+}
+pub(crate) fn tls(root: &[u8], id: &Identity, cert: Option<&[u8]>) -> Result<ClientConfig> {
+    let cfg = ClientConfig::builder_with_provider(ring_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots(root)?);
+    let mut cfg = match cert {
+        Some(c) => {
+            cfg.with_client_auth_cert(vec![CertificateDer::from(c.to_vec())], id.tls_key())?
+        }
+        None => cfg.with_no_client_auth(),
+    };
+    cfg.enable_early_data = false;
+    Ok(cfg)
+}
+// Ring is the explicitly selected provider on all lanes.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn mutual_tls_and_untrusted_root() {
+        let d = tempfile::tempdir().unwrap();
+        let ca = Authority::open(&d.path().join("ca")).unwrap();
+        let other = Authority::open(&d.path().join("other")).unwrap();
+        let id = Identity::generate(PeerId::new("peer").unwrap()).unwrap();
+        let leaf = ca.issue(id.public()).unwrap();
+        let reopened = Authority::open(&d.path().join("ca")).unwrap();
+        for root in [&ca.root, &other.root] {
+            let mut cfg = tls(root, &id, Some(&leaf)).unwrap();
+            cfg.alpn_protocols = vec![];
+            let accept = tokio_rustls::TlsAcceptor::from(Arc::new(reopened.tls().unwrap()));
+            let connect = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+            let (a, b) = tokio::io::duplex(65536);
+            let (s, c) = tokio::join!(
+                accept.accept(a),
+                connect.connect("ctxbus.internal".try_into().unwrap(), b)
+            );
+            if root == &ca.root {
+                c.unwrap();
+                assert_eq!(
+                    s.unwrap().get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+                    leaf
+                )
+            } else {
+                assert!(c.is_err())
+            }
+        }
+    }
+}

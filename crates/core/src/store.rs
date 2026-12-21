@@ -218,3 +218,19 @@ impl Store {
         })
     }
 }
+
+impl Store {
+    /// Resolve authenticated session claims against the current peer registration.
+    pub fn registered_peer(&self, id: &PeerId, key: &[u8; 32]) -> Result<Principal> {
+        let p = principal(&self.db, id)?;
+        let stored: String = self.db.query_row(
+            "SELECT public_key_ed25519 FROM peers WHERE peer_id=?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )?;
+        if stored != canonical::hex(key) {
+            return Err(Error::Denied);
+        }
+        Ok(p)
+    }
+}
