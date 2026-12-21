@@ -1,0 +1,403 @@
+mod common;
+use common::*;
+use ctxbus_coordinator::{Fault, Writer, scheduler::*};
+use ctxbus_core::{ranker::PeerCandidate, *};
+use ctxbus_transport::Identity;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio::{
+    sync::Notify,
+    time::{Duration, timeout},
+};
+fn setup() -> (
+    tempfile::TempDir,
+    Identity,
+    Scheduler,
+    Writer,
+    Vec<PeerCandidate>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = reopen(&dir);
+    let mut admin = peer("T0", "A:a", AccessTier::Admin);
+    let id = Identity::generate(admin.id.clone()).unwrap();
+    admin.public_key = id.public();
+    db.bootstrap_admin(&admin).unwrap();
+    let writer = Writer::start(db, admin.id).unwrap();
+    let peers = ["T0", "T4"].map(|p| PeerCandidate {
+        peer_id: PeerId::new(p).unwrap(),
+        room_id: room(),
+        delivery_mode: DeliveryMode::Auto,
+        last_seq: 1,
+        hardware: hardware(),
+        ram_avail_mb: 4096,
+        load_pct: 20.,
+        healthy: true,
+        authenticated: true,
+        caught_up: true,
+        heartbeat_age: Duration::ZERO,
+        in_flight: 0,
+    });
+    (
+        dir,
+        id,
+        Scheduler::new(writer.clone()),
+        writer,
+        peers.to_vec(),
+    )
+}
+fn signed(id: &Identity, relation: Option<MessageRelation>) -> Envelope {
+    let mut e = message();
+    e.relation = relation;
+    e.event_kind = match relation {
+        Some(MessageRelation::Amend { .. }) => EventKind::AmendRequest,
+        Some(MessageRelation::Cancel { .. }) => EventKind::CancelRequest,
+        _ => EventKind::UserInput,
+    };
+    id.sign_envelope(&mut e).unwrap();
+    e
+}
+async fn fast(step: Step) -> ctxbus_coordinator::Result<Value> {
+    step.checkpoint()?;
+    Ok(json!("ok"))
+}
+#[tokio::test]
+async fn independent_progress_and_causal_order() {
+    let (_d, id, s, _, peers) = setup();
+    let gate = Arc::new(Notify::new());
+    let g = gate.clone();
+    let first = signed(&id, None);
+    let parent = first.message_id;
+    let slow = s
+        .submit(first, 0, &peers, move |step| async move {
+            g.notified().await;
+            fast(step).await
+        })
+        .await
+        .unwrap();
+    let independent = s
+        .submit(
+            signed(&id, Some(MessageRelation::Independent)),
+            0,
+            &peers,
+            fast,
+        )
+        .await
+        .unwrap();
+    let other = timeout(Duration::from_secs(2), independent.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let next = s
+        .submit(
+            signed(
+                &id,
+                Some(MessageRelation::FollowUp {
+                    target_msg_id: parent,
+                }),
+            ),
+            0,
+            &peers,
+            move |st| async move {
+                tx.send(st.observed_seq).unwrap();
+                fast(st).await
+            },
+        )
+        .await
+        .unwrap();
+    gate.notify_one();
+    let result = slow.wait().await.unwrap();
+    assert_ne!(other.peer, result.peer);
+    assert!(!result.cancelled);
+    assert!(rx.await.unwrap() >= result.seq);
+    next.wait().await.unwrap();
+}
+#[tokio::test]
+async fn burst_500() {
+    let (_d, id, s, w, peers) = setup();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..500 {
+        let s = s.clone();
+        let peers = peers.clone();
+        let e = signed(&id, None);
+        set.spawn(async move {
+            s.submit(e, 0, &peers, fast)
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap()
+        });
+    }
+    let mut seq = std::collections::BTreeSet::new();
+    timeout(Duration::from_secs(90), async {
+        while let Some(r) = set.join_next().await {
+            let c = r.unwrap();
+            assert!(!c.cancelled);
+            seq.insert(c.seq);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(seq.len(), 500);
+    assert_eq!(
+        w.execute(Priority::P0, |db, _| db.head()).await.unwrap(),
+        1000
+    );
+}
+#[tokio::test]
+async fn safe_cancel_and_amend_and_late_control() {
+    for amend in [false, true] {
+        let (_d, id, s, w, peers) = setup();
+        let gate = Arc::new(Notify::new());
+        let g = gate.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let e = signed(&id, None);
+        let target_msg_id = e.message_id;
+        let first = s
+            .submit(e, 0, &peers, move |step| async move {
+                tx.send(()).unwrap();
+                g.notified().await;
+                step.checkpoint()?;
+                panic!("passed cancelled checkpoint")
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap();
+        let relation = if amend {
+            MessageRelation::Amend { target_msg_id }
+        } else {
+            MessageRelation::Cancel { target_msg_id }
+        };
+        let control = s
+            .submit(signed(&id, Some(relation)), 0, &peers, fast)
+            .await
+            .unwrap();
+        gate.notify_one();
+        assert!(first.wait().await.unwrap().cancelled);
+        control.wait().await.unwrap();
+        for _ in 0..2 {
+            s.submit(signed(&id, Some(relation)), 0, &peers, fast)
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            s.submit(signed(&id, Some(relation)), 0, &peers, fast).await,
+            Err(Fault::Storage(Error::RateLimited))
+        ));
+        let events = w
+            .execute(Priority::P0, |db, a| {
+                db.events_after(&a.peer_id, &room(), 0, 30)
+            })
+            .await
+            .unwrap();
+        assert!(
+            events
+                .events
+                .iter()
+                .any(|e| e.event_kind == EventKind::Changelog)
+        );
+    }
+}
+#[tokio::test]
+async fn invalid_dependencies_hops_and_epoch() {
+    let (_d, id, s, w, mut peers) = setup();
+    let mut e = message();
+    e.relation = Some(MessageRelation::FollowUp {
+        target_msg_id: e.message_id,
+    });
+    assert!(matches!(
+        s.submit(e, 0, &peers, fast).await,
+        Err(Fault::Cycle)
+    ));
+    let unknown = MessageRelation::FollowUp {
+        target_msg_id: MessageId::fresh(),
+    };
+    assert!(matches!(
+        s.submit(signed(&id, Some(unknown)), 0, &peers, fast).await,
+        Err(Fault::UnknownTarget)
+    ));
+    assert!(matches!(
+        s.submit(signed(&id, None), 4, &peers, fast).await,
+        Err(Fault::Limit)
+    ));
+    let mut e = message();
+    e.hop_count = 7;
+    assert!(matches!(
+        s.submit(e, 0, &peers, fast).await,
+        Err(Fault::Limit)
+    ));
+    for p in &mut peers {
+        p.caught_up = false
+    }
+    assert!(matches!(
+        s.submit(signed(&id, None), 0, &peers, fast).await,
+        Err(Fault::NoPeer)
+    ));
+    w.observe_authenticated_epoch(2);
+    assert!(matches!(w.check(Priority::P0), Err(Fault::Fenced)));
+}
+#[test]
+fn raw_tty_coalesces_until_turn_boundary() {
+    let mut inbox = Inbox::default();
+    let a = MessageId::fresh();
+    let b = MessageId::fresh();
+    inbox.enqueue(2, b);
+    inbox.enqueue(1, a);
+    inbox.enqueue(2, b);
+    assert!(inbox.drain(true).is_empty());
+    assert_eq!(inbox.drain(false), [a, b]);
+    assert!(inbox.drain(false).is_empty());
+}
+#[tokio::test]
+async fn disconnect_expires_lease_before_next_checkpoint() {
+    let (_d, id, s, w, peers) = setup();
+    let e = signed(&id, None);
+    let sender = e.origin_peer_id.clone();
+    let msg = e.message_id;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let t = s
+        .submit(e, 0, &peers, move |step| async move {
+            tx.send(()).unwrap();
+            gate.await.unwrap();
+            fast(step).await
+        })
+        .await
+        .unwrap();
+    rx.await.unwrap();
+    let acquire = |id| {
+        w.execute(Priority::P2, move |db, a| {
+            db.acquire_leases(a, id, &["repo".into()], 30000)
+        })
+    };
+    let before = acquire(msg).await.unwrap();
+    s.disconnect(&sender).await.unwrap();
+    let after = acquire(MessageId::fresh()).await.unwrap();
+    assert!(after["repo"] > before["repo"]);
+    release.send(()).unwrap();
+    assert!(t.wait().await.unwrap().cancelled);
+}
+#[tokio::test]
+async fn completion_wins_once_and_late_cancel_runs_normally() {
+    let (_d, id, s, w, peers) = setup();
+    let e = signed(&id, None);
+    let target_msg_id = e.message_id;
+    let first = s
+        .submit(e.clone(), 0, &peers, fast)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let retry = s
+        .submit(e, 0, &peers, |_| async { panic!("duplicate execution") })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(retry.seq, first.seq);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let cancel = signed(&id, Some(MessageRelation::Cancel { target_msg_id }));
+    let late = s
+        .submit(cancel, 0, &peers, move |step| async move {
+            tx.send(step.observed_seq).unwrap();
+            fast(step).await
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(!late.cancelled);
+    assert!(rx.await.unwrap() >= first.seq);
+    assert_eq!(w.heartbeat().await.unwrap(), (1, late.seq));
+}
+#[tokio::test]
+async fn cancel_reports_acknowledged_effect_without_repeating_it() {
+    use ctxbus_core::store::OutboundIntent;
+    let (_d, id, s, w, peers) = setup();
+    let e = signed(&id, None);
+    let target_msg_id = e.message_id;
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let runner = w.clone();
+    let first = s
+        .submit(e, 0, &peers, move |step| async move {
+            let intent = OutboundIntent {
+                id: DeliveryId::fresh(),
+                message_id: target_msg_id,
+                target: room(),
+                target_peer: None,
+                idempotency_key: "publish".into(),
+                external_ref: Some("pr-81".into()),
+                payload: Value::Null,
+                lease: None,
+            };
+            runner
+                .dispatch(intent, |_, _| async { DeliveryState::Acked })
+                .await?;
+            tx.send(()).unwrap();
+            gate.await.unwrap();
+            fast(step).await
+        })
+        .await
+        .unwrap();
+    rx.await.unwrap();
+    let request = signed(&id, Some(MessageRelation::Cancel { target_msg_id }));
+    let control = s
+        .submit(request, 0, &peers, |_| async {
+            panic!("cancel replayed effect")
+        })
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let end = first.wait().await.unwrap();
+    assert!(end.cancelled);
+    control.wait().await.unwrap();
+    let events = w
+        .execute(Priority::P0, |db, a| {
+            db.events_after(&a.peer_id, &room(), 0, 30)
+        })
+        .await
+        .unwrap();
+    let event = events.events.iter().find(|e| e.seq == end.seq).unwrap();
+    assert_eq!(event.event_kind, EventKind::Changelog);
+    assert_eq!(event.payload["data"]["completed_effects"][0][0], "pr-81");
+    assert!(w.recover_outbox().await.unwrap().is_empty());
+}
+#[tokio::test]
+async fn overlapping_paths_serialize_even_on_independent_peers() {
+    let (_d, id, s, _, peers) = setup();
+    let mut first = signed(&id, None);
+    first.affected_paths = vec!["src/./main.rs".into()];
+    id.sign_envelope(&mut first).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let slow = s
+        .submit(first, 0, &peers, move |step| async move {
+            rx.await.unwrap();
+            fast(step).await
+        })
+        .await
+        .unwrap();
+    let mut next = signed(&id, Some(MessageRelation::Independent));
+    next.affected_paths = vec!["src/main.rs".into()];
+    id.sign_envelope(&mut next).unwrap();
+    let (observed, mut seq) = tokio::sync::oneshot::channel();
+    let queued = s
+        .submit(next, 0, &peers, move |step| async move {
+            observed.send(step.observed_seq).unwrap();
+            fast(step).await
+        })
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_millis(150), &mut seq).await.is_err());
+    tx.send(()).unwrap();
+    let done = slow.wait().await.unwrap();
+    assert!(seq.await.unwrap() >= done.seq);
+    queued.wait().await.unwrap();
+}

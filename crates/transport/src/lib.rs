@@ -292,3 +292,6 @@ mod client_tests {
         ));
     }
 }
+
+// Shared stream interfaces used by the replication transport.
+pub use futures_util::{Stream, StreamExt};

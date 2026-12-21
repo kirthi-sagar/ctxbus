@@ -72,6 +72,7 @@ impl Store {
             archive_dir: archive.into(),
             snapshots: BTreeMap::new(),
             data_version: 0,
+            fence: None,
         })
     }
 }

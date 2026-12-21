@@ -2,7 +2,7 @@
 
 **ctxbus.tech** · A shared-context bus for terminals, rooms and devices.
 
-This workspace contains the M1 foundation and the [M2 transport library](crates/transport/README.md). Cargo package `core` exports the Rust library `ctxbus_core`. Replication, task execution, adapters, the console and the `ctxbus` executable belong to later milestones.
+The workspace contains the M1 core engine, the [M2 transport library](crates/transport/README.md) and the [M3 coordinator](crates/coordinator/README.md). Adapters, the console and the executable belong to later milestones.
 
 ## Build and verify
 
@@ -35,7 +35,7 @@ The lockfile fixes the resolved dependency set. `rusqlite` enables `bundled`, `c
 - `stage_offline_edit` persists a local proposal. Resume through `pending_offline_edits`, preserving stable origin counters, edit IDs and causal clocks. `merge_offline_edit` retains concurrent updates and deletions. Resolve only with the complete observed set of conflict IDs. Automatic last-writer-wins is restricted to opted-in `telemetry.ephemeral.*` facts.
 - Synchronize same-room readers using `events_after` and snapshots. Advance a cursor only after applying a page. An archived cursor requires a fresh snapshot. Cross-room changes combine acknowledged references, topic matches and explicit targets. `pending_changelogs` checks permission again and coalesces changes until `record_receipt` acknowledges the actual delivered fact sequence.
 - Acquire leases in one transaction. `renew_leases` retains the fence. Save an outbound intent before dispatch and preserve its external reference. Expired fences, stale epochs and superseded directives cannot authorize new effects. Reconcile uncertain external outcomes before retrying.
-- Enrollment secrets are random, single-use, short-lived and stored as hashes bound to a CA fingerprint. The transport library handles CA issuance, peer leaf rotation and revocation. `advance_epoch` requires a trusted promotion decision from the future coordinator.
+- Enrollment secrets are random, single-use, short-lived and stored as hashes bound to a CA fingerprint. The transport library handles CA issuance, peer leaf rotation and revocation. `advance_epoch` requires a trusted promotion decision from the coordinator.
 
 ## Persistence and recovery
 

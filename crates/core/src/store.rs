@@ -13,7 +13,7 @@ use crate::{
     *,
 };
 pub use events::{CommitOutcome, ContextEvent, EventPage};
-pub use maintenance::{ArchiveAnchor, ArchiveManifest, CheckpointMode, WalStats};
+pub use maintenance::{ArchiveAnchor, ArchiveManifest, CheckpointMode, StagedStore, WalStats};
 pub use operations::{
     EnrollmentSecret, FenceOutcome, OutboundIntent, PeerRegistration, PendingDelivery,
 };
@@ -34,6 +34,7 @@ pub struct Store {
     archive_dir: PathBuf,
     snapshots: BTreeMap<(RoomId, AccessTier), Arc<RoomSnapshot>>,
     data_version: i64,
+    fence: Option<Arc<std::sync::RwLock<CoordinatorEpoch>>>,
 }
 /// Minted by the trusted local coordinator after peer authentication.
 /// Never deserialize this authority from a request.
@@ -134,6 +135,10 @@ impl Store {
             |r| r.get(0),
         )?)
     }
+    /// Serialize the final SQLite commit with authenticated higher epoch observations.
+    pub fn bind_fence(&mut self, fence: Arc<std::sync::RwLock<CoordinatorEpoch>>) {
+        self.fence = Some(fence);
+    }
     fn write<T>(
         &mut self,
         authority: &CommitAuthority,
@@ -147,6 +152,17 @@ impl Store {
         }
         let actor = principal(&tx, &authority.peer_id)?;
         let result = action(&tx, &actor)?;
+        let guard = self
+            .fence
+            .as_ref()
+            .map(|f| f.read().map_err(|_| Error::StaleEpoch))
+            .transpose()?;
+        if guard
+            .as_deref()
+            .is_some_and(|epoch| *epoch != authority.coordinator_epoch)
+        {
+            return Err(Error::StaleEpoch);
+        }
         tx.commit()?;
         Ok(result)
     }

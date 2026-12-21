@@ -583,7 +583,8 @@ impl Store {
                 params![p.room.workspace().as_str(), id.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            if epoch != auth.coordinator_epoch {
+            // A promoted coordinator may quarantine ambiguous work, never replay it.
+            if epoch != auth.coordinator_epoch && !(epoch < auth.coordinator_epoch && matches!(next,DeliveryState::Uncertain|DeliveryState::Superseded)) {
                 return Err(Error::StaleEpoch);
             }
             use DeliveryState::*;
@@ -644,5 +645,91 @@ impl Store {
             )?;
             Ok(())
         })
+    }
+}
+
+impl Store {
+    pub fn inbox_state(
+        &self,
+        auth: &CommitAuthority,
+        id: MessageId,
+    ) -> Result<(InboxState, Option<Seq>)> {
+        admin(&principal(&self.db, &auth.peer_id)?)?;
+        if self.epoch()? != auth.coordinator_epoch {
+            return Err(Error::StaleEpoch);
+        }
+        let (s, seq): (String, Option<Seq>) = self
+            .db
+            .query_row(
+                "SELECT state,completed_seq FROM inbox_messages WHERE message_id=?1",
+                [id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        Ok((s.parse()?, seq))
+    }
+    pub fn claim_message(&mut self, auth: &CommitAuthority, id: MessageId) -> Result<Seq> {
+        self.write(auth, |tx, p| {
+            admin(p)?;
+            if tx.execute(
+                "UPDATE inbox_messages SET state='running',updated_at_ms=?2,coordinator_epoch=?3
+             WHERE message_id=?1 AND state='queued'",
+                params![id.to_string(), auth.now_ms, auth.coordinator_epoch],
+            )? != 1
+            {
+                return Err(Error::Busy);
+            }
+            counter(tx, "head_seq")
+        })
+    }
+    pub fn expire_message_leases(
+        &mut self,
+        auth: &CommitAuthority,
+        id: MessageId,
+    ) -> Result<usize> {
+        self.write(auth,|tx,p|{admin(p)?;
+            Ok(tx.execute("UPDATE resource_leases SET expires_at_ms=?1 WHERE holder_msg_id=?2 AND expires_at_ms>?1",params![auth.now_ms,id.to_string()])?)
+        })
+    }
+    /// Completion, lease release and the retrospective effect record are indivisible.
+    pub fn finish_message(
+        &mut self,
+        auth: &CommitAuthority,
+        id: MessageId,
+        cancelled: bool,
+        retroactive: Option<MessageId>,
+        output: &Value,
+    ) -> Result<Seq> {
+        self.write(auth,|tx,p|{
+            admin(p)?;
+            let target:String=tx.query_row("SELECT target_room_id FROM inbox_messages
+              WHERE message_id=?1 AND state='running' AND coordinator_epoch=?2",params![id.to_string(),auth.coordinator_epoch],|r|r.get(0)).optional()?.ok_or(Error::Busy)?;
+            let mut query=tx.prepare("SELECT external_ref,delivery_id FROM outbound_deliveries
+              WHERE source_message_id=?1 AND delivery_state='acked' ORDER BY intent_seq")?;
+            let effects=query.query_map([retroactive.unwrap_or(id).to_string()],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let kind=if cancelled||retroactive.is_some(){EventKind::Changelog}else{EventKind::Reply};
+            let state=if cancelled{InboxState::Cancelled}else{InboxState::Completed};
+            let body=object!({"message":id,"state":state,"related":retroactive,"completed_effects":effects,"output":SecretScrubber.scrub_json(output)?});
+            let out=append(tx,auth,p,Draft::local(&target.parse()?,kind,AccessTier::Admin,body))?;
+            tx.execute("UPDATE inbox_messages SET state=?1,completed_seq=?2,updated_at_ms=?3 WHERE message_id=?4",params![state.as_str(),out.seq,auth.now_ms,id.to_string()])?;
+            tx.execute("UPDATE resource_leases SET expires_at_ms=?1 WHERE holder_msg_id=?2 AND expires_at_ms>?1",params![auth.now_ms,id.to_string()])?;
+            Ok(out.seq)
+        })
+    }
+}
+
+impl Store {
+    /// Called only on the owning writer thread. Never re-send dispatched intents.
+    pub fn begin_dispatch(&mut self, auth: &CommitAuthority, id: DeliveryId) -> Result<()> {
+        let state: String = self.db.query_row(
+            "SELECT delivery_state FROM outbound_deliveries WHERE delivery_id=?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )?;
+        if state != "intent_logged" {
+            return Err(Error::Busy);
+        }
+        self.transition_delivery(auth, id, DeliveryState::Dispatched)
     }
 }

@@ -347,3 +347,159 @@ impl Store {
         self.stats(busy, total, done)
     }
 }
+
+/// Sealed workspace image for standby installation. Sparse blocks avoid
+/// shipping empty SQLite pages. The witness stores the encoded bytes only.
+#[derive(Serialize, Deserialize)]
+pub struct RecoveryImage {
+    workspace: WorkspaceId,
+    epoch: u64,
+    head: u64,
+    len: usize,
+    hash: String,
+    blocks: Vec<(usize, Vec<u8>)>,
+    archives: Vec<(String, Vec<u8>)>,
+}
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+impl Store {
+    fn scratch(&self) -> Scratch {
+        Scratch(
+            self.archive_dir
+                .with_file_name(format!(".ctxbus-{}.db", Uuid::now_v7())),
+        )
+    }
+    pub fn image(&self) -> Result<Vec<u8>> {
+        self.verify_chain()?;
+        let tmp = self.scratch();
+        self.db.backup(
+            rusqlite::MAIN_DB,
+            &tmp.0,
+            None::<fn(rusqlite::backup::Progress)>,
+        )?;
+        let bytes = fs::read(&tmp.0)?;
+        let blocks = bytes
+            .chunks(256)
+            .enumerate()
+            .filter(|(_, part)| part.iter().any(|b| *b != 0))
+            .map(|(i, b)| (i, b.to_vec()))
+            .collect();
+        let mut archives = vec![];
+        let mut q = self
+            .db
+            .prepare("SELECT archive_path FROM archive_segments ORDER BY first_seq")?;
+        for name in q.query_map([], |r| r.get::<_, String>(0))? {
+            let name = name?;
+            let data = fs::read(self.archive_dir.join(&name))?;
+            archives.push((name, data));
+        }
+        Ok(serde_json::to_vec(&RecoveryImage {
+            workspace: self.workspace.clone(),
+            epoch: self.epoch()?,
+            head: self.head()?,
+            len: bytes.len(),
+            hash: canonical::digest(&bytes),
+            blocks,
+            archives,
+        })?)
+    }
+    /// Install only a verified checkpoint obtained from the trusted replication layer.
+    pub fn install_image(&mut self, bytes: &[u8]) -> Result<()> {
+        let image: RecoveryImage = serde_json::from_slice(bytes)?;
+        if image.workspace != self.workspace
+            || image.epoch < self.epoch()?
+            || image.head < self.head()?
+        {
+            return Err(Error::StaleEpoch);
+        }
+        let mut data = vec![0u8; image.len];
+        for (i, b) in image.blocks {
+            let off = i.checked_mul(256).ok_or(Error::Overflow)?;
+            data.get_mut(off..)
+                .and_then(|s| s.get_mut(..b.len()))
+                .ok_or(Error::Schema)?
+                .copy_from_slice(&b);
+        }
+        if canonical::digest(&data) != image.hash {
+            return Err(Error::Integrity(image.head));
+        }
+        let tmp = self.scratch();
+        let mut file = File::create_new(&tmp.0)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        drop(file);
+        if !image.archives.is_empty() {
+            fs::create_dir_all(&self.archive_dir)?;
+        }
+        for (name, data) in image.archives {
+            if Path::new(&name).file_name() != Some(name.as_ref()) || !name.ends_with(".jsonl") {
+                return Err(Error::Schema);
+            }
+            let path = self.archive_dir.join(name);
+            if path.exists() {
+                if fs::read(path)? != data {
+                    return Err(Error::Integrity(image.head));
+                }
+            } else {
+                let mut file = File::create_new(path)?;
+                file.write_all(&data)?;
+                file.sync_all()?;
+            }
+        }
+        let mut check = Self::open(
+            &tmp.0,
+            StoreConfig {
+                workspace: self.workspace.clone(),
+                now_ms: 0,
+            },
+        )?;
+        check.archive_dir = self.archive_dir.clone();
+        check.integrity_check()?;
+        if check.verify_chain()?.seq != image.head || check.epoch()? != image.epoch {
+            return Err(Error::Integrity(image.head));
+        }
+        drop(check);
+        self.db.restore(
+            rusqlite::MAIN_DB,
+            &tmp.0,
+            None::<fn(rusqlite::backup::Progress)>,
+        )?;
+        self.snapshots.clear();
+        Ok(())
+    }
+    pub fn staged_copy(&self) -> Result<StagedStore> {
+        let tmp = self.scratch();
+        self.db.backup(
+            rusqlite::MAIN_DB,
+            &tmp.0,
+            None::<fn(rusqlite::backup::Progress)>,
+        )?;
+        let mut db = Self::open(
+            &tmp.0,
+            StoreConfig {
+                workspace: self.workspace.clone(),
+                now_ms: 0,
+            },
+        )?;
+        db.archive_dir = self.archive_dir.clone();
+        Ok(StagedStore { db, _tmp: tmp })
+    }
+    pub fn free_space(&self) -> Result<u64> {
+        let path = Path::new(self.db.path().ok_or(Error::Schema)?).canonicalize()?;
+        sysinfo::Disks::new_with_refreshed_list()
+            .list()
+            .iter()
+            .filter(|d| path.starts_with(d.mount_point()))
+            .max_by_key(|d| d.mount_point().components().count())
+            .map(|d| d.available_space())
+            .ok_or(Error::Missing)
+    }
+}
+pub struct StagedStore {
+    pub db: Store,
+    _tmp: Scratch,
+}
