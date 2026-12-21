@@ -127,6 +127,7 @@ impl Writer {
         let mut owners = group.monitor(stop.clone());
         let (tx, rx) = tokio::sync::watch::channel::<Option<(u64, Writer)>>(None);
         tokio::spawn(async move {
+            let mut retained: Option<(u64, Writer)> = None;
             loop {
                 tokio::select! {
                     _=stop.cancelled()=>break,
@@ -134,29 +135,57 @@ impl Writer {
                     changed=owners.changed()=>if changed.is_err(){break}
                 }
                 let current = *owners.borrow_and_update();
-                if let Some((id, w)) = tx.borrow().as_ref() {
-                    if current == Some((*id, w.epoch())) && w.check(Priority::P0).is_ok() {
+                let Some((id, epoch)) = current else {
+                    // Unknown authority withdraws readiness, but is not evidence
+                    // of a newer epoch. Cached handles still require fresh quorum
+                    // for every execute, heartbeat and dispatch.
+                    tx.send_replace(None);
+                    continue;
+                };
+                if let Some((owner, w)) = &retained {
+                    let health = w.check(Priority::P0);
+                    if (*owner, w.epoch()) == (id, epoch) && !matches!(health, Err(Fault::Fenced)) {
+                        // Pressure is local to this writer. Reopening its database
+                        // must not clear backpressure.
+                        if health.is_err() {
+                            tx.send_replace(None);
+                            continue;
+                        }
+                        if tx.borrow().is_none()
+                            && w.heartbeat().await.is_ok()
+                            && !stop.is_cancelled()
+                            && *owners.borrow() == current
+                        {
+                            tx.send_replace(retained.clone());
+                        }
                         continue;
                     }
                     w.observe_authenticated_epoch(u64::MAX);
+                    retained = None;
+                    tx.send_replace(None);
                 }
-                tx.send_replace(None);
-                let Some((id, epoch)) = current else { continue };
                 let factory = open.clone();
                 let Ok(Ok(db)) = tokio::task::spawn_blocking(move || factory(id)).await else {
                     tracing::warn!(id, "data store unavailable");
                     continue;
                 };
                 match Self::replicated(group.clone(), id, db, admin.clone()).await {
-                    Ok(w) if w.epoch() == epoch && w.heartbeat().await.is_ok() => {
-                        tx.send_replace(Some((id, w)));
+                    Ok(w)
+                        if w.epoch() == epoch
+                            && w.heartbeat().await.is_ok()
+                            && !stop.is_cancelled()
+                            && *owners.borrow() == current =>
+                    {
+                        retained = Some((id, w));
+                        tx.send_replace(retained.clone());
                     }
                     _ => tracing::warn!(id, epoch, "waiting for recovery"),
                 }
             }
-            if let Some((_, w)) = tx.send_replace(None) {
+            if let Some((_, w)) = retained {
                 w.observe_authenticated_epoch(u64::MAX)
             }
+            tx.send_replace(None);
         });
         rx
     }

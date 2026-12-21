@@ -11,6 +11,12 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+// Embedded voters flush independent WALs. Allow multiple missed heartbeats
+// during durable writes, while keeping authority checks bounded.
+const HEARTBEAT_MS: u64 = 250;
+const READ_TIMEOUT: Duration = Duration::from_secs(3);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(6);
+
 type Res<T> = io::Result<T>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
@@ -440,9 +446,9 @@ impl Quorum {
             return Err(err("voter running"));
         }
         let cfg = openraft::Config {
-            heartbeat_interval: 60,
-            election_timeout_min: 220,
-            election_timeout_max: 440,
+            heartbeat_interval: HEARTBEAT_MS,
+            election_timeout_min: 5 * HEARTBEAT_MS,
+            election_timeout_max: 9 * HEARTBEAT_MS,
             ..Default::default()
         }
         .validate()
@@ -497,7 +503,7 @@ impl Quorum {
             let r = self.engine(id)?;
             if r.current_leader().await == Some(id) {
                 tokio::time::timeout(
-                    Duration::from_secs(1),
+                    READ_TIMEOUT,
                     r.ensure_linearizable(openraft::ReadPolicy::ReadIndex),
                 )
                 .await
@@ -523,13 +529,20 @@ impl Quorum {
         let q = self.clone();
         let (tx, rx) = tokio::sync::watch::channel(None);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(100));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                // Leave a full interval after each probe. A slow ReadIndex should
+                // not queue another immediately ahead of application writes.
+                let owner = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    _ = tx.closed() => break,
+                    result = q.active() => result.ok(),
+                };
+                tx.send_replace(owner);
                 tokio::select! {
-                    _=stop.cancelled()=>break,
-                    _=tx.closed()=>break,
-                    _=tick.tick()=>{tx.send_replace(q.active().await.ok());}
+                    _ = stop.cancelled() => break,
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(HEARTBEAT_MS)) => {}
                 }
             }
             tx.send_replace(None);
@@ -554,7 +567,7 @@ impl Quorum {
             return Ok((target, epoch));
         }
         let res = tokio::time::timeout(
-            Duration::from_secs(3),
+            WRITE_TIMEOUT,
             r.client_write(Command::Promote {
                 node: target,
                 previous: epoch,
@@ -601,7 +614,7 @@ impl Quorum {
             return Err(err("fenced"));
         }
         let result = tokio::time::timeout(
-            Duration::from_secs(3),
+            WRITE_TIMEOUT,
             r.client_write(Command::Write {
                 node,
                 epoch,

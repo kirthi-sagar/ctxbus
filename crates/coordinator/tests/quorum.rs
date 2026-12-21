@@ -1,7 +1,7 @@
 use ctxbus_coordinator::replication::Quorum;
 use tokio::time::{Duration, sleep};
 async fn active(q: &Quorum) -> (u64, u64) {
-    // Require fresh majority checks across several heartbeat intervals before
+    // Require fresh majority checks on consecutive probes before
     // using a fixture. Never retry a write or replace a fenced handle.
     tokio::time::timeout(Duration::from_secs(12), async {
         let mut previous = None;
@@ -145,7 +145,7 @@ async fn monitor_promotes_and_recovers_after_full_restart() {
 async fn automated_writer_handoff_rejects_minority_dispatch() {
     use common::*;
     use ctxbus_coordinator::Writer;
-    use ctxbus_core::{store::*, *};
+    use ctxbus_core::{PeerId, Priority};
     use std::sync::Arc;
     let d = tempfile::tempdir().unwrap();
     let q = Arc::new(Quorum::open(d.path(), 3, None).await.unwrap());
@@ -172,16 +172,7 @@ async fn automated_writer_handoff_rejects_minority_dispatch() {
         .await
         .unwrap();
     q.isolate(a, true).unwrap();
-    let intent = OutboundIntent {
-        id: DeliveryId::fresh(),
-        message_id: MessageId::fresh(),
-        target: room(),
-        target_peer: None,
-        idempotency_key: "minority".into(),
-        external_ref: None,
-        payload: serde_json::Value::Null,
-        lease: None,
-    };
+    let intent = minority_intent();
     assert!(
         w.dispatch(intent, |_, _| async { panic!("minority dispatch") })
             .await
@@ -200,8 +191,107 @@ async fn automated_writer_handoff_rejects_minority_dispatch() {
     assert_eq!(next.heartbeat().await.unwrap().1, 1);
     q.isolate(a, false).unwrap();
     assert!(w.heartbeat().await.is_err());
+    assert!(matches!(
+        w.check(Priority::P0),
+        Err(ctxbus_coordinator::Fault::Fenced)
+    ));
     stop.cancel();
     for i in 1..=3 {
         q.stop(i).await.unwrap();
+    }
+}
+
+fn minority_intent() -> ctxbus_core::store::OutboundIntent {
+    use common::room;
+    use ctxbus_core::{store::*, *};
+    OutboundIntent {
+        id: DeliveryId::fresh(),
+        message_id: MessageId::fresh(),
+        target: room(),
+        target_peer: None,
+        idempotency_key: "minority".into(),
+        external_ref: None,
+        payload: serde_json::Value::Null,
+        lease: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quorum_gap_withdraws_readiness_without_retiring_same_epoch_writer() {
+    use common::*;
+    use ctxbus_coordinator::{Fault, Writer};
+    use ctxbus_core::{PeerId, Priority};
+    use std::sync::Arc;
+    use tokio::time::timeout;
+
+    let d = tempfile::tempdir().unwrap();
+    let q = Arc::new(Quorum::open(d.path(), 3, None).await.unwrap());
+    let dirs: Vec<_> = (0..3).map(|_| fixture().0).collect();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let mut live = Writer::supervise(
+        q.clone(),
+        PeerId::new("T0").unwrap(),
+        move |id| Ok(reopen(&dirs[id as usize - 1])),
+        stop.clone(),
+    );
+    let limit = Duration::from_secs(12);
+    let (a, w) = timeout(limit, live.wait_for(Option::is_some))
+        .await
+        .unwrap()
+        .unwrap()
+        .clone()
+        .unwrap();
+    let epoch = w.epoch();
+    // No majority can elect a replacement. A cached handle must still fail closed.
+    for id in 1..=3 {
+        if id != a {
+            q.isolate(id, true).unwrap();
+        }
+    }
+    drop(
+        timeout(limit, live.wait_for(Option::is_none))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(matches!(w.heartbeat().await, Err(Fault::Fenced)));
+    assert!(matches!(
+        w.execute::<()>(Priority::P0, |_, _| panic!("minority write"))
+            .await,
+        Err(Fault::Fenced)
+    ));
+    assert!(matches!(
+        w.dispatch(minority_intent(), |_, _| async {
+            panic!("minority dispatch")
+        })
+        .await,
+        Err(Fault::Fenced)
+    ));
+    for id in 1..=3 {
+        q.isolate(id, false).unwrap();
+    }
+    let (owner, recovered) = timeout(limit, live.wait_for(Option::is_some))
+        .await
+        .unwrap()
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert_eq!((owner, recovered.epoch()), (a, epoch));
+    w.execute(Priority::P2, |db, a| {
+        db.put_fact(a, fact("x", "recovered", 0))
+    })
+    .await
+    .unwrap();
+    assert_eq!(recovered.heartbeat().await.unwrap(), (epoch, 1));
+    stop.cancel();
+    drop(
+        timeout(limit, live.wait_for(Option::is_none))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(matches!(w.check(Priority::P0), Err(Fault::Fenced)));
+    for id in 1..=3 {
+        q.stop(id).await.unwrap();
     }
 }
