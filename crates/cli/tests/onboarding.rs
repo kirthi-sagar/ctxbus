@@ -34,7 +34,7 @@ impl Client {
         String::from_utf8(out.stdout).unwrap()
     }
     fn json(&self, args: &[&str]) -> Value {
-        serde_json::from_str(&self.ok(args)).unwrap()
+        serde_json::from_str(&self.ok(&[&["--json"][..], args].concat())).unwrap()
     }
     fn fails(&self, args: &[&str]) {
         assert!(!self.cmd().args(args).output().unwrap().status.success());
@@ -347,4 +347,88 @@ fn refuses_linked_config_and_skill() {
     c.fails(&["connect", "codex"]);
     assert!(!c.home().join("SKILL.md").exists());
     assert_eq!(fs::read_to_string(outside).unwrap(), "{}");
+}
+
+#[test]
+fn first_run_guidance_and_human_output() {
+    let c = Client::new();
+    for cmd in ["card", "doctor", "peers", "status"] {
+        let out = c.cmd().arg(cmd).output().unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("ctxbus setup"), "{cmd}: {err}");
+        assert!(err.contains(if cmd == "doctor" {
+            "ctxbus init"
+        } else {
+            "ctxbus connect"
+        }));
+    }
+    for (args, expected) in [
+        (&["init"][..], &["Workspace local ready", "bus.db"][..]),
+        (
+            &["doctor"],
+            &[
+                "Health",
+                "integrity ok",
+                "Chain",
+                "CA expiry",
+                "Daemon",
+                "Hardware",
+            ],
+        ),
+        (
+            &["connect", "codex", "--dry-run"],
+            &["Would connect", "MCP", "Skill"],
+        ),
+        (&["connect", "codex"], &["Connected codex", "local:A:a"]),
+        (
+            &["register", "--cli", "A", "--ctx", "a"],
+            &["Registered", "local:A:a"],
+        ),
+        (
+            &["send", "--to", "A:a", "--intent", "review", "check logs"],
+            &["Sent", "seq"],
+        ),
+        (&["peers"], &["PEER", "ROOM", "STATE"]),
+        (&["watch", "--once"], &["local:A:a", "check logs"]),
+        (&["changelog"], &["check logs", "review"]),
+        (&["status"], &["epoch", "seq", "Daemon"]),
+        (&["conflicts"], &["No unresolved conflicts"]),
+        (&["hold", "on"], &["Hold on"]),
+        (&["hold", "off"], &["Hold off"]),
+    ] {
+        let text = c.ok(args);
+        assert!(
+            !text.contains(['{', '}']) && expected.iter().all(|s| text.contains(s)),
+            "{args:?} {text}"
+        );
+    }
+    assert_eq!(c.json(&["doctor"])["healthy"], true);
+    assert_eq!(c.json(&["card"])["room"], "local:A:a");
+    assert_eq!(
+        serde_json::from_str::<Value>(&c.ok(&["status", "--json"])).unwrap()["workspace"],
+        "local"
+    );
+}
+
+#[test]
+fn setup_reprompts_and_stops_cleanly_at_eof() {
+    let c = Client::new();
+    let mut child = c
+        .cmd()
+        .arg("setup")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"wrong\nlan\n\n127.0.0.1:8788\nbad\n192.168.1.20:8788\ncodex\nA:a\nmaybe\nn\nperhaps\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let prompts = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(prompts.contains("Choose local, lan or join") && prompts.contains("192.168.1.20:8788"));
+    assert_eq!(prompts.matches("Enter a reachable").count(), 3);
+    assert_eq!(prompts.matches("Enter yes or no").count(), 2);
+    assert!(prompts.contains("setup cancelled"));
+    assert!(!c.home().join("bus/local/bus.db").exists());
 }

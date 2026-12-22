@@ -3,6 +3,7 @@ use corebus::hardware::{BenchmarkCache, BenchmarkStatus, DiskTier, HardwareProfi
 use std::io::Write;
 
 pub struct Home {
+    pub json: bool,
     pub dir: PathBuf,
     pub ws: WorkspaceId,
 }
@@ -39,13 +40,13 @@ pub fn private_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 impl Home {
-    pub fn new(ws: WorkspaceId) -> Result<Self> {
-        let h = Self::paths(ws)?;
+    pub fn new(ws: WorkspaceId, json: bool) -> Result<Self> {
+        let h = Self::paths(ws, json)?;
         transport::local::private_dir(h.dir.parent().ok_or("invalid home")?)?;
         transport::local::private_dir(&h.dir)?;
         Ok(h)
     }
-    pub fn paths(ws: WorkspaceId) -> Result<Self> {
+    pub fn paths(ws: WorkspaceId, json: bool) -> Result<Self> {
         let base = if let Some(d) = std::env::var_os("CTXBUS_HOME") {
             PathBuf::from(d)
         } else {
@@ -59,7 +60,7 @@ impl Home {
 
         let dir = base.join(ws.as_str());
 
-        Ok(Self { dir, ws })
+        Ok(Self { dir, ws, json })
     }
     pub fn path(&self) -> PathBuf {
         self.dir.join("bus.db")
@@ -93,7 +94,7 @@ impl Home {
     }
     pub fn db(&self) -> Result<Store> {
         if !self.path().is_file() {
-            return Err("run ctxbus init first".into());
+            return Err("Workspace not initialized. Run ctxbus setup or ctxbus init first.".into());
         }
         self.open()
     }
@@ -109,7 +110,7 @@ impl Home {
     pub fn key(&self, id: PeerId, create: bool) -> Result<Arc<transport::Identity>> {
         let path = self.dir.join(format!("{}.key", id.as_str()));
         if !create && !path.is_file() {
-            return Err("unknown local signing identity".into());
+            return Err(format!("No signing key for {id}. Run ctxbus setup or ctxbus connect <cli> to enroll a terminal.").into());
         }
         Ok(Arc::new(transport::Identity::load_or_create(&path, id)?))
     }

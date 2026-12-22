@@ -8,6 +8,9 @@ use std::net::SocketAddr;
     about = "Concurrent shared-context bus for terminals, rooms and devices"
 )]
 pub struct Options {
+    /// Emit compact JSON (one object per update for streams).
+    #[arg(long, global = true)]
+    pub json: bool,
     #[arg(long, global = true, default_value = "local")]
     pub workspace: String,
     /// Signing terminal (defaults to CTXBUS_PEER or last registration).

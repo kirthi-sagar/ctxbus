@@ -34,7 +34,7 @@ impl Home {
         self.command().args(args).output().unwrap()
     }
     fn ok(&self, args: &[&str]) -> Value {
-        let o = self.raw(args);
+        let o = self.command().arg("--json").args(args).output().unwrap();
         assert!(
             o.status.success(),
             "{args:?} {}",

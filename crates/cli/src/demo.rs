@@ -32,6 +32,7 @@ pub async fn run(h: &Home) -> Result<()> {
     fs::create_dir(&path)?;
     let _scratch = Scratch(path.clone());
     let demo = Home {
+        json: h.json,
         dir: path,
         ws: h.ws.clone(),
     };
@@ -73,9 +74,13 @@ pub async fn run(h: &Home) -> Result<()> {
     {
         return Err("unexpected cross-room visibility".into());
     }
-    print(json!({"A:a":row.conflict_set,"A:d":"isolated","peers":db.room_peers(&root.peer_id)?}))?;
-    pause()?;
-    let keep = if std::io::stdin().is_terminal() {
+    let rooms =
+        json!({"A:a":row.conflict_set,"A:d":"isolated","peers":db.room_peers(&root.peer_id)?});
+    if !h.json {
+        output::demo_rooms(&rooms);
+        pause()?;
+    }
+    let keep = if !h.json && std::io::stdin().is_terminal() {
         eprintln!("Choose sibling 1 or 2");
         let mut s = String::new();
         std::io::stdin().read_line(&mut s)?;
@@ -91,8 +96,11 @@ pub async fn run(h: &Home) -> Result<()> {
         &row.conflict_ids(),
         Resolution::Keep(selected.conflict_id),
     )?;
-    print(json!({"resolved":resolved.value_json,"seq":db.verify_chain()?.seq}))?;
-    pause()?;
+    let resolution = json!({"resolved":resolved.value_json,"seq":db.verify_chain()?.seq});
+    if !h.json {
+        output::demo_resolution(&resolution);
+        pause()?;
+    }
     let q = Quorum::open(&demo.dir, 3, None).await?;
     let (old, e) = owner(&q).await?;
     q.append(old, e, serde_json::to_vec(&resolved)?).await?;
@@ -109,5 +117,15 @@ pub async fn run(h: &Home) -> Result<()> {
             q.stop(i).await?
         }
     }
-    print(json!({"embedded_voters":3,"previous":old,"active":new,"epoch":epoch,"recovered":true}))
+    let failover =
+        json!({"embedded_voters":3,"previous":old,"active":new,"epoch":epoch,"recovered":true});
+    if h.json {
+        println!(
+            "{}",
+            json!({"rooms":rooms,"resolution":resolution,"failover":failover})
+        );
+    } else {
+        output::demo_failover(&failover);
+    }
+    Ok(())
 }

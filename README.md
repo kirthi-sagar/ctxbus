@@ -40,6 +40,18 @@ ctxbus card
 
 Paste the prompt into an enrolled coding CLI. It includes a shell fallback for clients without MCP. The default card shares the room name and hub address. It contains no credentials. Check those details before sharing them.
 
+## Output for scripts
+
+Commands print text by default. Use the global `--json` flag for structured results.
+
+```sh
+ctxbus --json doctor
+ctxbus --json peers --waiting
+ctxbus --json watch --once
+```
+
+With `--json`, live watch and setup write one JSON value per update. Prompts and diagnostics go to stderr. `ctxbus mcp` always reserves stdout for JSON-RPC.
+
 ## Connect another CLI
 
 ```sh

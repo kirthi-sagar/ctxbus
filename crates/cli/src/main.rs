@@ -2,6 +2,7 @@ mod args;
 mod demo;
 mod home;
 mod onboarding;
+mod output;
 mod remote;
 mod service;
 use args::{Command, Options, TokenAction};
@@ -26,21 +27,24 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> std::process::ExitCode {
+    let options = Options::parse();
+    // The demo deliberately disconnects a voter during its failover exercise.
+    let level = if matches!(options.command, Command::Demo) {
+        tracing::Level::ERROR
+    } else {
+        tracing::Level::WARN
+    };
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(level)
         .init();
-    match run(Options::parse()).await {
+    match run(options).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ctxbus: {e}");
             std::process::ExitCode::FAILURE
         }
     }
-}
-fn print(v: Value) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(&v)?);
-    Ok(())
 }
 async fn run(o: Options) -> Result<()> {
     let ws = WorkspaceId::new(&o.workspace)?;
@@ -50,9 +54,15 @@ async fn run(o: Options) -> Result<()> {
         dry_run: true,
     } = &o.command
     {
-        return onboarding::connect(&Home::paths(ws)?, target, room.as_deref(), o.as_peer, true);
+        return onboarding::connect(
+            &Home::paths(ws, o.json)?,
+            target,
+            room.as_deref(),
+            o.as_peer,
+            true,
+        );
     }
-    let h = Home::new(ws)?;
+    let h = Home::new(ws, o.json)?;
     if matches!(
         o.command,
         Command::Mcp
@@ -78,7 +88,7 @@ async fn run(o: Options) -> Result<()> {
         Command::Card { invite } => onboarding::card(&h, o.as_peer, invite),
         Command::Init => {
             h.init()?;
-            print(json!({"database":h.path(),"workspace":h.ws}))
+            h.emit(output::init, json!({"database":h.path(),"workspace":h.ws}))
         }
         Command::Start {
             no_console,
@@ -120,16 +130,19 @@ async fn run(o: Options) -> Result<()> {
                 })
                 .ok_or("expected 1s to 10m")?;
             let hub = transport::Hub::new(h.db()?, h.ca()?, root());
-            println!(
-                "{}",
-                hub.scoped_token(
+            let token = hub
+                .scoped_token(
                     address.unwrap_or(h.address()?),
                     role.parse()?,
                     ttl,
-                    Some(&h.room(&room)?)
+                    Some(&h.room(&room)?),
                 )?
-                .encode()?
-            );
+                .encode()?;
+            if h.json {
+                println!("{}", json!({"token":token}));
+            } else {
+                println!("{token}");
+            }
             Ok(())
         }
         Command::Join {
@@ -158,7 +171,10 @@ async fn run(o: Options) -> Result<()> {
             db.registered_peer(&root(), &h.key(root(), false)?.public())?;
             let writer =
                 ctxbus_coordinator::Pair::promote_standby(db, root(), Some(fenced_epoch)).await?;
-            print(json!({"promoted":standby_db,"epoch":writer.epoch()}))
+            h.emit(
+                output::promote,
+                json!({"promoted":standby_db,"epoch":writer.epoch()}),
+            )
         }
         Command::Register {
             cli,
@@ -167,11 +183,14 @@ async fn run(o: Options) -> Result<()> {
             disk_tier,
         } => {
             h.init()?;
-            print(h.register(
-                RoomId::new(h.ws.clone(), &cli, &ctx)?,
-                mode.parse()?,
-                disk_tier,
-            )?)
+            h.emit(
+                output::register,
+                h.register(
+                    RoomId::new(h.ws.clone(), &cli, &ctx)?,
+                    mode.parse()?,
+                    disk_tier,
+                )?,
+            )
         }
         Command::Send(s) => service::send(&h, h.selected(o.as_peer)?, s).await,
         Command::Peers { room, waiting } => {
@@ -183,7 +202,7 @@ async fn run(o: Options) -> Result<()> {
                         && (!waiting || p["state"] == "waiting_on_user")
                 })
             }
-            print(view["peers"].take())
+            h.emit(output::peers, view["peers"].take())
         }
         Command::Changelog { room } => {
             let id = h.selected(o.as_peer)?;
@@ -216,7 +235,10 @@ async fn run(o: Options) -> Result<()> {
                     }
                 }
             }
-            print(json!({"changes":changes,"pending":db.pending_changelogs(&id.peer,now())?}))
+            h.emit(
+                output::changelog,
+                json!({"changes":changes,"pending":db.pending_changelogs(&id.peer,now())?}),
+            )
         }
         Command::Conflicts {
             room,
@@ -240,22 +262,26 @@ async fn run(o: Options) -> Result<()> {
                     &serde_json::from_value(json!(expect))?,
                     conflict::Resolution::Keep(serde_json::from_value(json!(keep))?),
                 )?;
-                return print(json!(row));
+                return h.emit(output::fact, json!(row));
             }
             let snap = db.snapshot(&id.peer, &room)?;
-            print(json!(
-                snap.facts
-                    .values()
-                    .filter(|v| v.status == FactStatus::Conflicted)
-                    .map(|v| v.as_ref())
-                    .collect::<Vec<_>>()
-            ))
+            h.emit(
+                output::conflicts,
+                json!(
+                    snap.facts
+                        .values()
+                        .filter(|v| v.status == FactStatus::Conflicted)
+                        .map(|v| v.as_ref())
+                        .collect::<Vec<_>>()
+                ),
+            )
         }
         Command::Hold { switch, room } => {
             let board = h.board()?;
             let room = scope(room)?;
             if let Some(s) = switch {
-                print(
+                h.emit(
+                    output::hold,
                     board
                         .apply(Action::Hold {
                             room,
@@ -265,12 +291,12 @@ async fn run(o: Options) -> Result<()> {
                 )
             } else {
                 let view = board.view(0).await?;
-                print(
+                h.emit(output::hold,
                     json!({"global":view["global_hold"],"rooms":view["rooms"].as_array().into_iter().flatten().filter(|r|room.as_ref().is_none_or(|n|r["id"]==n.canonical())).map(|r|json!({"room":r["id"],"held":r["held"]})).collect::<Vec<_>>()}),
                 )
             }
         }
-        Command::Watch { once: true, room } => {
+        Command::Watch { once, room } if once || h.json => {
             use corebus::store::RoomRequest as R;
             let id = h.selected(o.as_peer)?;
             let mut db = h.db()?;
@@ -282,13 +308,24 @@ async fn run(o: Options) -> Result<()> {
                 peer_id: id.peer.clone(),
                 ..auth(&db)?
             };
-            print(
-                json!({"snapshot":db.room_request(&a,R::Snapshot{conflicts:false})?,"status":db.room_request(&a,R::Status{state:None})?,"peers":db.room_request(&a,R::Peers)?,"recent":db.room_request(&a,R::Recent)?}),
-            )
+            let view = json!({"snapshot":db.room_request(&a,R::Snapshot{conflicts:false})?,"status":db.room_request(&a,R::Status{state:None})?,"peers":db.room_request(&a,R::Peers)?,"recent":db.room_request(&a,R::Recent)?});
+            let mut after = view["recent"]["through_seq"]
+                .as_u64()
+                .ok_or("invalid cursor")?;
+            h.emit(output::watch, view)?;
+            if !once {
+                loop {
+                    let page = db.events_after(&id.peer, &p.room, after, 256)?;
+                    for e in page.events {
+                        println!("{}", json!({"Event":e}));
+                    }
+                    after = page.through_seq;
+                    tokio::select! { _=tokio::signal::ctrl_c()=>break, _=tokio::time::sleep(std::time::Duration::from_secs(1))=>{} }
+                }
+            }
+            Ok(())
         }
-        Command::Watch { room, once: false } => {
-            ctxbus_console::tui::watch(h.board()?, scope(room)?).await
-        }
+        Command::Watch { room, .. } => ctxbus_console::tui::watch(h.board()?, scope(room)?).await,
         Command::Mcp => {
             let terminal =
                 ctxbus_adapters::Terminal::attach(h.board()?.0, h.selected(o.as_peer)?).await?;

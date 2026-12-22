@@ -1,0 +1,351 @@
+//! Present authorized command results. Keep protocol traffic out of this module.
+use super::*;
+
+impl Home {
+    pub fn emit(&self, render: fn(&Value), value: Value) -> Result<()> {
+        if self.json {
+            println!("{value}");
+        } else {
+            render(&value);
+        }
+        Ok(())
+    }
+}
+
+// Peer-supplied strings must not inject terminal controls or extra table rows.
+fn text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.replace(char::is_control, " "),
+        Value::Null => "-".into(),
+        Value::Array(a) => a.iter().map(text).collect::<Vec<_>>().join(", "),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| format!("{}={}", k.replace(char::is_control, " "), text(v)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => v.to_string(),
+    }
+}
+fn rows(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn on(v: &Value) -> &'static str {
+    if v == true { "on" } else { "off" }
+}
+fn daemon(v: &Value) -> &'static str {
+    if v["daemon_running"] == true {
+        "running"
+    } else {
+        "stopped"
+    }
+}
+
+pub fn init(v: &Value) {
+    println!(
+        "Workspace {} ready\nDatabase  {}",
+        text(&v["workspace"]),
+        text(&v["database"])
+    );
+}
+pub fn register(v: &Value) {
+    println!(
+        "Registered {} in {} ({})",
+        text(&v["peer_id"]),
+        text(&v["room"]),
+        text(&v["mode"])
+    );
+}
+pub fn promote(v: &Value) {
+    println!("Promoted {}  epoch {}", text(&v["promoted"]), v["epoch"]);
+}
+pub fn join(v: &Value) {
+    println!(
+        "Joined {} at {} as {} ({})  epoch {}",
+        text(&v["room"]),
+        text(&v["address"]),
+        text(&v["peer_id"]),
+        text(&v["role"]),
+        v["epoch"]
+    );
+    if v["role"] != "peer" {
+        println!("Replication is not attached.");
+    }
+}
+pub fn connect(v: &Value) {
+    let action = if v["dry_run"] == true {
+        "Would connect"
+    } else {
+        "Connected"
+    };
+    let peer = v["peer_id"]
+        .as_str()
+        .map(|p| format!(" as {p}"))
+        .unwrap_or_default();
+    println!(
+        "{action} {} to {}{peer}\nMCP    {}\nSkill  {}",
+        text(&v["cli"]),
+        text(&v["room"]),
+        text(&v["config"]),
+        text(&v["skill"])
+    );
+}
+pub fn send(v: &Value) {
+    let action = if v["duplicate"] == true {
+        "Already sent"
+    } else {
+        "Sent"
+    };
+    println!("{action} {}  seq {}", text(&v["message_id"]), v["seq"]);
+}
+pub fn peers(v: &Value) {
+    if rows(v).is_empty() {
+        println!("No matching peers.");
+        return;
+    }
+    let modes = rows(v).iter().any(|p| p.get("mode").is_some());
+    println!(
+        "{:<10} {:<26} {:<18} {}",
+        "PEER",
+        "ROOM",
+        "STATE",
+        if modes { "MODE" } else { "" }
+    );
+    for p in rows(v) {
+        println!(
+            "{:<10} {:<26} {:<18} {}",
+            text(&p["id"]),
+            text(&p["room"]),
+            text(&p["state"]),
+            if modes {
+                text(&p["mode"])
+            } else {
+                String::new()
+            }
+        );
+    }
+}
+pub fn status(v: &Value) {
+    if v.get("room").is_some() {
+        println!(
+            "{}  {}  epoch {}  seq {}  hold {}",
+            text(&v["room"]),
+            text(&v["peer_id"]),
+            v["epoch"],
+            v["seq"],
+            on(&v["held"])
+        );
+    } else {
+        println!(
+            "{}  {}  epoch {}  seq {}",
+            text(&v["workspace"]),
+            text(&v["mode"]),
+            v["epoch"],
+            v["seq"]
+        );
+        println!(
+            "Daemon {}  WAL {} bytes  archive seq {}",
+            daemon(v),
+            v["wal_bytes"],
+            v["archive_seq"]
+        );
+        let process = if v["daemon_running"] == true {
+            "Daemon"
+        } else {
+            "CLI"
+        };
+        println!(
+            "{process} PID {}  RSS {} KiB",
+            v["pid"],
+            text(&v["process_rss_kib"])
+        );
+        println!(
+            "Global hold {}  held rooms {}  conflicts {}",
+            on(&v["global_hold"]),
+            rows(&v["held_rooms"]).len(),
+            v["conflicts"]
+        );
+        if !rows(&v["held_rooms"]).is_empty() {
+            println!("Held: {}", text(&v["held_rooms"]));
+        }
+    }
+}
+pub fn doctor(v: &Value) {
+    let h = &v["hardware"];
+    let expiry = text(&v["ca_expires_utc"]);
+    let date = if expiry.len() == 15 && expiry.is_ascii() {
+        format!(
+            "{}-{}-{} {}:{}:{} UTC",
+            &expiry[..4],
+            &expiry[4..6],
+            &expiry[6..8],
+            &expiry[8..10],
+            &expiry[10..12],
+            &expiry[12..14]
+        )
+    } else {
+        expiry
+    };
+    println!(
+        "Health     {}",
+        if v["healthy"] == true {
+            "ok"
+        } else {
+            "degraded"
+        }
+    );
+    println!(
+        "SQLite     integrity {}  WAL {} bytes  pending frames {}",
+        text(&v["integrity_check"]),
+        v["wal_bytes"],
+        v["pending_frames"]
+    );
+    println!(
+        "Chain      {} through seq {}",
+        text(&v["verify_chain"]),
+        v["seq"]
+    );
+    println!("CA expiry  {date}\nDaemon     {}", daemon(v));
+    if !v["lanes"].is_null() {
+        println!("Transport  {}", text(&v["lanes"]));
+    }
+    println!(
+        "Hardware   {} ({})  {} vCPU  {} MiB RAM  disk {}",
+        text(&h["cpu_model"]),
+        text(&h["cpu_arch"]),
+        h["vcpus"],
+        h["ram_total_mb"],
+        text(&h["disk_tier"])
+    );
+}
+pub fn hold(v: &Value) {
+    if v.get("held").is_some() {
+        println!("Hold {}  seq {}", on(&v["held"]), v["seq"]);
+        return;
+    }
+    println!("Global hold {}", on(&v["global"]));
+    for r in rows(&v["rooms"]) {
+        println!("{}  hold {}", text(&r["room"]), on(&r["held"]));
+    }
+}
+fn siblings(v: &Value) {
+    for s in rows(v) {
+        println!(
+            "  {}  {}  {}",
+            text(&s["conflict_id"]),
+            text(&s["origin_peer_id"]),
+            if s["deleted"] == true {
+                "(deleted)".into()
+            } else {
+                text(&s["value_json"])
+            }
+        );
+    }
+}
+pub fn fact(v: &Value) {
+    println!(
+        "{}  v{}  {}",
+        text(&v["fact_key"]),
+        v["version"],
+        text(&v["value_json"])
+    );
+    siblings(&v["conflict_set"]);
+}
+pub fn conflicts(v: &Value) {
+    if rows(v).is_empty() {
+        println!("No unresolved conflicts.");
+    }
+    for f in rows(v) {
+        fact(f);
+    }
+}
+fn event(e: &Value) {
+    let kind = e.get("kind").unwrap_or(&e["event_kind"]);
+    let data = e.get("data").unwrap_or(&e["payload"]["data"]);
+    let body = data.get("payload").unwrap_or(data);
+    let mut summary = if let Some(f) = data.get("fact") {
+        format!(
+            "{} = {}  v{}",
+            text(&f["fact_key"]),
+            text(&f["value_json"]),
+            f["version"]
+        )
+    } else if let Some(held) = data.get("hold") {
+        format!("hold {}  {}", on(held), text(&data["scope"]))
+    } else if let Some(message) = body.get("text") {
+        text(message)
+    } else if body.get("new_value").is_some() {
+        format!(
+            "{}  {} -> {}",
+            text(&body["key"]),
+            text(&body["previous_value"]),
+            text(&body["new_value"])
+        )
+    } else {
+        text(body)
+    };
+    for k in ["intent", "diff_ref"] {
+        if let Some(value) = body
+            .get(k)
+            .or_else(|| data["handoff"].get(k))
+            .filter(|v| !v.is_null())
+        {
+            summary.push_str(&format!("  {k}: {}", text(value)));
+        }
+    }
+    println!("#{}  {}  {}", e["seq"], text(kind), summary);
+}
+pub fn changelog(v: &Value) {
+    if rows(&v["changes"]).is_empty() && rows(&v["pending"]).is_empty() {
+        println!("No changes.");
+    }
+    for e in rows(&v["changes"]) {
+        event(e);
+    }
+    for p in rows(&v["pending"]) {
+        println!(
+            "Pending #{}  {}  {} -> {}",
+            p["seq"],
+            text(&p["key"]),
+            text(&p["previous_value"]),
+            text(&p["new_value"])
+        );
+    }
+}
+pub fn watch(v: &Value) {
+    status(&v["status"]);
+    peers(&v["peers"]);
+    for f in rows(&v["snapshot"]["facts"]) {
+        fact(f);
+    }
+    for e in rows(&v["recent"]["events"]) {
+        event(e);
+    }
+}
+pub fn update(v: &Value) {
+    if let Some(e) = v.get("Event") {
+        event(e);
+    }
+    if let Some(s) = v.get("Snapshot") {
+        println!("Snapshot  seq {}", s["seq"]);
+        for f in rows(&s["facts"]) {
+            fact(f);
+        }
+    }
+}
+pub fn demo_rooms(v: &Value) {
+    println!("A:a  competing edits to api.version\nA:d  isolated");
+    siblings(&v["A:a"]);
+}
+pub fn demo_resolution(v: &Value) {
+    println!(
+        "Resolved api.version to {}  seq {}",
+        text(&v["resolved"]),
+        v["seq"]
+    );
+}
+pub fn demo_failover(v: &Value) {
+    println!(
+        "3 voters  active {} -> {}  epoch {}  recovery verified",
+        v["previous"], v["active"], v["epoch"]
+    );
+}

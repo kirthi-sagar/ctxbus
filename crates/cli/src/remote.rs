@@ -50,17 +50,20 @@ pub async fn run(
         return Err("room mismatch".into());
     }
     match cmd {
-        Command::Status { state } => print(if state.is_some() {
-            s.room_request(epoch, R::Status { state }).await?
-        } else {
-            status
-        }),
+        Command::Status { state } => h.emit(
+            output::status,
+            if state.is_some() {
+                s.room_request(epoch, R::Status { state }).await?
+            } else {
+                status
+            },
+        ),
         Command::Peers { waiting, .. } => {
             let mut peers = s.room_request(epoch, R::Peers).await?;
             if waiting && let Some(rows) = peers.as_array_mut() {
                 rows.retain(|p| p["state"] == "waiting_on_user");
             }
-            print(peers)
+            h.emit(output::peers, peers)
         }
         Command::Conflicts {
             resolve,
@@ -69,7 +72,8 @@ pub async fn run(
             ..
         } => {
             if let Some(key) = resolve {
-                print(
+                h.emit(
+                    output::fact,
                     s.room_request(
                         epoch,
                         R::Resolve {
@@ -81,7 +85,8 @@ pub async fn run(
                     .await?,
                 )
             } else {
-                print(
+                h.emit(
+                    output::conflicts,
                     s.room_request(epoch, R::Snapshot { conflicts: true })
                         .await?["facts"]
                         .take(),
@@ -122,7 +127,10 @@ pub async fn run(
                     }
                 }
             }
-            print(json!({"changes":changes,"pending":s.room_request(epoch,R::Changes).await?}))
+            h.emit(
+                output::changelog,
+                json!({"changes":changes,"pending":s.room_request(epoch,R::Changes).await?}),
+            )
         }
         Command::Watch { once, .. } => {
             let snap = s
@@ -133,7 +141,7 @@ pub async fn run(
                 .as_u64()
                 .ok_or("invalid cursor")?
                 .max(snap["seq"].as_u64().ok_or("invalid cursor")?);
-            print(
+            h.emit(output::watch,
                 json!({"snapshot":snap,"recent":recent,"peers":s.room_request(epoch,R::Peers).await?,"status":status}),
             )?;
             if once {
@@ -143,7 +151,11 @@ pub async fn run(
                 let mut stream = s.subscribe(room.clone(), after);
                 stream
                     .drain(|u| {
-                        println!("{}", serde_json::to_string(u)?);
+                        if h.json {
+                            println!("{}", serde_json::to_string(u)?);
+                        } else {
+                            output::update(&serde_json::to_value(u)?);
+                        }
                         Ok(())
                     })
                     .await?;

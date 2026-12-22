@@ -135,7 +135,7 @@ pub async fn join(
         &serde_json::to_vec(&profile)?,
     )?;
     private_write(&h.dir.join("current"), peer.as_str().as_bytes())?;
-    print(
+    h.emit(output::join,
         json!({"peer_id":peer,"role":role,"room":room.canonical(),"epoch":epoch,"address":addr,"replication_attached":false}),
     )
 }
@@ -213,7 +213,10 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
             .map_or(0, |f| f.version);
         let mut m = FactMutation::new(key, json!(value), Some(version))?;
         m.auto_lww = true;
-        return print(json!(db.publish(&a, m, TaintLevel::InternalAgent, &[])?));
+        return h.emit(
+            output::fact,
+            json!(db.publish(&a, m, TaintLevel::InternalAgent, &[])?),
+        );
     }
     let message_id: MessageId = if let Some(v) = s.message_id {
         serde_json::from_value(json!(v))?
@@ -284,7 +287,7 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
     };
     receipt["message_id"] = json!(message_id);
     receipt["correlation_id"] = json!(e.correlation_id);
-    print(receipt)
+    h.emit(output::send, receipt)
 }
 pub async fn status(h: &Home, peer: Option<String>, state: Option<String>) -> Result<()> {
     if let Some(state) = state {
@@ -313,7 +316,7 @@ pub async fn status(h: &Home, peer: Option<String>, state: Option<String>) -> Re
         .filter(|v| v["held"] == true)
         .map(|v| &v["id"])
         .collect::<Vec<_>>();
-    print(
+    h.emit(output::status,
         json!({"workspace":h.ws,"mode":v["mode"],"epoch":v["epoch"],"seq":v["seq"],"wal_bytes":v["wal_bytes"],"archive_seq":v["archive_seq"],"process_rss_kib":rss(pid),"pid":pid,"daemon_running":daemon,"global_hold":v["global_hold"],"held_rooms":held,"conflicts":v["conflicts"]}),
     )
 }
@@ -339,7 +342,7 @@ pub async fn doctor(h: &Home) -> Result<()> {
         lanes = json!({"ipc":ipc,"quic_udp":udp,"https_sse":https});
         reachable = ipc && https;
     }
-    print(
+    h.emit(output::doctor,
         json!({"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":h.hardware(None)?,"daemon_running":online,"lanes":lanes}),
     )?;
     if !reachable {
