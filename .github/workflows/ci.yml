@@ -34,3 +34,80 @@ jobs:
           RUST_TEST_THREADS: "1"
         run: cargo test --workspace --locked --no-fail-fast
       - run: cargo build --release --locked --bin ctxbus
+      - name: Smoke test Unix installer
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          fixture=$(mktemp -d "$RUNNER_TEMP/ctxbus.XXXXXXXX")
+          export fixture
+          trap 'rm -rf "$fixture"' EXIT
+          export HOME="$fixture/home" TMPDIR="$fixture/tmp" CTXBUS_VERSION=v0.0.0
+          mkdir "$HOME" "$TMPDIR"
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64) target=x86_64-unknown-linux-gnu ;;
+            Darwin/arm64) target=aarch64-apple-darwin ;;
+            *) echo "Unexpected release runner architecture" >&2; exit 1 ;;
+          esac
+          name="ctxbus-$CTXBUS_VERSION-$target"
+          mkdir "$fixture/$name"
+          printf 'fixture\n' > "$fixture/$name/ctxbus"
+          tar -czf "$fixture/$name.tar.gz" -C "$fixture" "$name"
+          (cd "$fixture" && shasum -a 256 "$name.tar.gz" > SHA256SUMS)
+          cat > "$fixture/curl" <<'SH'
+          #!/bin/sh
+          set -eu
+          while [ "$1" != -o ]; do shift; done
+          cp "$fixture/${3##*/}" "$2"
+          SH
+          chmod +x "$fixture/curl"
+          export PATH="$fixture:$PATH"
+          sh install.sh
+          installed="$HOME/.local/bin/ctxbus"
+          test -x "$installed"
+          cmp "$fixture/$name/ctxbus" "$installed"
+          printf 'tamper' >> "$fixture/$name.tar.gz"
+          if sh install.sh 2>"$fixture/error"; then exit 1; fi
+          grep -F 'SHA-256 mismatch' "$fixture/error"
+          cmp "$fixture/$name/ctxbus" "$installed"
+          test -z "$(ls -A "$TMPDIR")"
+      - name: Smoke test Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $null = [scriptblock]::Create((Get-Content -Raw ./install.ps1))
+          $fixture = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          try {
+              $env:LOCALAPPDATA = Join-Path $fixture 'local'
+              $env:TEMP = $env:TMP = Join-Path $fixture 'tmp'
+              $env:CTXBUS_VERSION = 'v0.0.0'
+              $package = "ctxbus-${env:CTXBUS_VERSION}-x86_64-pc-windows-msvc"
+              $source = Join-Path $fixture $package
+              New-Item -ItemType Directory -Path $source,$env:TEMP | Out-Null
+              Set-Content "$source/ctxbus.exe" 'fixture' -NoNewline
+              $bundle = Join-Path $fixture "$package.zip"
+              [IO.Compression.ZipFile]::CreateFromDirectory($source, $bundle, 'Optimal', $true)
+              $hash = (Get-FileHash $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+              Set-Content "$fixture/SHA256SUMS" "$hash  $package.zip" -Encoding ascii
+              function Invoke-WebRequest {
+                  param([string]$Uri, [switch]$UseBasicParsing, [string]$OutFile)
+                  Copy-Item -LiteralPath (Join-Path $fixture ([IO.Path]::GetFileName($Uri))) -Destination $OutFile
+              }
+              & ./install.ps1
+              $installed = Join-Path $env:LOCALAPPDATA 'ctxbus/bin/ctxbus.exe'
+              if ((Get-Content -Raw $installed) -cne 'fixture') { throw 'Incorrect installation' }
+              Add-Content $bundle 'tamper'
+              try {
+                  & ./install.ps1
+                  throw 'Accepted corrupt archive'
+              } catch {
+                  if ($_.Exception.Message -notlike 'SHA-256 mismatch*') { throw }
+              }
+              if ((Get-Content -Raw $installed) -cne 'fixture') { throw 'Replaced existing installation' }
+              if (Get-ChildItem -Force $env:TEMP) { throw 'Temporary files left behind' }
+          } finally {
+              Remove-Item -LiteralPath $fixture -Recurse -Force
+          }

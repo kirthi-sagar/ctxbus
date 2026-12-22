@@ -169,11 +169,13 @@ fn setup_asks_in_order_and_reuses_locked_hub() {
     c.stdin
         .take()
         .unwrap()
-        .write_all(b"local\ncodex,gemini\nA:test\nyes\n")
+        .write_all(b"local\ncodex,bad\nclaude,\nCodex, gemini\nbad\nother:A:x\nA:test\nyes\n")
         .unwrap();
     let result = c.wait_with_output().unwrap();
     let prompts = String::from_utf8(result.stderr).unwrap();
     assert!(result.status.success(), "{prompts}");
+    assert_eq!(prompts.matches("Choose one or more").count(), 2);
+    assert_eq!(prompts.matches("Invalid room").count(), 2);
     assert!(prompts.find("Hub").unwrap() < prompts.find("Coding CLIs").unwrap());
     assert!(prompts.find("Room").unwrap() < prompts.find("Configure MCP").unwrap());
     assert!(
@@ -431,4 +433,28 @@ fn setup_reprompts_and_stops_cleanly_at_eof() {
     assert_eq!(prompts.matches("Enter yes or no").count(), 2);
     assert!(prompts.contains("setup cancelled"));
     assert!(!c.home().join("bus/local/bus.db").exists());
+}
+
+#[test]
+fn setup_eof_during_cli_or_room_retry_leaves_workspace_uninitialized() {
+    for input in ["local\nunknown\n", "local\ncodex\ninvalid\n"] {
+        let c = Client::new();
+        let mut child = c
+            .cmd()
+            .arg("setup")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("setup cancelled"));
+        assert!(!c.home().join("bus/local/bus.db").exists());
+    }
 }

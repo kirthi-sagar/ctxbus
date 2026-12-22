@@ -374,15 +374,31 @@ pub async fn setup(h: &Home) -> Result<()> {
     } else {
         hub_address(mode == "lan")?
     };
-    let tools = ask(
-        "Coding CLIs (codex,claude,gemini,opencode, comma separated)",
-        "codex",
-    )?;
+    let tools = loop {
+        let input = ask(
+            "Coding CLIs (codex,claude,gemini,opencode, comma separated)",
+            "codex",
+        )?
+        .to_ascii_lowercase();
+        if input
+            .split(',')
+            .all(|name| matches!(name.trim(), "codex" | "claude" | "gemini" | "opencode"))
+        {
+            break input;
+        }
+        eprintln!("Choose one or more of codex, claude, gemini or opencode, separated by commas.");
+    };
     let targets = tools.split(',').map(str::trim).collect::<Vec<_>>();
     for target in &targets {
         paths(target)?;
     }
-    let room = h.room(&ask("Room (cli:context)", "A:a")?)?;
+    let room = loop {
+        let input = ask("Room (cli:context)", "A:a")?;
+        match h.room(&input) {
+            Ok(room) => break room,
+            Err(error) => eprintln!("Invalid room ({error}). Enter cli:context, for example A:a."),
+        }
+    };
     let install = confirm("Configure MCP and install the skill? (yes/no)", "yes")?;
     let invite = mode == "lan" && confirm("Print a private five-minute invite? (yes/no)", "no")?;
     if mode == "join" {
