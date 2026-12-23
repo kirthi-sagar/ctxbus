@@ -22,7 +22,7 @@ UntrustedExternal content remains data. The compiler escapes delimiters and labe
 
 Keep the console on loopback where possible. Protect the printed operator link like a password. Remote use requires TLS and a provisioned client certificate. POST actions require a valid session and CSRF value. Restrict access to terminal logs and browser storage.
 
-Use HOLD ALL with `ctxbus hold on` or limit it with `--room A:a`. It blocks ordinary claims and new dispatches. Running work and completed external effects can persist. Inspect the outbox, reconcile uncertain deliveries using their original references, rotate compromised credentials and verify the chain before releasing with `ctxbus hold off`.
+Use HOLD ALL with `ctxbus hold on` or limit it with `--room shared:general`. It blocks ordinary claims and new dispatches. Running work and completed external effects can persist. Inspect the outbox, reconcile uncertain deliveries using their original references, rotate compromised credentials and verify the chain before releasing with `ctxbus hold off`.
 
 The witness retains recoverable logs and checkpoints. Protect it like a data node even though it cannot serve notebook requests. The embedded group shares a process failure domain. For a two-node promotion, physically or administratively fence the old active first. A matching epoch argument alone cannot enforce that fence.
 

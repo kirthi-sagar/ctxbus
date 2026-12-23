@@ -336,7 +336,13 @@ async fn quorum_gap_withdraws_readiness_without_retiring_same_epoch_writer() {
     .unwrap();
     assert_eq!(recovered.heartbeat().await.unwrap(), (epoch, 1));
     stop.cancel();
-    wait_writer(&mut live, "withdraw readiness on shutdown", |v| v.is_none()).await;
+    // A monitor gap can publish None before shutdown fences the retained writer.
+    // Drain every notification until the supervisor drops its only sender.
+    phase("supervisor shutdown", WRITER_WAIT, async {
+        while live.changed().await.is_ok() {}
+    })
+    .await;
+    assert!(live.borrow().is_none());
     assert!(matches!(w.check(Priority::P0), Err(Fault::Fenced)));
     for id in 1..=3 {
         q.stop(id).await.unwrap();
