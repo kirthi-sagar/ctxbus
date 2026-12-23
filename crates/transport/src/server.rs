@@ -108,6 +108,7 @@ impl Hub {
             coordinator_epoch: epoch,
         };
         if let Op::Join {
+            display,
             token,
             room,
             device,
@@ -138,11 +139,12 @@ impl Hub {
                 public_key: b.key,
                 hardware,
             };
-            db.consume_enrollment_token(
+            db.enroll_with_display(
                 &admin,
                 &store::EnrollmentSecret(t.secret),
                 &Sha256::digest(&t.root).into(),
                 &reg,
+                display.map(|d| *d),
             )
             .map_err(|_| Failure::Auth)?;
             return Ok(Reply::Leaf(self.ca.issue(b.key)?));

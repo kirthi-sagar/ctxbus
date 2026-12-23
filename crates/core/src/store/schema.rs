@@ -1,5 +1,6 @@
 use super::*;
 use std::time::Duration;
+const DISPLAY: &str = include_str!("../../migrations/0002_display.sql");
 const SCHEMA: &str = include_str!("../../migrations/0001_initial.sql");
 #[derive(Clone, Debug)]
 pub struct StoreConfig {
@@ -48,7 +49,7 @@ impl Store {
                 set_meta(&tx, "cluster_id", Uuid::now_v7(), config.now_ms)?;
                 tx.execute_batch("PRAGMA user_version=1")?;
             }
-            1 => {
+            1 | 2 => {
                 let stored: String = tx.query_row(
                     "SELECT checksum FROM schema_migrations WHERE version=1",
                     [],
@@ -62,6 +63,24 @@ impl Store {
                 }
             }
             _ => return Err(Error::Schema),
+        }
+        let digest = canonical::digest(DISPLAY);
+        if version < 2 {
+            tx.execute_batch(DISPLAY)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES(2,?1,?2)",
+                params![digest, config.now_ms],
+            )?;
+            tx.execute_batch("PRAGMA user_version=2")?;
+        } else {
+            let stored: String = tx.query_row(
+                "SELECT checksum FROM schema_migrations WHERE version=2",
+                [],
+                |row| row.get(0),
+            )?;
+            if digest != stored {
+                return Err(Error::Schema);
+            }
         }
         tx.commit()?;
         let mut archive = path.as_os_str().to_os_string();

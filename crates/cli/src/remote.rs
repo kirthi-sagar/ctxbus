@@ -58,12 +58,12 @@ pub async fn run(
                 status
             },
         ),
-        Command::Peers { waiting, .. } => {
-            let mut peers = s.room_request(epoch, R::Peers).await?;
+        Command::Peers { waiting, wide, .. } => {
+            let mut peers = s.room_request(epoch, R::Directory).await?;
             if waiting && let Some(rows) = peers.as_array_mut() {
                 rows.retain(|p| p["state"] == "waiting_on_user");
             }
-            h.emit(output::peers, peers)
+            h.emit(if wide { output::wide } else { output::peers }, peers)
         }
         Command::Conflicts {
             resolve,
@@ -142,7 +142,7 @@ pub async fn run(
                 .ok_or("invalid cursor")?
                 .max(snap["seq"].as_u64().ok_or("invalid cursor")?);
             h.emit(output::watch,
-                json!({"snapshot":snap,"recent":recent,"peers":s.room_request(epoch,R::Peers).await?,"status":status}),
+                json!({"snapshot":snap,"recent":recent,"peers":s.room_request(epoch,R::Directory).await?,"status":status}),
             )?;
             if once {
                 return Ok(());

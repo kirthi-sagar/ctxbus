@@ -3,7 +3,7 @@
 The CLI launches this adapter library for local and joined terminals. The [agent skill](skills/ctxbus/SKILL.md) describes the
 tool protocol for an enrolled coding CLI.
 
-## MCP over stdio in v0.2.2
+## MCP over stdio in v0.3.0
 
 Run `ctxbus mcp` under the enrolled client. Both local and joined sessions
 advertise the same ten tools. The server name is `ctxbus` and its version
@@ -26,7 +26,7 @@ Tool errors use a bounded message without internal diagnostics.
 | ctxbus_send | message_id, correlation_id, event_id, seq, duplicate |
 | ctxbus_publish | Fact record including room_id, fact_key, version and conflict_set |
 | ctxbus_poll | through_seq, confidence, entries |
-| ctxbus_peers | peers array with id, room and state per terminal |
+| ctxbus_peers | peers array with required id, room and state and optional cli_name, terminal_app, device_name, label and room_label |
 | ctxbus_snapshot, ctxbus_conflicts | room_id, seq, facts |
 | ctxbus_changelog | changes |
 | ctxbus_subscribe | subscribed |

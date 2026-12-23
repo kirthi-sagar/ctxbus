@@ -110,6 +110,7 @@ pub async fn join(
     token: &str,
     room: RoomId,
     disk: Option<String>,
+    display: &display::DisplayArgs,
 ) -> Result<()> {
     let pin = transport::Token::parse(token)?;
     if pin.workspace != h.ws || pin.address != addr {
@@ -118,26 +119,51 @@ pub async fn join(
     let peer = PeerId::new(&format!("T-{}", MessageId::fresh()))?;
     let id = h.key(peer.clone(), true)?;
     let hardware = h.hardware(disk)?;
+    let device = DeviceId::fresh();
+    let fields = display.fields("shell", None);
     let mut client = Transport::default()
-        .join(
+        .join_device(
             token,
             id,
             room.clone(),
-            DeviceId::fresh(),
             DeliveryMode::Auto,
-            hardware,
+            transport::JoinDevice {
+                id: device,
+                hardware,
+                display: Some(fields.clone()),
+            },
         )
         .await?;
     let (epoch, role) = client.profile().await?;
-    let profile = json!({"credentials":client.credentials(),"room":room,"role":role});
+    let mut saved = serde_json::to_value(fields)?;
+    saved["device_id"] = json!(device);
+    // Enrollment is committed. A failed advisory lookup must not strand
+    // credentials or cause a second attempt with the consumed token.
+    if role == EnrollmentRole::Peer
+        && let Ok(status) = client
+            .room_request(epoch, store::RoomRequest::Status { state: None })
+            .await
+    {
+        saved["room_label"] = json!(status["room_label"].as_str().and_then(store::display_label));
+    }
+    let profile =
+        json!({"credentials":client.credentials(),"room":room,"role":role,"display":saved});
     private_write(
         &h.dir.join(format!("{peer}.remote")),
         &serde_json::to_vec(&profile)?,
     )?;
     private_write(&h.dir.join("current"), peer.as_str().as_bytes())?;
-    h.emit(output::join,
-        json!({"peer_id":peer,"role":role,"room":room.canonical(),"epoch":epoch,"address":addr,"replication_attached":false}),
-    )
+    let mut result = json!({"peer_id":peer,"role":role,"device_id":device,"room":room.canonical(),"epoch":epoch,"address":addr,"replication_attached":false});
+    for key in [
+        "device_name",
+        "terminal_app",
+        "cli_name",
+        "label",
+        "room_label",
+    ] {
+        result[key] = saved[key].clone();
+    }
+    h.emit(output::join, result)
 }
 fn relation(s: &args::Send) -> Result<Option<MessageRelation>> {
     let target = || -> Result<MessageId> {

@@ -135,6 +135,7 @@ fn busy_reader_defers_truncation_without_losing_commits() {
 fn schema_checksum_and_future_versions_fail_closed() {
     for bad in [
         "UPDATE schema_migrations SET checksum=lower(hex(zeroblob(32)))",
+        "UPDATE schema_migrations SET checksum=lower(hex(zeroblob(32))) WHERE version=2",
         "PRAGMA user_version=9",
     ] {
         let (d, db, _) = fixture();
@@ -216,4 +217,104 @@ fn free_space_finds_the_database_volume_after_canonicalization() {
         .expect("workspace volume must be discoverable");
     assert!(free > 0, "test workspace needs writable disk capacity");
     assert!(reopen(&dir).free_space().unwrap() > 0);
+}
+
+#[test]
+fn legacy_display_migration_preserves_ids_acl_and_chain() {
+    let (dir, mut db, root) = fixture();
+    join(&mut db, &root, "T1", "B:a");
+    join(&mut db, &root, "T2", "N:n");
+    db.publish(
+        &root,
+        fact("test", "legacy", 0),
+        TaintLevel::InternalAgent,
+        &[],
+    )
+    .unwrap();
+    let head = db.verify_chain().unwrap();
+    drop(db);
+    let sql = "SELECT peer_id, room_id, device_id, access_tier, capabilities_json FROM peers JOIN room_acl USING(workspace_id,room_id,peer_id,access_tier) ORDER BY peer_id";
+    let identities = || {
+        raw(&dir)
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = identities();
+    assert_eq!(before.len(), 3);
+    // Reconstruct the v0.2.x fixture without touching the original migration.
+    raw(&dir)
+        .execute_batch(
+            "ALTER TABLE peers DROP COLUMN device_name;
+        ALTER TABLE peers DROP COLUMN terminal_app;
+        ALTER TABLE peers DROP COLUMN cli_name;
+        ALTER TABLE peers DROP COLUMN label;
+        ALTER TABLE rooms DROP COLUMN room_label;
+        DELETE FROM schema_migrations WHERE version=2;
+        PRAGMA user_version=1;",
+        )
+        .unwrap();
+    let mut db = reopen(&dir);
+    assert_eq!(identities(), before);
+    assert_eq!(db.verify_chain().unwrap().seq, head.seq);
+    let peers = db.room_request(&root, store::RoomRequest::Peers).unwrap();
+    assert_eq!(
+        peers,
+        serde_json::json!([{"id":"T0","room":"local:A:a","state":"idle"}])
+    );
+    drop(db);
+    assert!(reopen(&dir).verify_chain().is_ok());
+}
+
+#[test]
+fn display_metadata_scrubbed_and_impersonation_cannot_grant_access() {
+    use store::{PeerDisplay, RoomRequest, display_label};
+    assert_eq!(display_label(" \n\t "), None);
+    assert_eq!(display_label(&"界".repeat(90)).unwrap().chars().count(), 64);
+    let (_d, mut db, root) = fixture();
+    let other = join(&mut db, &root, "T1", "B:a");
+    let display = PeerDisplay {
+        room_label: Some(" General ".into()),
+        device_name: Some("ghp_fake".into()),
+        label: Some(" T\n0 ".into()),
+        cli_name: Some("codex".into()),
+        terminal_app: Some("tmux".into()),
+    };
+    db.set_display(&root, display.clone()).unwrap();
+    let envelope = message();
+    let signed = envelope.signing_bytes().unwrap();
+    let mut stale = other.clone();
+    stale.coordinator_epoch += 1;
+    assert!(matches!(
+        db.set_display(&stale, display.clone()),
+        Err(Error::StaleEpoch)
+    ));
+    let saved = db
+        .room_request(&other, RoomRequest::SetDisplay(display))
+        .unwrap();
+    assert_eq!(saved["label"], "T0");
+    assert_eq!(saved["room_label"], "General");
+    assert!(
+        saved["device_name"]
+            .as_str()
+            .unwrap()
+            .starts_with("[REDACTED:")
+    );
+    assert!(db.snapshot(&other.peer_id, &room()).is_err());
+    let visible = db.room_request(&other, RoomRequest::Directory).unwrap();
+    assert_eq!(visible.as_array().unwrap().len(), 1);
+    assert_eq!(visible[0]["id"], "T1");
+    assert_eq!(visible[0]["room"], "local:B:a");
+    assert_eq!(signed, envelope.signing_bytes().unwrap());
 }

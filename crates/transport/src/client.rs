@@ -148,6 +148,12 @@ fn connection_error(e: quinn::ConnectionError) -> Failure {
         _ => Failure::Auth,
     }
 }
+/// Device identity and advisory fields submitted with enrollment.
+pub struct JoinDevice {
+    pub id: DeviceId,
+    pub hardware: HardwareProfile,
+    pub display: Option<store::PeerDisplay>,
+}
 impl Transport {
     pub fn local(self, path: PathBuf, id: Arc<Identity>) -> Session {
         Session {
@@ -172,8 +178,34 @@ impl Transport {
         room: RoomId,
         device: DeviceId,
         mode: DeliveryMode,
-        mut hardware: HardwareProfile,
+        hardware: HardwareProfile,
     ) -> Result<Session> {
+        self.join_device(
+            token,
+            id,
+            room,
+            mode,
+            JoinDevice {
+                id: device,
+                hardware,
+                display: None,
+            },
+        )
+        .await
+    }
+    pub async fn join_device(
+        self,
+        token: &str,
+        id: Arc<Identity>,
+        room: RoomId,
+        mode: DeliveryMode,
+        device: JoinDevice,
+    ) -> Result<Session> {
+        let JoinDevice {
+            id: device,
+            mut hardware,
+            display,
+        } = device;
         let t = Token::parse(token)?;
         if room.workspace() != &t.workspace {
             return Err(Failure::Auth);
@@ -190,6 +222,7 @@ impl Transport {
         )?;
         let Reply::Leaf(cert) = session
             .call(Op::Join {
+                display: display.map(|d| Box::new(d.sanitized())),
                 token: token.into(),
                 room,
                 device,

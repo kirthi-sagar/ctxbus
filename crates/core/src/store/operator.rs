@@ -69,15 +69,17 @@ impl Store {
         }
         let rooms = self
             .db
-            .prepare("SELECT room_id FROM rooms ORDER BY room_id")?
-            .query_map([], |r| r.get::<_, String>(0))?
+            .prepare("SELECT room_id,room_label FROM rooms ORDER BY room_id")?
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut notebooks = vec![];
         let mut feed = vec![];
         let head = self.head()?;
         let anchor = self.archive_anchor()?;
         let mut conflicts = 0;
-        for name in rooms {
+        for (name, label) in rooms {
             let room: RoomId = name.parse()?;
             let Ok(acl) = policy(&self.db, &p, &room) else {
                 continue;
@@ -91,7 +93,7 @@ impl Store {
                 .iter()
                 .filter(|f| f.status == FactStatus::Conflicted)
                 .count();
-            notebooks.push(object!({"id":name,"seq":snap.seq,"facts":facts,"held":held(&self.db,&name)?,"room_hold":meta(&self.db,&format!("hold:{name}")).is_ok_and(|s|s=="1")}));
+            notebooks.push(object!({"id":name,"room_label":label.as_deref().and_then(display_label),"seq":snap.seq,"facts":facts,"held":held(&self.db,&name)?,"room_hold":meta(&self.db,&format!("hold:{name}")).is_ok_and(|s|s=="1")}));
         }
         let mut query = self.db.prepare(
             "SELECT * FROM context_events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 256",
@@ -125,7 +127,7 @@ impl Store {
             tasks.push(object!({"id":r.get::<_,String>(0)?,"room":room,"peer":r.get::<_,Option<String>>(2)?,"from":r.get::<_,String>(3)?,"state":state,"seq":r.get::<_,u64>(6)?}));
         }
         let mut peers = vec![];
-        let mut q=self.db.prepare("SELECT peer_id,room_id,delivery_mode,last_seq,vcpus,cpu_score,ram_total_mb,disk_tier,load_pct,in_flight,ram_avail_mb,last_heartbeat_ms,healthy FROM peers WHERE revoked_at_ms IS NULL ORDER BY last_seq DESC,vcpus DESC,cpu_score DESC,ram_total_mb DESC,disk_tier DESC,peer_id")?;
+        let mut q=self.db.prepare("SELECT peer_id,room_id,delivery_mode,last_seq,vcpus,cpu_score,ram_total_mb,disk_tier,load_pct,in_flight,ram_avail_mb,last_heartbeat_ms,healthy,device_id,cli_name,terminal_app,device_name,label,room_label FROM peers JOIN rooms USING(workspace_id,room_id) WHERE revoked_at_ms IS NULL ORDER BY last_seq DESC,vcpus DESC,cpu_score DESC,ram_total_mb DESC,disk_tier DESC,peer_id")?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             let id: String = r.get(0)?;
@@ -147,7 +149,12 @@ impl Store {
             } else {
                 &signal
             };
-            peers.push(object!({"id":id,"room":room,"mode":r.get::<_,String>(2)?,"seq":r.get::<_,u64>(3)?,"vcpus":r.get::<_,u32>(4)?,"cpu_score":r.get::<_,u64>(5)?,"ram_total_mb":r.get::<_,u64>(6)?,"disk_tier":(["Unknown","HDD","SSD","NVMe"][r.get::<_,usize>(7)?]),"load_pct":r.get::<_,f64>(8)?,"in_flight":running.max(r.get::<_,usize>(9)?),"ram_avail_mb":r.get::<_,u64>(10)?,"last_heartbeat_ms":r.get::<_,i64>(11)?,"healthy":r.get::<_,bool>(12)? && a.now_ms.abs_diff(r.get::<_,i64>(11)?)<=6000,"state":state}));
+            peers.push(object!({"id":id,"room":room,"device_id":r.get::<_,String>(13)?,
+                "cli_name":r.get::<_,Option<String>>(14)?.as_deref().and_then(display_label),
+                "terminal_app":r.get::<_,Option<String>>(15)?.as_deref().and_then(display_label),
+                "device_name":r.get::<_,Option<String>>(16)?.as_deref().and_then(display_label),
+                "label":r.get::<_,Option<String>>(17)?.as_deref().and_then(display_label),
+                "room_label":r.get::<_,Option<String>>(18)?.as_deref().and_then(display_label),"mode":r.get::<_,String>(2)?,"seq":r.get::<_,u64>(3)?,"vcpus":r.get::<_,u32>(4)?,"cpu_score":r.get::<_,u64>(5)?,"ram_total_mb":r.get::<_,u64>(6)?,"disk_tier":(["Unknown","HDD","SSD","NVMe"][r.get::<_,usize>(7)?]),"load_pct":r.get::<_,f64>(8)?,"in_flight":running.max(r.get::<_,usize>(9)?),"ram_avail_mb":r.get::<_,u64>(10)?,"last_heartbeat_ms":r.get::<_,i64>(11)?,"healthy":r.get::<_,bool>(12)? && a.now_ms.abs_diff(r.get::<_,i64>(11)?)<=6000,"state":state}));
         }
         let wal = self.wal_stats()?;
         Ok(

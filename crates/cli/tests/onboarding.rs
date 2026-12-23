@@ -169,7 +169,7 @@ fn setup_asks_in_order_and_reuses_locked_hub() {
     c.stdin
         .take()
         .unwrap()
-        .write_all(b"local\ncodex,bad\nclaude,\nCodex, gemini\nbad\nother:A:x\nA:test\nyes\n")
+        .write_all(b"local\ncodex,bad\nclaude,\nCodex, gemini\nbad room\nother:A:x\nA:test\nyes\n")
         .unwrap();
     let result = c.wait_with_output().unwrap();
     let prompts = String::from_utf8(result.stderr).unwrap();
@@ -214,10 +214,19 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
     }
     let args = line.split_whitespace().skip(1).collect::<Vec<_>>();
     let joined = Client::new();
-    joined.ok(&args);
+    joined.ok(&[&args[..], &["--label", "remote-tab", "--no-device-name"]].concat());
     joined.fails(&args);
     assert!(!joined.home().join("bus/local/bus.db").exists());
     joined.ok(&["connect", "codex"]);
+    let peers = joined.json(&["peers", "--wide"]);
+    let item = peers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["label"] == "remote-tab")
+        .unwrap();
+    assert!(item["device_name"].is_null());
+    assert_eq!(item["cli_name"], "codex");
     hub.ok(&["register", "--cli", "A", "--ctx", "d"]);
     joined.fails(&["peers", "--room", "A:d"]);
     joined.fails(&["send", "--to", "A:d", "denied"]);
@@ -234,14 +243,14 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
     assert_eq!(joined.json(&["conflicts"]), json!([]));
     assert_eq!(
         joined.json(&["watch", "--once"])["status"]["room"],
-        "local:A:a"
+        "local:shared:general"
     );
     hub.ok(&[
         "--as-peer",
         "T0",
         "send",
         "--to",
-        "A:a",
+        "shared:general",
         "--intent",
         "review",
         "host-request",
@@ -250,7 +259,7 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
     joined.ok(&[
         "send",
         "--to",
-        "A:a",
+        "shared:general",
         "--intent",
         "reply",
         "remote-response",
@@ -382,10 +391,10 @@ fn first_run_guidance_and_human_output() {
             &["connect", "codex", "--dry-run"],
             &["Would connect", "MCP", "Skill"],
         ),
-        (&["connect", "codex"], &["Connected codex", "local:A:a"]),
+        (&["connect", "codex"], &["Connected codex", "general"]),
         (
             &["register", "--cli", "A", "--ctx", "a"],
-            &["Registered", "local:A:a"],
+            &["Registered", "a"],
         ),
         (
             &["send", "--to", "A:a", "--intent", "review", "check logs"],
@@ -437,7 +446,7 @@ fn setup_reprompts_and_stops_cleanly_at_eof() {
 
 #[test]
 fn setup_eof_during_cli_or_room_retry_leaves_workspace_uninitialized() {
-    for input in ["local\nunknown\n", "local\ncodex\ninvalid\n"] {
+    for input in ["local\nunknown\n", "local\ncodex\ninvalid room\n"] {
         let c = Client::new();
         let mut child = c
             .cmd()
@@ -457,4 +466,120 @@ fn setup_eof_during_cli_or_room_retry_leaves_workspace_uninitialized() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("setup cancelled"));
         assert!(!c.home().join("bus/local/bus.db").exists());
     }
+}
+
+#[test]
+fn labels_preserve_peer_device_and_room_ids() {
+    let c = Client::new();
+    let reg = c.json(&[
+        "--workspace",
+        "team",
+        "register",
+        "--room",
+        "checkout-api",
+        "--cli",
+        "shell",
+        "--device",
+        "build-1",
+        "--terminal",
+        "kitty",
+        "--label",
+        "review-tab",
+        "--room-label",
+        "Checkout API",
+    ]);
+    assert_eq!(reg["room"], "team:shared:checkout-api");
+    assert_eq!(reg["peer_id"], "T1");
+    assert_eq!(reg["device_id"].as_str().unwrap().as_bytes()[14], b'7');
+    let peers = c.json(&["--workspace", "team", "peers", "--room", "checkout-api"]);
+    assert_eq!(peers.as_array().unwrap().len(), 1);
+    let p = &peers[0];
+    assert_eq!(p["device_id"], reg["device_id"]);
+    for (field, expected) in [
+        ("device_name", "build-1"),
+        ("terminal_app", "kitty"),
+        ("label", "review-tab"),
+        ("cli_name", "shell"),
+        ("room_label", "Checkout API"),
+    ] {
+        assert_eq!(p[field], expected);
+    }
+    let table = c.ok(&["--workspace", "team", "peers"]);
+    for title in [
+        "PEER",
+        "CLI",
+        "TERMINAL",
+        "DEVICE",
+        "ROOM",
+        "STATE",
+        "Checkout API",
+        "review-tab",
+    ] {
+        assert!(table.contains(title), "{table}");
+    }
+    assert!(!table.contains("team:shared:checkout-api"));
+    let wide = c.ok(&["--workspace", "team", "peers", "--wide"]);
+    for title in [
+        "DEVICE ID",
+        "ROOM ID",
+        "team:shared:checkout-api",
+        p["device_id"].as_str().unwrap(),
+        "MODE",
+        "CPU",
+        "RAM",
+        "DISK",
+        "SEQ",
+    ] {
+        assert!(wide.contains(title), "{wide}");
+    }
+    let card = c.ok(&["--workspace", "team", "card"]);
+    for title in [
+        "Checkout API",
+        "team:shared:checkout-api",
+        "Sender",
+        "review-tab",
+        "build-1",
+    ] {
+        assert!(card.contains(title));
+    }
+    let legacy = c.json(&["register", "--cli", "A", "--ctx", "a", "--no-device-name"]);
+    assert_eq!(legacy["room"], "local:A:a");
+    assert!(legacy["device_name"].is_null());
+    c.fails(&["register", "--room", "other:shared:checkout-api"]);
+}
+
+#[test]
+fn detection_uses_program_names_without_exporting_session_values() {
+    let c = Client::new();
+    let o = c
+        .cmd()
+        .env("TERM_PROGRAM", "/private/user/path")
+        .env("WT_SESSION", "session-secret")
+        .args([
+            "--json",
+            "connect",
+            "claude",
+            "--no-device-name",
+            "--label",
+            "ghp_canary",
+            "--room-label",
+            "General",
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{:?}", o.stderr);
+    let text = String::from_utf8(o.stdout).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["terminal_app"], "Windows Terminal");
+    assert_eq!(v["room"], "local:shared:general");
+    assert!(v["device_name"].is_null());
+    assert!(
+        !text.contains("session-secret")
+            && !text.contains("ghp_canary")
+            && !text.contains("/private/user/path")
+    );
+    let saved = c.json(&["connect", "claude"]);
+    assert_eq!(saved["device_id"], v["device_id"]);
+    assert!(saved["device_name"].is_null());
+    assert_eq!(saved["room_label"], "General");
 }

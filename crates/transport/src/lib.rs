@@ -109,6 +109,8 @@ enum Op {
     },
     Profile,
     Join {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<Box<store::PeerDisplay>>,
         token: String,
         room: RoomId,
         device: DeviceId,
@@ -224,6 +226,10 @@ mod tests {
                         device: DeviceId::fresh(),
                         mode: DeliveryMode::Auto,
                         hardware: hw,
+                        display: Some(Box::new(store::PeerDisplay {
+                            label: Some("remote-tab".into()),
+                            ..Default::default()
+                        })),
                     },
                 ),
             )
@@ -254,6 +260,19 @@ mod tests {
         };
         assert_eq!(peers.as_array().unwrap().len(), 2);
         assert!(!peers.to_string().contains("hidden"));
+        assert!(peers.to_string().contains("remote-tab"));
+        let Reply::Room(saved) = call(
+            1,
+            R::SetDisplay(store::PeerDisplay {
+                label: Some("new-tab".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("display update")
+        };
+        assert_eq!(saved["label"], "new-tab");
         for source in ["A:d", "other:A:a"] {
             assert!(matches!(
                 call(
@@ -331,6 +350,7 @@ mod tests {
                     device: DeviceId::fresh(),
                     mode: DeliveryMode::Auto,
                     hardware: h,
+                    display: None,
                 },
             )
         };

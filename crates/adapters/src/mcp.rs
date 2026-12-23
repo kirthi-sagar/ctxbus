@@ -336,7 +336,7 @@ impl Server {
     #[tool(
         title="List room peers",
         annotations(read_only_hint=true, destructive_hint=false, idempotent_hint=true, open_world_hint=false),
-        output_schema=schema(json!({"peers":{"type":"array","items":{"type":"object","required":["id","room","state"],"properties":{"id":{"type":"string"},"room":{"type":"string"},"state":{"type":"string"}}}}}))
+        output_schema=schema(json!({"peers":{"type":"array","items":{"type":"object","required":["id","room","state"],"properties":{"id":{"type":"string"},"room":{"type":"string"},"state":{"type":"string"},"cli_name":{"type":"string","maxLength":64},"terminal_app":{"type":"string","maxLength":64},"device_name":{"type":"string","maxLength":64},"label":{"type":"string","maxLength":64},"room_label":{"type":"string","maxLength":64}}}}}))
     )]
     async fn ctxbus_peers(&self) -> Output {
         output(

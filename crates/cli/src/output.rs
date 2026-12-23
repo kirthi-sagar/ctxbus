@@ -51,7 +51,7 @@ pub fn register(v: &Value) {
     println!(
         "Registered {} in {} ({})",
         text(&v["peer_id"]),
-        text(&v["room"]),
+        room_name(v),
         text(&v["mode"])
     );
 }
@@ -61,7 +61,7 @@ pub fn promote(v: &Value) {
 pub fn join(v: &Value) {
     println!(
         "Joined {} at {} as {} ({})  epoch {}",
-        text(&v["room"]),
+        room_name(v),
         text(&v["address"]),
         text(&v["peer_id"]),
         text(&v["role"]),
@@ -84,7 +84,7 @@ pub fn connect(v: &Value) {
     println!(
         "{action} {} to {}{peer}\nMCP    {}\nSkill  {}",
         text(&v["cli"]),
-        text(&v["room"]),
+        room_name(v),
         text(&v["config"]),
         text(&v["skill"])
     );
@@ -97,30 +97,106 @@ pub fn send(v: &Value) {
     };
     println!("{action} {}  seq {}", text(&v["message_id"]), v["seq"]);
 }
+fn room_name(v: &Value) -> String {
+    v["room_label"]
+        .as_str()
+        .and_then(store::display_label)
+        .unwrap_or_else(|| {
+            text(&v["room"])
+                .rsplit(':')
+                .next()
+                .unwrap_or("-")
+                .to_owned()
+        })
+}
+fn peer_name(v: &Value) -> String {
+    let id = text(&v["id"]);
+    if let Some(label) = v["label"].as_str().and_then(store::display_label) {
+        format!("{id} ({label})")
+    } else {
+        id
+    }
+}
+pub fn sender(v: &Value) -> String {
+    format!(
+        "{}  CLI {}  terminal {}  device {}",
+        peer_name(v),
+        text(&v["cli_name"]),
+        text(&v["terminal_app"]),
+        text(&v["device_name"])
+    )
+}
 pub fn peers(v: &Value) {
+    table(v, false)
+}
+pub fn wide(v: &Value) {
+    table(v, true)
+}
+fn table(v: &Value, wide: bool) {
     if rows(v).is_empty() {
         println!("No matching peers.");
         return;
     }
-    let modes = rows(v).iter().any(|p| p.get("mode").is_some());
-    println!(
-        "{:<10} {:<26} {:<18} {}",
-        "PEER",
-        "ROOM",
-        "STATE",
-        if modes { "MODE" } else { "" }
-    );
+    let mut lines = vec![
+        vec!["PEER", "CLI", "TERMINAL", "DEVICE", "ROOM", "STATE"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>(),
+    ];
+    if wide {
+        lines[0].extend(
+            [
+                "ROOM ID",
+                "DEVICE ID",
+                "MODE",
+                "CPU (cores/score)",
+                "RAM MiB",
+                "DISK",
+                "SEQ",
+            ]
+            .map(String::from),
+        );
+    }
     for p in rows(v) {
-        println!(
-            "{:<10} {:<26} {:<18} {}",
-            text(&p["id"]),
-            text(&p["room"]),
+        let mut line = vec![
+            peer_name(p),
+            text(&p["cli_name"]),
+            text(&p["terminal_app"]),
+            text(&p["device_name"]),
+            room_name(p),
             text(&p["state"]),
-            if modes {
-                text(&p["mode"])
-            } else {
-                String::new()
-            }
+        ];
+        if wide {
+            line.extend([
+                text(&p["room"]),
+                text(&p["device_id"]),
+                text(&p["mode"]),
+                format!("{}/{}", text(&p["vcpus"]), text(&p["cpu_score"])),
+                text(&p["ram_total_mb"]),
+                text(&p["disk_tier"]),
+                text(&p["seq"]),
+            ]);
+        }
+        lines.push(line);
+    }
+    let widths = (0..lines[0].len())
+        .map(|i| {
+            lines
+                .iter()
+                .map(|l| l[i].chars().count())
+                .max()
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    for line in lines {
+        println!(
+            "{}",
+            line.iter()
+                .zip(&widths)
+                .map(|(s, w)| format!("{s:w$}"))
+                .collect::<Vec<_>>()
+                .join("  ")
+                .trim_end()
         );
     }
 }
@@ -333,8 +409,11 @@ pub fn update(v: &Value) {
     }
 }
 pub fn demo_rooms(v: &Value) {
-    println!("A:a  competing edits to api.version\nA:d  isolated");
-    siblings(&v["A:a"]);
+    println!(
+        "Checkout API (app:checkout-api)  competing edits to api.version\nBilling (billing:private)  isolated"
+    );
+    peers(&v["peers"]);
+    siblings(&v["app:checkout-api"]);
 }
 pub fn demo_resolution(v: &Value) {
     println!(

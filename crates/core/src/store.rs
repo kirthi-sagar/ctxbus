@@ -1,4 +1,6 @@
 //! One synchronous writer per local workspace. No transaction spans external I/O.
+mod display;
+pub use display::{PeerDisplay, display_label, short_hostname};
 mod room;
 pub use room::RoomRequest;
 mod blackboard;

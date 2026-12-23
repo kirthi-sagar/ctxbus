@@ -9,6 +9,8 @@ pub enum RoomRequest {
         state: Option<String>,
     },
     Peers,
+    Directory,
+    SetDisplay(PeerDisplay),
     Recent,
     Snapshot {
         conflicts: bool,
@@ -56,9 +58,14 @@ impl Store {
                 if let Some(s) = state {
                     self.peer_signal(a, &s)?;
                 }
-                object!({"peer_id":id,"workspace":room.workspace(),"room":room.canonical(),"epoch":a.coordinator_epoch,"seq":self.room_head(room)?,"held":operator::held(&self.db,&room.canonical())?,"archive_seq":self.archive_anchor()?.seq})
+                object!({"peer_id":id,"room_label":self.own_display(id)?["room_label"],"workspace":room.workspace(),"room":room.canonical(),"epoch":a.coordinator_epoch,"seq":self.room_head(room)?,"held":operator::held(&self.db,&room.canonical())?,"archive_seq":self.archive_anchor()?.seq})
             }
-            Peers => {
+            SetDisplay(display) => {
+                self.set_display(a, display)?;
+                self.own_display(id)?
+            }
+            Peers | Directory => {
+                let wide = matches!(request, Directory);
                 let held = operator::held(&self.db, &room.canonical())?;
                 let mut peers = vec![];
                 for peer in self.room_peers(id)? {
@@ -67,7 +74,11 @@ impl Store {
                     } else {
                         meta(&self.db, &format!("state:{peer}")).unwrap_or_else(|_| "idle".into())
                     };
-                    peers.push(object!({"id":peer,"room":room.canonical(),"state":state}));
+                    let mut entry = self.display_fields(peer.as_str(), &room.canonical(), wide)?;
+                    entry["id"] = object!(peer);
+                    entry["room"] = object!(room.canonical());
+                    entry["state"] = object!(state);
+                    peers.push(entry);
                 }
                 Value::Array(peers)
             }

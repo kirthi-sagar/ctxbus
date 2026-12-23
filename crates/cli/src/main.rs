@@ -1,5 +1,6 @@
 mod args;
 mod demo;
+mod display;
 mod home;
 mod onboarding;
 mod output;
@@ -49,6 +50,7 @@ async fn main() -> std::process::ExitCode {
 async fn run(o: Options) -> Result<()> {
     let ws = WorkspaceId::new(&o.workspace)?;
     if let Command::Connect {
+        display,
         target,
         room,
         dry_run: true,
@@ -60,7 +62,9 @@ async fn run(o: Options) -> Result<()> {
             room.as_deref(),
             o.as_peer,
             true,
-        );
+            display,
+        )
+        .await;
     }
     let h = Home::new(ws, o.json)?;
     if matches!(
@@ -79,12 +83,13 @@ async fn run(o: Options) -> Result<()> {
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
-        Command::Setup => onboarding::setup(&h).await,
+        Command::Setup(display) => onboarding::setup(&h, &display).await,
         Command::Connect {
+            display,
             target,
             room,
             dry_run,
-        } => onboarding::connect(&h, &target, room.as_deref(), o.as_peer, dry_run),
+        } => onboarding::connect(&h, &target, room.as_deref(), o.as_peer, dry_run, &display).await,
         Command::Card { invite } => onboarding::card(&h, o.as_peer, invite),
         Command::Init => {
             h.init()?;
@@ -146,11 +151,12 @@ async fn run(o: Options) -> Result<()> {
             Ok(())
         }
         Command::Join {
+            display,
             addr,
             token,
             room,
             disk_tier,
-        } => service::join(&h, addr, &token, h.room(&room)?, disk_tier).await,
+        } => service::join(&h, addr, &token, h.room(&room)?, disk_tier, &display).await,
         Command::Promote {
             fenced_epoch,
             standby_db,
@@ -177,23 +183,36 @@ async fn run(o: Options) -> Result<()> {
             )
         }
         Command::Register {
+            display,
+            room,
             cli,
             ctx,
             mode,
             disk_tier,
         } => {
+            let legacy = ctx.is_some();
+            let name = if legacy { None } else { cli.as_deref() }.unwrap_or(if mode == "manual" {
+                "manual"
+            } else {
+                "shell"
+            });
+            let room = if let Some(ctx) = ctx {
+                RoomId::new(h.ws.clone(), cli.as_deref().ok_or("missing scope")?, &ctx)?
+            } else {
+                h.room(room.as_deref().unwrap_or("shared:general"))?
+            };
             h.init()?;
             h.emit(
                 output::register,
-                h.register(
-                    RoomId::new(h.ws.clone(), &cli, &ctx)?,
-                    mode.parse()?,
-                    disk_tier,
-                )?,
+                h.register(room, mode.parse()?, disk_tier, display.fields(name, None))?,
             )
         }
         Command::Send(s) => service::send(&h, h.selected(o.as_peer)?, s).await,
-        Command::Peers { room, waiting } => {
+        Command::Peers {
+            room,
+            waiting,
+            wide,
+        } => {
             let room = scope(room)?.map(|r| r.canonical());
             let mut view = h.board()?.view(0).await?;
             if let Some(peers) = view["peers"].as_array_mut() {
@@ -202,7 +221,10 @@ async fn run(o: Options) -> Result<()> {
                         && (!waiting || p["state"] == "waiting_on_user")
                 })
             }
-            h.emit(output::peers, view["peers"].take())
+            h.emit(
+                if wide { output::wide } else { output::peers },
+                view["peers"].take(),
+            )
         }
         Command::Changelog { room } => {
             let id = h.selected(o.as_peer)?;
@@ -308,7 +330,7 @@ async fn run(o: Options) -> Result<()> {
                 peer_id: id.peer.clone(),
                 ..auth(&db)?
             };
-            let view = json!({"snapshot":db.room_request(&a,R::Snapshot{conflicts:false})?,"status":db.room_request(&a,R::Status{state:None})?,"peers":db.room_request(&a,R::Peers)?,"recent":db.room_request(&a,R::Recent)?});
+            let view = json!({"snapshot":db.room_request(&a,R::Snapshot{conflicts:false})?,"status":db.room_request(&a,R::Status{state:None})?,"peers":db.room_request(&a,R::Directory)?,"recent":db.room_request(&a,R::Recent)?});
             let mut after = view["recent"]["through_seq"]
                 .as_u64()
                 .ok_or("invalid cursor")?;

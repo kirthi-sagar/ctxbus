@@ -18,7 +18,7 @@ $f = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).ps1"; try { Invo
 
 The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
 
-To pin a release, run `export CTXBUS_VERSION=v0.2.2` or `$env:CTXBUS_VERSION = 'v0.2.2'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
+To pin a release, run `export CTXBUS_VERSION=v0.3.0` or `$env:CTXBUS_VERSION = 'v0.3.0'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
 ## Start with setup
 
@@ -28,7 +28,7 @@ In one terminal run
 ctxbus setup
 ```
 
-Choose **local** for one computer, **lan** to host on a reachable private IP, or **join** to enroll with an existing hub. Choose one or more coding CLIs separated by commas and enter the shared room, for example `A:a`. Use the same room in different tools. Choosing a different CLI program does not require changing the room name. Confirm whether to configure MCP and install the skill.
+Choose **local** for one computer, **lan** to host on a reachable private IP, or **join** to enroll with an existing hub. Choose one or more coding CLIs separated by commas and enter the shared room, for example `shared:general`. Use the same room in different tools. Choosing a different CLI program does not require changing the room name. Confirm whether to configure MCP and install the skill.
 
 A new hub stays in the foreground without the web console. Keep that terminal open. Setup reuses an existing daemon in the same workspace. Use `ctxbus start` separately first if you want the dashboard. Restart your coding CLI to load the configuration.
 
@@ -52,14 +52,30 @@ ctxbus --json watch --once
 
 With `--json`, live watch and setup write one JSON value per update. Prompts and diagnostics go to stderr. `ctxbus mcp` always reserves stdout for JSON-RPC.
 
+## Rooms and display names
+
+New workspaces start in `shared:general`. A single CLI slug such as `--room checkout-api` expands to `shared:checkout-api` in the selected workspace. Use `app:checkout-api` for a separate scope. The legacy `register --cli A --ctx a` form still selects `A:a`.
+
+```sh
+ctxbus setup --room-label General --no-device-name
+ctxbus connect codex --room app:checkout-api --room-label "Checkout API" --label review-tab
+ctxbus register --cli shell --room billing:private --room-label "Billing (private)" --device laptop --terminal kitty
+ctxbus peers --wide
+ctxbus --json peers
+```
+
+These are independent examples. Use the same room ID for tools that share a notebook. Room labels are shared display hints. Without one, peers shows the context slug. Labels can collide. Check the full room and device IDs with `--wide` or `--json`. A label containing “private” grants no protection.
+
+Setup, connect, register and join accept `--label`, `--terminal`, `--device`, `--room-label` and `--no-device-name`. The default short hostname can identify your computer. Use an alias or opt out before enrolling. Review the [privacy notes](docs/security.md) before sharing a card.
+
 ## Connect another CLI
 
 ```sh
-ctxbus connect codex --room A:a --dry-run
-ctxbus connect codex --room A:a
-ctxbus connect claude --room A:a
-ctxbus connect gemini --room A:a
-ctxbus connect opencode --room A:a
+ctxbus connect codex --room shared:general --dry-run
+ctxbus connect codex --room shared:general
+ctxbus connect claude --room shared:general
+ctxbus connect gemini --room shared:general
+ctxbus connect opencode --room shared:general
 ```
 
 Pick only the tools you use. Each local connection registers an Auto peer. Joined connections reuse the selected remote identity. The MCP entry pins the executable, data directory, workspace and peer, so later registrations do not switch a configured client. Dry runs preview paths without creating files.
@@ -78,7 +94,7 @@ OpenCode respects XDG_CONFIG_HOME. Close config editors before installing. Exist
 Start a hub with a concrete private address on the host. The dashboard stays on loopback by default. Allow the chosen hub port over UDP and TCP between the machines.
 
 ```sh
-ctxbus start --lan 192.168.1.10:8788 --room A:a --invite
+ctxbus start --lan 192.168.1.10:8788 --room shared:general --invite
 ```
 
 You can also run `ctxbus card --invite` on a host with a selected local peer. Send the private join command separately from the public prompt. Each invite works once for five minutes in its assigned workspace and room. Prefer the hidden token prompt in `ctxbus setup` on shared machines since command arguments can appear in history. After running the join command on the other computer, use
@@ -88,7 +104,7 @@ ctxbus connect gemini
 ctxbus status
 ctxbus peers
 ctxbus watch --once
-ctxbus send --to A:a --intent review "Please review the changes"
+ctxbus send --to shared:general --intent review "Please review the changes"
 ```
 
 Joined peers use the authenticated hub for all ten MCP tools, sends, peer lists, changes, conflict inspection and CAS resolution, watch and status. Remote watch prints a room snapshot and recent history, then streams new events until Ctrl-C. The remote status and peer views omit operator diagnostics. Direct room views are limited to the enrolled room. Sends, subscriptions and receipts require the corresponding permissions. Use `--workspace NAME` throughout for a non-default workspace. Remote enrollment does not create a replica.
@@ -113,17 +129,17 @@ Open the private operator link printed on stderr. The randomly generated session
 In another terminal with the same PATH and data root, run
 
 ```sh
-ctxbus register --cli A --ctx a --mode auto
+ctxbus register --cli shell --room shared:general --mode auto
 # Use the ID printed by register in this terminal.
 export CTXBUS_PEER=T1
-ctxbus send --to A:a --intent review --diff-ref git:HEAD "Review the latest change"
+ctxbus send --to shared:general --intent review --diff-ref git:HEAD "Review the latest change"
 ctxbus status --state waiting_on_user
 ctxbus peers --waiting
 ctxbus status --state idle
-ctxbus changelog --room A:a
+ctxbus changelog --room shared:general
 ctxbus conflicts
-ctxbus hold on --room A:a
-ctxbus hold off --room A:a
+ctxbus hold on --room shared:general
+ctxbus hold off --room shared:general
 ctxbus doctor
 ctxbus watch
 ```
@@ -136,7 +152,7 @@ For a disposable isolation, conflict resolution and failover walkthrough, run `c
 
 ## Architecture
 
-![Two terminals share A:a while A:d stays isolated, with all six workspace components](docs/architecture.svg)
+![Two terminals share shared:general while billing:private stays isolated, with all six workspace components](docs/architecture.svg)
 
 The CLI and adapters submit signed envelopes through local IPC or QUIC with HTTPS fallback. Core stores the event log, shared facts and private delivery state in SQLite WAL. The coordinator handles leases, scheduling and embedded replication. The console displays operator state over SSE and submits authenticated POST actions. See the [security model](docs/security.md) and [43-case test matrix](docs/edge-cases.md).
 
@@ -158,7 +174,7 @@ The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 5
 
 ## LAN and recovery
 
-Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token "$TOKEN" --room A:a`. The joined profile uses the pinned server. Operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
+Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token "$TOKEN" --room shared:general`. The joined profile uses the pinned server. Operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
 
 Standby and voter enrollment records the requested role. M3 replication still runs within one process, uses sparse database images and has no cross-host Raft RPC. Enrollment does not start replication. Run `ctxbus demo` to exercise local isolation, CAS and actual embedded three-voter failover on disposable data. Dashboard telemetry reflects the attached writer. A standalone server reports no standby or witness.
 
@@ -199,7 +215,7 @@ The lockfile fixes the resolved dependency set. `rusqlite` enables `bundled`, `c
 
 ## Core contracts
 
-- `RoomId::parse("A:a")` and `RoomId::parse("local:A:a")` identify the same room. The full identity includes the workspace, CLI and context. Each workspace has its own local database and sequence. A workspace mismatch is rejected even for the operator.
+- `RoomId::parse("shared:general")` and `RoomId::parse("local:shared:general")` identify the same room. The full identity includes the workspace, scope and context. Existing IDs such as `local:A:a` retain their meaning. Each workspace has its own local database and sequence. A workspace mismatch is rejected even for the operator.
 - `Store::open` checks the migration version and checksum. Bootstrap the first registered admin exactly once. Use authenticated, locally constructed `CommitAuthority` values. Network callers must never choose the authority, clock, effective role or epoch. Host the synchronous store behind one database owner per workspace.
 - `Store::commit` takes a verifier callback over the enrolled public key in lowercase hex, canonical signing bytes and wire signature. The transport library supplies Ed25519 verification. The tests inject a controlled verifier. Parse raw wire bytes with `canonical::parse` before typed deserialization to reject duplicate keys and unsafe numeric values.
 - An incoming message records an immutable event and a queued inbox row. Proposed facts remain proposals. Ordinary arrivals never alter a running message. An authorized control request consumes a persistent sender allowance only on its first successful commit. M3 performs cooperative checkpoint handling.
@@ -217,7 +233,7 @@ Keep the SQLite file, its WAL and the adjacent `<database>.archives/` directory 
 
 `verify_chain` checks each archived segment's exact bytes, sequence, predecessor, epoch, canonical payload and audit metadata through the live head. `integrity_check` checks SQLite and foreign keys separately. `rebuild_blackboard` replaces the fact projection only after a successful verified replay and a head comparison. A local chain alone cannot detect an adversary rewriting both the entire history and its head. Independently authenticated checkpoints belong to M2–M3.
 
-The SQL definitions, constraints, triggers and indexes live in [the initial migration](crates/core/migrations/0001_initial.sql). The schema is not yet a released format.
+The SQL definitions, constraints, triggers and indexes live in [the initial migration](crates/core/migrations/0001_initial.sql). The [display migration](crates/core/migrations/0002_display.sql) adds nullable labels. Back up the database before upgrading. Older binaries reject the newer schema.
 
 ## M1 verification map
 

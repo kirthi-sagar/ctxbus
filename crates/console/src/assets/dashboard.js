@@ -13,9 +13,17 @@ async function mutate(payload){
 function draw(){
  if(!state)return;
  const s=state, picker=$("room"),prior=picker.value;
- if([...picker.options].map(o=>o.value).join()!==s.rooms.map(r=>r.id).join()){
- picker.replaceChildren(...s.rooms.map(r=>new Option(r.id,r.id)));if(s.rooms.some(r=>r.id===prior))picker.value=prior;
+ const roomName=(label,id)=>label||id.split(":").pop();
+ if(picker.options.length!==s.rooms.length||s.rooms.some((r,i)=>picker.options[i].value!==r.id||picker.options[i].textContent!==roomName(r.room_label,r.id))){
+   picker.replaceChildren(...s.rooms.map(r=>{
+     const option=node("option",roomName(r.room_label,r.id));
+     option.value=r.id;
+     option.title=r.id;
+     return option;
+   }));
+   if(s.rooms.some(r=>r.id===prior))picker.value=prior;
  }
+ picker.title=picker.value;
  const r=s.rooms.find(r=>r.id===picker.value);
  $("health").textContent=[s.mode,"Active "+s.active,"Standby "+(s.standby??"unconfigured"),"Witness "+(s.witness??"unconfigured"),"Epoch "+s.epoch,"Seq "+s.seq,"WAL "+s.wal_bytes+" B","Pending "+s.pending_frames,"Archive "+s.archive_seq].join("   ·   ");
  for(const replica of s.voters??[])$("health").textContent+=" · "+replica.role+" "+replica.id+" "+(replica.online?"online":"offline")+" lag "+replica.lag;
@@ -23,10 +31,30 @@ function draw(){
  $("alerts").textContent=s.alerts.join("  /  ");
  if(!r)return;
  $("hold").textContent=r.room_hold?"Release room":"Hold room";
- const table=node("table",""),fields=["id","state","room","mode","seq","vcpus","cpu_score","ram_total_mb","disk_tier","ram_avail_mb","load_pct","in_flight","healthy"];
- const tr=table.insertRow();for(const key of fields)tr.append(node("th",key));
+ const table=node("table",""),tr=table.insertRow();
+ for(const title of ["Peer","CLI","Terminal","Device","Room","State","Mode","CPU","RAM","Disk","Load","Queue","Health","Seq"])tr.append(node("th",title));
  for(const p of s.peers.filter(p=>!$("waiting").checked||p.state==="waiting_on_user")){
- const line=table.insertRow();for(const k of fields){const cell=line.insertCell();cell.textContent=p[k];if(k==="state")cell.className=p.state}
+   const line=table.insertRow();
+   function cell(value,title){
+     const el=line.insertCell();
+     el.textContent=value??"-";
+     if(title)el.title=title;
+     return el;
+   }
+   cell(p.label?p.id+" ("+p.label+")":p.id,p.id);
+   cell(p.cli_name);
+   cell(p.terminal_app);
+   cell(p.device_name,p.device_id);
+   cell(roomName(p.room_label,p.room),p.room);
+   cell(p.state).className=p.state;
+   cell(p.mode);
+   cell(p.vcpus+" cores / "+p.cpu_score);
+   cell(p.ram_total_mb+" MiB",p.ram_avail_mb+" MiB available");
+   cell(p.disk_tier);
+   cell(p.load_pct+"%");
+   cell(p.in_flight);
+   cell(p.healthy?"healthy":"unavailable");
+   cell(p.seq);
  }
  rows("lanes",[table]);
  rows("tasks",s.tasks.filter(t=>t.room===r.id).map(t=>node("article","#"+t.seq+"   "+t.from+" → "+(t.peer||r.id)+"   "+t.state)));

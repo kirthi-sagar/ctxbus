@@ -37,10 +37,23 @@ pub async fn run(h: &Home) -> Result<()> {
         ws: h.ws.clone(),
     };
     demo.init()?;
-    let a = demo.room("A:a")?;
-    let d = demo.room("A:d")?;
-    for room in [&a, &a, &d] {
-        demo.register(room.clone(), DeliveryMode::Auto, None)?;
+    let a = demo.room("app:checkout-api")?;
+    let d = demo.room("billing:private")?;
+    for (room, label, cli) in [
+        (&a, "Checkout API", "codex"),
+        (&a, "Checkout API", "claude"),
+        (&d, "Billing (private)", "gemini"),
+    ] {
+        demo.register(
+            room.clone(),
+            DeliveryMode::Auto,
+            None,
+            store::PeerDisplay {
+                room_label: Some(label.into()),
+                cli_name: Some(cli.into()),
+                ..Default::default()
+            },
+        )?;
     }
     let mut db = demo.db()?;
     let root = auth(&db)?;
@@ -74,8 +87,7 @@ pub async fn run(h: &Home) -> Result<()> {
     {
         return Err("unexpected cross-room visibility".into());
     }
-    let rooms =
-        json!({"A:a":row.conflict_set,"A:d":"isolated","peers":db.room_peers(&root.peer_id)?});
+    let rooms = json!({"app:checkout-api":row.conflict_set,"billing:private":"isolated","peers":db.operator_view(&root,0)?["peers"]});
     if !h.json {
         output::demo_rooms(&rooms);
         pause()?;

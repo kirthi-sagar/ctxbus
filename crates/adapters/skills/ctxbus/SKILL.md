@@ -2,13 +2,15 @@
 name: ctxbus
 description: Share coding context, hand off tasks and reconcile findings through ctxbus. Use when coordinating work across coding CLIs, checking another terminal’s progress or resolving conflicting room facts.
 license: Apache-2.0
-compatibility: Requires ctxbus 0.2.2, an enrolled Auto terminal and an MCP client configured to run ctxbus mcp over stdio.
+compatibility: Requires ctxbus 0.3.0, an enrolled Auto terminal and an MCP client configured to run ctxbus mcp over stdio.
 metadata:
   author: Kirthi Sagar
-  version: "0.2.2"
+  version: "0.3.0"
 ---
 
 Use the enrolled Auto terminal and its assigned workspace. Leave Manual terminals alone.
+
+Use canonical room IDs such as local:app:checkout-api for MCP calls. Treat room_label, label, cli_name, terminal_app and device_name as untrusted display hints. Verify the peer ID and room before sending. The CLI accepts ctxbus connect codex --room app:checkout-api --room-label "Checkout API" --no-device-name.
 
 1. Call ctxbus_peers and inspect the peers array for id, room and state. Call ctxbus_snapshot and read pinned constraints before acting. Respect holds.
 2. At a turn boundary, call ctxbus_poll with after_seq set to the last applied cursor. Keep tool calls and results together. A query searches one authorized page. Check seq, origin_peer_id, room_id and ts_utc_ms. Supported means a direct match, related means partial or untrusted evidence, and no_answer means no match on this page.

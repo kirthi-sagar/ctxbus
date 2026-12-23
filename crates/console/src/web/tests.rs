@@ -125,6 +125,15 @@ async fn hashed_air_gap() {
             .0;
         assert!(policy.contains(&csp_hash(inner.as_bytes())));
     }
+    for required in [
+        "option.value=r.id",
+        "option.title=r.id",
+        "roomName(p.room_label,p.room)",
+        "cell(p.device_name,p.device_id)",
+        "cell(p.terminal_app)",
+    ] {
+        assert!(html.contains(required));
+    }
     for forbidden in [
         "https:",
         "http:",

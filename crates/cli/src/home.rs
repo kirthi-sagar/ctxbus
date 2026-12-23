@@ -79,7 +79,9 @@ impl Home {
         }
     }
     pub fn room(&self, name: &str) -> Result<RoomId> {
-        let r = if name.matches(':').count() == 1 {
+        let r = if !name.contains(':') {
+            RoomId::new(self.ws.clone(), "shared", name)?
+        } else if name.matches(':').count() == 1 {
             RoomId::parse(&format!("{}:{name}", self.ws))?
         } else {
             RoomId::parse(name)?
@@ -156,7 +158,7 @@ impl Home {
         let reg = PeerRegistration {
             id: root(),
             device_id: DeviceId::fresh(),
-            room: self.room("A:a")?,
+            room: self.room("shared:general")?,
             mode: DeliveryMode::Auto,
             tier: AccessTier::Admin,
             public_key: key.public(),
@@ -180,6 +182,7 @@ impl Home {
         room: RoomId,
         mode: DeliveryMode,
         disk: Option<String>,
+        display: store::PeerDisplay,
     ) -> Result<Value> {
         let _guard = self.lock("init.lock")?;
         let mut db = self.db()?;
@@ -190,7 +193,7 @@ impl Home {
         }
         let id = PeerId::new(&format!("T{n}"))?;
         let key = self.key(id.clone(), true)?;
-        db.register_peer(
+        db.register_with_display(
             &a,
             &PeerRegistration {
                 id: id.clone(),
@@ -201,6 +204,7 @@ impl Home {
                 public_key: key.public(),
                 hardware: self.hardware(disk)?,
             },
+            display,
         )?;
         db.grant_room_access(
             &a,
@@ -210,7 +214,10 @@ impl Home {
             acl::Capabilities::FULL,
         )?;
         private_write(&self.dir.join("current"), id.as_str().as_bytes())?;
-        Ok(json!({"peer_id":id,"room":room.canonical(),"mode":mode}))
+        let mut info = db.own_display(&id)?;
+        info["peer_id"] = json!(id);
+        info["room"] = json!(room.canonical());
+        Ok(info)
     }
     pub fn board(&self) -> Result<Board> {
         Ok(Board(Writer::start(self.db()?, root())?))

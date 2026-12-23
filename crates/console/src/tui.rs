@@ -26,6 +26,42 @@ impl Drop for Restore {
 fn clean(s: String) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
+const PEER_HEADERS: &str = "Peer | CLI | Terminal | Device | Room | State | Mode | CPU | RAM | Disk | Load | Queue | Health | Seq";
+fn room_name<'a>(v: &'a Value, id: &'a str) -> &'a str {
+    v["room_label"]
+        .as_str()
+        .unwrap_or_else(|| id.rsplit(':').next().unwrap_or(id))
+}
+fn peer_line(p: &Value) -> String {
+    let field = |key: &str| p[key].as_str().unwrap_or("-");
+    let label = p["label"]
+        .as_str()
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    clean(format!(
+        "{}{} | {} | {} | {} | {} | {} | {} | {} cores / {} | {} MiB | {} | {}% | {} | {} | {}",
+        field("id"),
+        label,
+        field("cli_name"),
+        field("terminal_app"),
+        field("device_name"),
+        room_name(p, field("room")),
+        field("state"),
+        field("mode"),
+        p["vcpus"],
+        p["cpu_score"],
+        p["ram_total_mb"],
+        field("disk_tier"),
+        p["load_pct"],
+        p["in_flight"],
+        if p["healthy"] == true {
+            "healthy"
+        } else {
+            "unavailable"
+        },
+        p["seq"]
+    ))
+}
 pub async fn watch(
     board: Board,
     initial: Option<RoomId>,
@@ -60,7 +96,8 @@ pub async fn watch(
         let mut lines = vec![
             Line::styled(
                 format!(
-                    "ctxbus  {room}   {}  active {}  epoch {}  seq {}  WAL {} B  archive {}  hold {}",
+                    "ctxbus  {} ({room})   {}  active {}  epoch {}  seq {}  WAL {} B  archive {}  hold {}",
+                    room_name(r, &room),
                     txt(&v, "mode"),
                     v["active"],
                     v["epoch"],
@@ -95,6 +132,7 @@ pub async fn watch(
                 replica["lag"]
             )));
         }
+        lines.push(Line::from(PEER_HEADERS));
         for p in list(&v, "peers").iter().filter(|p| {
             txt(p, "room") == room && (!waiting || txt(p, "state") == "waiting_on_user")
         }) {
@@ -104,22 +142,7 @@ pub async fn watch(
                 "running" => Color::Green,
                 _ => Color::White,
             };
-            lines.push(Line::styled(
-                format!(
-                    "{}  {:16} {}   seq {}  {} cores / {}  RAM {} MB  {}  CPU {}%  in flight {}",
-                    txt(p, "id"),
-                    txt(p, "state"),
-                    txt(p, "mode"),
-                    p["seq"],
-                    p["vcpus"],
-                    p["cpu_score"],
-                    p["ram_total_mb"],
-                    txt(p, "disk_tier"),
-                    p["load_pct"],
-                    p["in_flight"]
-                ),
-                Style::default().fg(color),
-            ));
+            lines.push(Line::styled(peer_line(p), Style::default().fg(color)));
         }
         for t in list(&v, "tasks").iter().filter(|t| txt(t, "room") == room) {
             lines.push(Line::from(format!(
@@ -229,4 +252,13 @@ pub async fn watch(
         };
     }
     Ok(())
+}
+
+#[test]
+fn label_row_preserves_identity_and_escapes_controls() {
+    let p = json!({"id":"T2","label":"review","terminal_app":"kitty","cli_name":"codex","room_label":"Checkout API","room":"local:app:checkout-api","device_name":"work\u{001b}[0m","state":"idle","healthy":true});
+    let row = peer_line(&p);
+    assert!(row.starts_with("T2 (review) | codex | kitty | work[0m | Checkout API | idle"));
+    assert_eq!(room_name(&json!({}), "local:shared:general"), "general");
+    assert_eq!(row.split(" | ").count(), PEER_HEADERS.split(" | ").count());
 }

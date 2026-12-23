@@ -9,6 +9,17 @@ use std::process::Stdio;
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some("--server") {
         let (_d, mut db, root, id) = setup();
+        db.set_display(
+            &root,
+            store::PeerDisplay {
+                cli_name: Some("codex".into()),
+                device_name: Some("dev".into()),
+                terminal_app: Some("kitty".into()),
+                label: Some("review".into()),
+                room_label: Some("Checkout API".into()),
+            },
+        )
+        .unwrap();
         conflict(&mut db, &root);
         join(&mut db, &root, "T3", "B:b");
         grant(&mut db, &root, &root, &"B:b".parse().unwrap());
@@ -117,13 +128,33 @@ async fn exercise(inline: bool) {
         published["entries"][0]["data"]["handoff"],
         json!({"intent":"tested","diff_ref":"git:b2"})
     );
+    let items = &c.schemas["peers"]["properties"]["peers"]["items"];
+    assert_eq!(items["required"], json!(["id", "room", "state"]));
+    for field in [
+        "cli_name",
+        "device_name",
+        "terminal_app",
+        "label",
+        "room_label",
+    ] {
+        assert_eq!(items["properties"][field]["type"], "string");
+    }
     let peers = c.tool("peers", json!({})).await;
     assert_eq!(peers["peers"].as_array().unwrap().len(), 3);
     for (i, id) in ["T0", "T1", "T2"].iter().enumerate() {
-        assert_eq!(
-            peers["peers"][i],
-            json!({"id":id,"room":"local:A:a","state":"idle"})
-        );
+        let mut expected =
+            json!({"id":id,"room":"local:A:a","state":"idle","room_label":"Checkout API"});
+        if i == 0 {
+            for (key, value) in [
+                ("cli_name", "codex"),
+                ("device_name", "dev"),
+                ("terminal_app", "kitty"),
+                ("label", "review"),
+            ] {
+                expected[key] = json!(value);
+            }
+        }
+        assert_eq!(peers["peers"][i], expected);
     }
     let retry=c.request("tools/call",json!({"name":"ctxbus_publish","arguments":{"key":"api","value":"ready","expected_version":0,"intent":"tested","diff_ref":"git:b2"}})).await;
     assert_eq!(retry["isError"], true);

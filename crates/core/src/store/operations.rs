@@ -39,7 +39,7 @@ pub struct PendingDelivery {
     pub seq: Seq,
 }
 
-fn register(tx: &Transaction<'_>, reg: &PeerRegistration, epoch: u64) -> Result<()> {
+pub(super) fn register(tx: &Transaction<'_>, reg: &PeerRegistration, epoch: u64) -> Result<()> {
     let room = &reg.room;
     if meta(tx, "workspace_id")? != room.workspace().as_str() {
         return Err(Error::Denied);
@@ -215,6 +215,16 @@ impl Store {
         ca: &Hash256,
         reg: &PeerRegistration,
     ) -> Result<EnrollmentRole> {
+        self.enroll_with_display(auth, secret, ca, reg, None)
+    }
+    pub fn enroll_with_display(
+        &mut self,
+        auth: &CommitAuthority,
+        secret: &EnrollmentSecret,
+        ca: &Hash256,
+        reg: &PeerRegistration,
+        display: Option<PeerDisplay>,
+    ) -> Result<EnrollmentRole> {
         self.write(auth, |tx, p| {
             admin(p)?;
             if reg.tier < AccessTier::Member || reg.hardware.cpu_bench_verified {
@@ -255,6 +265,9 @@ impl Store {
                 .optional()?
                 .ok_or(Error::Denied)?;
             register(tx, reg, auth.coordinator_epoch)?;
+            if let Some(display) = display {
+                display.save(tx, &reg.id, &reg.room, false)?;
+            }
             if tx.execute(
                 "UPDATE enrollment_tokens
                 SET used_at_ms=?1, consumed_by_peer=?2

@@ -22,9 +22,11 @@ pub struct Options {
 #[derive(Subcommand)]
 pub enum Command {
     /// Walk through a local hub, LAN hub or remote connection.
-    Setup,
+    Setup(crate::display::DisplayArgs),
     /// Register this CLI and install its MCP configuration and skill.
     Connect {
+        #[command(flatten)]
+        display: crate::display::DisplayArgs,
         #[arg(value_parser=["codex","claude","gemini","opencode"])]
         target: String,
         #[arg(long)]
@@ -50,7 +52,7 @@ pub enum Command {
         /// Print a single-use room invite for five minutes.
         #[arg(long)]
         invite: bool,
-        #[arg(long, default_value = "A:a")]
+        #[arg(long, default_value = "shared:general")]
         room: String,
     },
     /// Mint an enrollment credential.
@@ -60,10 +62,12 @@ pub enum Command {
     },
     /// Join a pinned cluster and save a remote signing profile.
     Join {
+        #[command(flatten)]
+        display: crate::display::DisplayArgs,
         addr: SocketAddr,
         #[arg(long)]
         token: String,
-        #[arg(long, default_value = "A:a")]
+        #[arg(long, default_value = "shared:general")]
         room: String,
         #[arg(long,value_parser=["nvme","ssd","hdd"])]
         disk_tier: Option<String>,
@@ -77,10 +81,15 @@ pub enum Command {
     },
     /// Enroll a local terminal and select it for future commands.
     Register {
+        #[command(flatten)]
+        display: crate::display::DisplayArgs,
+        /// CLI name, or legacy scope when paired with --ctx.
         #[arg(long)]
-        cli: String,
+        cli: Option<String>,
+        #[arg(long, requires = "cli", conflicts_with = "room")]
+        ctx: Option<String>,
         #[arg(long)]
-        ctx: String,
+        room: Option<String>,
         #[arg(long,default_value="auto",value_parser=["auto","manual"])]
         mode: String,
         #[arg(long,value_parser=["nvme","ssd","hdd"])]
@@ -90,6 +99,8 @@ pub enum Command {
     Send(Send),
     /// Inspect registered terminals and hardware.
     Peers {
+        #[arg(long)]
+        wide: bool,
         #[arg(long)]
         room: Option<String>,
         #[arg(long)]
@@ -147,7 +158,7 @@ pub enum TokenAction {
         ttl: String,
         #[arg(long)]
         address: Option<SocketAddr>,
-        #[arg(long, default_value = "A:a")]
+        #[arg(long, default_value = "shared:general")]
         room: String,
     },
 }
