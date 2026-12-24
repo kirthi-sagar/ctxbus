@@ -22,7 +22,15 @@ pub struct Options {
 #[derive(Subcommand)]
 pub enum Command {
     /// Walk through a local hub, LAN hub or remote connection.
-    Setup(crate::display::DisplayArgs),
+    Setup {
+        #[command(flatten)]
+        display: crate::display::DisplayArgs,
+        /// Keep the hub attached to this terminal.
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Gracefully stop the selected workspace hub.
+    Stop,
     /// Register this CLI and install its MCP configuration and skill.
     Connect {
         #[command(flatten)]
@@ -43,6 +51,11 @@ pub enum Command {
     Init,
     /// Run embedded IPC, QUIC/HTTPS and the operator dashboard.
     Start {
+        /// Stay attached for service managers and debugging.
+        #[arg(long)]
+        foreground: bool,
+        #[arg(long, hide = true)]
+        daemon_child: bool,
         #[arg(long)]
         no_console: bool,
         #[arg(long, default_value = "127.0.0.1:8787")]

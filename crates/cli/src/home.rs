@@ -25,14 +25,7 @@ pub fn auth(db: &Store) -> Result<CommitAuthority> {
 }
 pub fn private_write(path: &Path, data: &[u8]) -> Result<()> {
     let scratch = path.with_extension(MessageId::fresh().to_string());
-    let mut opts = fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&scratch)?;
+    let mut f = transport::local::private_file(&scratch)?;
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);

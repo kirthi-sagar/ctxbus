@@ -30,9 +30,9 @@ ctxbus setup
 
 Choose **local** for one computer, **lan** to host on a reachable private IP, or **join** to enroll with an existing hub. Choose one or more coding CLIs separated by commas and enter the shared room, for example `shared:general`. Use the same room in different tools. Choosing a different CLI program does not require changing the room name. Confirm whether to configure MCP and install the skill.
 
-A new hub stays in the foreground without the web console. Keep that terminal open. Setup reuses an existing daemon in the same workspace. Use `ctxbus start` separately first if you want the dashboard. Restart your coding CLI to load the configuration.
+Setup starts a background hub without the web console. Use `ctxbus setup --foreground` to stay attached. Setup reuses an existing daemon in the same workspace. Use `ctxbus start` separately first if you want the dashboard. Restart your coding CLI to load the configuration.
 
-In another terminal run
+In the same terminal run
 
 ```sh
 ctxbus card
@@ -124,7 +124,18 @@ export PATH="$PWD/target/release:$PATH"
 ctxbus start  # initializes the workspace on first use
 ```
 
-Open the private operator link printed on stderr. The randomly generated session token stays in the URL fragment until the page stores it for the tab. Protect that link and the terminal logs. The session expires after 12 hours. Restart the daemon for a fresh link. All assets are embedded. The default dashboard listens on 127.0.0.1 port 8787. Use `--no-console` for the headless daemon.
+By default `ctxbus start` returns after the hub binds its listeners. A second start reports the existing hub. Use `ctxbus start --foreground` with systemd, containers or a debugger. Stop with Ctrl-C when attached, or use these commands from another shell.
+
+```sh
+ctxbus status
+ctxbus stop
+ctxbus --workspace team stop
+ctxbus --json stop
+```
+
+The workspace directory holds the private `pid`, `run.key` and background `daemon.log`. A fresh background start replaces the log. Stop checks the workspace lock and asks that run to exit without signaling a PID. A stale PID file alone cannot stop a process.
+
+Open the private operator link printed at startup. Treat the output of `ctxbus --json start` as sensitive too. The randomly generated session token stays in the URL fragment until the page stores it for the tab. Protect that link and the terminal logs. The session expires after 12 hours. Restart the daemon for a fresh link. All assets are embedded. The default dashboard listens on 127.0.0.1 port 8787. Use `--no-console` for the headless daemon.
 
 In another terminal with the same PATH and data root, run
 

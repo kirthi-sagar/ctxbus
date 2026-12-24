@@ -245,3 +245,85 @@ fn hold_fences_task_claim_and_dispatch_until_release() {
     db.claim_message(&a, id).unwrap();
     db.begin_dispatch(&a, delivery).unwrap();
 }
+
+#[test]
+fn stop_ignores_stale_pid_and_other_workspaces() {
+    let h = Home::new();
+    let pid = h.0.join("local/pid");
+    fs::write(&pid, std::process::id().to_string()).unwrap();
+    assert_eq!(h.ok(&["--workspace", "other", "stop"])["stopped"], false);
+    assert!(pid.exists());
+    assert_eq!(h.ok(&["stop"])["running"], false);
+    assert!(!pid.exists());
+    assert!(String::from_utf8_lossy(&h.raw(&["stop"]).stdout).contains("No hub running"));
+}
+
+#[test]
+fn failed_start_reports_log_and_releases_lock() {
+    let h = Home::new();
+    fs::write(h.0.join("local/bus.db"), b"invalid SQLite database").unwrap();
+    let out = h.raw(&["start", "--lan", "127.0.0.1:0", "--no-console"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("daemon.log"));
+    assert_eq!(h.ok(&["stop"])["stopped"], false);
+    assert!(!h.0.join("local/pid").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(h.0.join("local/daemon.log"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn background_start_duplicate_and_graceful_stop() {
+    let h = Home::new();
+    let args = ["start", "--bind", "127.0.0.1:0", "--lan", "127.0.0.1:0"];
+    let started = h.ok(&args);
+    struct Stop<'a>(&'a Home);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.raw(&["stop"]);
+        }
+    }
+    let guard = Stop(&h);
+    let path = h.0.join("local");
+    let pid = fs::read_to_string(path.join("pid"))
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    assert_eq!(started["pid"], pid);
+    assert_eq!(h.ok(&args)["already_running"], true);
+    assert_eq!(h.ok(&["status"])["pid"], pid);
+    assert_eq!(h.ok(&["--workspace", "other", "stop"])["stopped"], false);
+    let link = started["dashboard"].as_str().unwrap();
+    let token = link.split_once("/#").unwrap().1;
+    assert!(
+        !fs::read_to_string(path.join("daemon.log"))
+            .unwrap()
+            .contains(token)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in ["pid", "daemon.log", "run.key"] {
+            assert_eq!(
+                fs::metadata(path.join(file)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+    assert_eq!(h.ok(&["stop"])["stopped"], true);
+    assert!(!path.join("pid").exists());
+    assert_eq!(h.ok(&["stop"])["stopped"], false);
+    let next = h.ok(&["start", "--no-console", "--lan", "127.0.0.1:0"]);
+    assert!(next["dashboard"].is_null());
+    drop(guard);
+    assert!(!path.join("pid").exists());
+}

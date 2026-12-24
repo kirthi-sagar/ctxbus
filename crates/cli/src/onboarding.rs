@@ -404,7 +404,7 @@ fn hub_address(lan: bool) -> Result<SocketAddr> {
         eprintln!("Enter a reachable IP address and port, for example 192.168.1.20:8788.");
     }
 }
-pub async fn setup(h: &Home, display: &display::DisplayArgs) -> Result<()> {
+pub async fn setup(h: &Home, display: &display::DisplayArgs, foreground: bool) -> Result<()> {
     eprintln!(
         "Hub options\n  local  Use this computer only\n  lan    Host for other computers on your network\n  join   Connect to another hub"
     );
@@ -482,8 +482,9 @@ pub async fn setup(h: &Home, display: &display::DisplayArgs) -> Result<()> {
     if h.lock("daemon.lock").is_err() {
         return show(h, h.address()?, &room, invite);
     }
-    service::start(
+    daemon::start(
         h,
+        foreground,
         true,
         "127.0.0.1:8787".parse()?,
         addr,

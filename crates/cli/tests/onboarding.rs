@@ -197,7 +197,14 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
     let hub = Client::new();
     let mut daemon = Daemon(
         hub.cmd()
-            .args(["start", "--lan", "127.0.0.1:0", "--no-console", "--invite"])
+            .args([
+                "start",
+                "--foreground",
+                "--lan",
+                "127.0.0.1:0",
+                "--no-console",
+                "--invite",
+            ])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),

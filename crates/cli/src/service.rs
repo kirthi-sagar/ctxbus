@@ -23,24 +23,38 @@ fn rss(pid: u32) -> Option<u64> {
         .parse()
         .ok()
 }
-pub async fn start(
+pub async fn serve(
     h: &Home,
     no_console: bool,
     bind: SocketAddr,
     lan: SocketAddr,
     invite: Option<(RoomId, bool)>,
+    child: bool,
 ) -> Result<()> {
-    let _guard = h.lock("daemon.lock")?;
+    // Retain the lock through Tokio teardown. Stop observes the OS closing
+    // this handle on process exit, after sockets and worker tasks are gone.
+    static DAEMON: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+    DAEMON
+        .set(h.lock("daemon.lock")?)
+        .map_err(|_| "hub already started")?;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _=terminate.recv()=>Ok(()),
+            r=tokio::signal::ctrl_c()=>r,
+        }
+        #[cfg(windows)]
+        tokio::signal::ctrl_c().await
+    };
     h.init()?;
     let board = h.board()?;
     let hub = Hub::new(h.db()?, h.ca()?, root());
     let lanes = transport::Listeners::bind(hub.clone(), lan).await?;
     let addr = lanes.address;
     private_write(&h.dir.join("address"), addr.to_string().as_bytes())?;
-    private_write(
-        &h.dir.join("pid"),
-        std::process::id().to_string().as_bytes(),
-    )?;
+    let mut dashboard_url = None;
     let socket = h.socket();
     #[cfg(unix)]
     if socket.exists() {
@@ -64,12 +78,9 @@ pub async fn start(
         } else {
             format!("https://ctxbus.internal:{}", addr.port())
         };
-        eprintln!("Private operator link {url}/#{}", s.token());
+        dashboard_url = Some(format!("{url}/#{}", s.token()));
         Some((listener, s.router(), Arc::new(h.ca()?)))
     };
-    if let Some((room, issue)) = invite {
-        onboarding::show(h, addr, &room, issue)?;
-    }
     let dashboard = async move {
         match web {
             Some((l, app, ca)) => transport::serve_dashboard(l, app, ca).await,
@@ -93,13 +104,26 @@ pub async fn start(
         }
     };
     let maintenance = board.0.maintenance_loop(Default::default());
-    eprintln!("ctxbus {} IPC {} QUIC/HTTPS {addr}", h.ws, socket.display());
+    let run = daemon::Run::new(h)?;
+    let control = async {
+        let info = json!({"workspace":h.ws,"pid":std::process::id(),"address":addr,"dashboard":dashboard_url,"running":true});
+        if child {
+            use std::io::Write;
+            writeln!(std::io::stdout().lock(), "{info}")?;
+        } else {
+            daemon::report(h, info, invite)?;
+        }
+        run.wait().await
+    };
+    // First poll binds the IPC listener (or returns its error) before readiness.
     tokio::select! {
-    r=transport::local::serve(&socket,hub)=>r?,
-    r=dashboard=>r?,
-    r=maintenance=>r?,
-    r=sampling=>return r,
-    r=tokio::signal::ctrl_c()=>r?,
+        biased;
+        r=transport::local::serve(&socket,hub)=>r?,
+        r=control=>r?,
+        r=dashboard=>r?,
+        r=maintenance=>r?,
+        r=sampling=>return r,
+        r=shutdown=>r?,
     }
     Ok(())
 }

@@ -9,15 +9,15 @@ import time
 
 
 def measure(console):
-    args = ["target/release/ctxbus", "start", "--lan", "127.0.0.1:0"]
+    args = ["target/release/ctxbus", "start", "--foreground", "--lan", "127.0.0.1:0"]
     args += ["--bind", "127.0.0.1:0"] if console else ["--no-console"]
     with tempfile.TemporaryDirectory(dir="target") as home:
         env = dict(os.environ, CTXBUS_HOME=str(Path(home).resolve()))
-        with subprocess.Popen(args, env=env, stderr=subprocess.PIPE, text=True) as proc:
+        with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, text=True) as proc:
             try:
                 # Do not log the private console link.
-                for line in proc.stderr:
-                    if " IPC " in line:
+                for line in proc.stdout:
+                    if " listening at " in line:
                         break
                 else:
                     raise RuntimeError(f"daemon startup failed ({proc.wait()})")

@@ -1,4 +1,5 @@
 mod args;
+mod daemon;
 mod demo;
 mod display;
 mod home;
@@ -83,7 +84,11 @@ async fn run(o: Options) -> Result<()> {
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
-        Command::Setup(display) => onboarding::setup(&h, &display).await,
+        Command::Setup {
+            display,
+            foreground,
+        } => onboarding::setup(&h, &display, foreground).await,
+        Command::Stop => daemon::stop(&h).await,
         Command::Connect {
             display,
             target,
@@ -96,14 +101,22 @@ async fn run(o: Options) -> Result<()> {
             h.emit(output::init, json!({"database":h.path(),"workspace":h.ws}))
         }
         Command::Start {
+            foreground,
+            daemon_child,
             no_console,
             bind,
             lan,
             invite,
             room,
         } => {
-            service::start(
+            if daemon_child {
+                #[cfg(unix)]
+                transport::local::detach_session()?;
+                return service::serve(&h, no_console, bind, lan, None, true).await;
+            }
+            daemon::start(
                 &h,
+                foreground,
                 no_console,
                 bind,
                 lan,
