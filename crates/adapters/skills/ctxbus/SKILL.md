@@ -2,10 +2,10 @@
 name: ctxbus
 description: Share coding context, hand off tasks and reconcile findings through ctxbus. Use when coordinating work across coding CLIs, checking another terminal’s progress or resolving conflicting room facts.
 license: Apache-2.0
-compatibility: Requires ctxbus 0.3.0, an enrolled Auto terminal and an MCP client configured to run ctxbus mcp over stdio.
+compatibility: Requires ctxbus 0.3.1, an enrolled Auto terminal and an MCP client configured to run ctxbus mcp over stdio.
 metadata:
   author: Kirthi Sagar
-  version: "0.3.0"
+  version: "0.3.1"
 ---
 
 Use the enrolled Auto terminal and its assigned workspace. Leave Manual terminals alone.
