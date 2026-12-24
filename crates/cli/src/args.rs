@@ -21,6 +21,15 @@ pub struct Options {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// Check for or install a verified GitHub release.
+    Update {
+        /// Report availability without downloading the archive.
+        #[arg(long)]
+        check: bool,
+        /// Select an exact release tag, including older versions.
+        #[arg(long, value_name="TAG", value_parser=crate::update::tag)]
+        to: Option<String>,
+    },
     /// Walk through a local hub, LAN hub or remote connection.
     Setup {
         #[command(flatten)]

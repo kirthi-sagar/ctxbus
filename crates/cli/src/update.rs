@@ -1,0 +1,512 @@
+//! Keep update independent of workspace initialization and private hub credentials.
+use super::*;
+use std::io::{Read, Write};
+use std::process::{Command as Process, Stdio};
+
+const CURRENT: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const ARCHIVE_LIMIT: usize = 128 << 20;
+const BINARY_LIMIT: u64 = 256 << 20;
+
+pub fn tag(s: &str) -> std::result::Result<String, String> {
+    if s.starts_with('v')
+        && s.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        Ok(s.to_owned())
+    } else {
+        Err("expected a release tag such as v0.3.0".into())
+    }
+}
+
+fn platform(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
+        _ => Err(format!("no ctxbus release for {os}/{arch}. Build from source instead.").into()),
+    }
+}
+
+struct Release {
+    tag: String,
+    archive: String,
+    member: String,
+    sha: String,
+}
+
+fn select(sums: &str, target: &str, requested: Option<&str>) -> Result<Release> {
+    let (ext, binary) = if target.ends_with("-msvc") {
+        (".zip", "ctxbus.exe")
+    } else {
+        (".tar.gz", "ctxbus")
+    };
+    let suffix = format!("-{target}{ext}");
+    let mut found = None;
+    for line in sums.lines().filter(|s| !s.trim().is_empty()) {
+        let mut fields = line.split_ascii_whitespace();
+        let hash = fields.next().ok_or("missing checksum")?;
+        let file = fields.next().ok_or("missing archive name")?;
+        if fields.next().is_some()
+            || hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("invalid SHA256SUMS".into());
+        }
+        let Some(version) = file
+            .strip_prefix("ctxbus-")
+            .and_then(|s| s.strip_suffix(&suffix))
+        else {
+            continue;
+        };
+        let version = tag(version)?;
+        if found.is_some() || requested.is_some_and(|want| want != version) {
+            return Err("ambiguous or mismatched release in SHA256SUMS".into());
+        }
+        found = Some(Release {
+            member: format!("ctxbus-{version}-{target}/{binary}"),
+            tag: version,
+            archive: file.into(),
+            sha: hash.into(),
+        });
+    }
+    found.ok_or_else(|| format!("no archive for {target} in SHA256SUMS").into())
+}
+
+// Never silently downgrade a source build or guess the order of custom tags.
+fn available(current: &str, release: &str, pinned: bool) -> Result<bool> {
+    if release == current || pinned {
+        return Ok(release != current);
+    }
+    fn version(s: &str) -> Option<[u64; 3]> {
+        let mut numbers = s.strip_prefix('v')?.split('.');
+        let parts = [
+            numbers.next()?.parse().ok()?,
+            numbers.next()?.parse().ok()?,
+            numbers.next()?.parse().ok()?,
+        ];
+        numbers.next().is_none().then_some(parts)
+    }
+    match (version(current), version(release)) {
+        (Some(a), Some(b)) => Ok(b > a),
+        _ => Err(format!(
+            "cannot order {current} and {release}. Select explicitly with --to {release}"
+        )
+        .into()),
+    }
+}
+
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn temporary(dest: &Path) -> Result<(Temp, fs::File)> {
+    let path = dest.with_file_name(format!(".ctxbus-{}.tmp", MessageId::fresh()));
+    let file = transport::local::private_file(&path)?;
+    Ok((Temp(path), file))
+}
+
+fn tar() -> Process {
+    #[cfg(unix)]
+    let mut cmd = Process::new("/usr/bin/tar");
+    #[cfg(windows)]
+    let mut cmd = Process::new(
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32/tar.exe"),
+    );
+    cmd.env_remove("TAR_OPTIONS");
+    cmd
+}
+
+fn stream(
+    path: &Path,
+    release: &Release,
+    list: bool,
+    out: &mut impl Write,
+    limit: u64,
+) -> Result<()> {
+    let flag = match (list, release.archive.ends_with(".zip")) {
+        (true, true) => "-tf",
+        (true, false) => "-tzf",
+        (false, true) => "-xOf",
+        (false, false) => "-xOzf",
+    };
+    let mut child = tar()
+        .arg(flag)
+        .arg(path)
+        .arg(&release.member)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run system tar: {e}"))?;
+    let result = std::io::copy(
+        &mut child.stdout.take().expect("piped tar").take(limit + 1),
+        out,
+    );
+    let status = child.wait()?;
+    if !status.success() || !(1..=limit).contains(&result?) {
+        return Err("missing or invalid executable in release archive".into());
+    }
+    Ok(())
+}
+
+fn install(dest: &Path, release: &Release, bytes: &[u8]) -> Result<()> {
+    if !canonical::digest(bytes).eq_ignore_ascii_case(&release.sha) {
+        return Err(format!("SHA-256 mismatch for {}", release.archive).into());
+    }
+    let (archive, mut file) = temporary(dest)?;
+    file.write_all(bytes)?;
+    drop(file);
+    // System tar streams only the exact member to stdout. Archive paths and
+    // link targets are never used as filesystem destinations.
+    let mut names = Vec::new();
+    stream(&archive.0, release, true, &mut names, 4096)?;
+    if std::str::from_utf8(&names)?
+        .lines()
+        .ne([release.member.as_str()])
+    {
+        return Err("expected exactly one matching executable in archive".into());
+    }
+    let (stage, mut file) = temporary(dest)?;
+    stream(&archive.0, release, false, &mut file, BINARY_LIMIT)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(
+            fs::metadata(dest)?.permissions().mode() & 0o777,
+        ))?;
+    }
+    file.sync_all()?;
+    drop(file);
+    replace(&stage.0, dest)
+}
+
+#[cfg(unix)]
+fn replace(stage: &Path, dest: &Path) -> Result<()> {
+    fs::rename(stage, dest)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace(stage: &Path, dest: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let old = dest.with_file_name(format!(".ctxbus-{}.old", MessageId::fresh()));
+    fs::rename(dest, &old)?;
+    if let Err(e) = fs::rename(stage, dest) {
+        fs::rename(&old, dest).map_err(|r| {
+            format!(
+                "replacement failed ({e}), restore {} manually ({r})",
+                old.display()
+            )
+        })?;
+        return Err(e.into());
+    }
+    // Windows may keep the previous image mapped until this process exits.
+    // Pass the path as data only. Never interpolate paths into shell code.
+    if fs::remove_file(&old).is_err() {
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?)
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let cleanup = Process::new(shell).creation_flags(0x0800_0000)
+            .args(["-NoProfile","-NonInteractive","-Command",
+                "for ($i=0; $i -lt 60; $i++) { Start-Sleep -Seconds 1; try { Remove-Item -LiteralPath $env:CTXBUS_OLD_IMAGE -ErrorAction Stop; break } catch {} }"])
+            .env("CTXBUS_OLD_IMAGE",&old)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        if cleanup.is_err() {
+            eprintln!("Remove the previous binary after exit: {}", old.display());
+        }
+    }
+    Ok(())
+}
+
+pub async fn run(h: &Home, check: bool, to: Option<&str>) -> Result<()> {
+    let target = platform(std::env::consts::OS, std::env::consts::ARCH)?;
+    let dest = std::env::current_exe()?.canonicalize()?;
+    let result = apply(&dest, target, check, to, transport::releases::download).await?;
+    report(h, check, result);
+    Ok(())
+}
+
+struct Outcome {
+    release: Release,
+    change: bool,
+    updated: bool,
+}
+
+async fn apply(
+    dest: &Path,
+    target: &str,
+    check: bool,
+    to: Option<&str>,
+    mut download: impl AsyncFnMut(&str, usize) -> Result<Vec<u8>>,
+) -> Result<Outcome> {
+    let base = to.map_or_else(|| "latest/download".to_owned(), |v| format!("download/{v}"));
+    let sums = download(&format!("{base}/SHA256SUMS"), 64 << 10).await?;
+    let release = select(std::str::from_utf8(&sums)?, target, to)?;
+    let change = available(CURRENT, &release.tag, to.is_some())?;
+    let updated = change && !check;
+    if updated {
+        let bytes = download(
+            &format!("download/{}/{}", release.tag, release.archive),
+            ARCHIVE_LIMIT,
+        )
+        .await?;
+        install(dest, &release, &bytes)?;
+    }
+    Ok(Outcome {
+        release,
+        change,
+        updated,
+    })
+}
+
+fn restart_hint(h: &Home, updated: bool) -> Option<String> {
+    let running = updated
+        && fs::File::open(h.dir.join("daemon.lock"))
+            .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    running.then(|| {
+        if h.ws == WorkspaceId::default() {
+            "ctxbus stop && ctxbus start".into()
+        } else {
+            format!(
+                "ctxbus --workspace {} stop && ctxbus --workspace {} start",
+                h.ws, h.ws
+            )
+        }
+    })
+}
+
+fn report(
+    h: &Home,
+    check: bool,
+    Outcome {
+        release,
+        change,
+        updated,
+    }: Outcome,
+) {
+    let hint = restart_hint(h, updated);
+    if h.json {
+        println!(
+            "{}",
+            json!({"current":CURRENT,"target":release.tag,"update_available":change,"updated":updated,"check":check,"restart":hint})
+        );
+    } else {
+        if updated {
+            println!("Updated ctxbus {CURRENT} → {}", release.tag);
+        } else if change {
+            println!("Update available: ctxbus {CURRENT} → {}", release.tag);
+        } else {
+            println!("ctxbus {CURRENT} is up to date (release {}).", release.tag);
+        }
+        if let Some(cmd) = hint {
+            println!("The hub is still running. Restart it with {cmd}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const LINUX: &str = "x86_64-unknown-linux-gnu";
+
+    #[test]
+    fn supported_targets_and_tag_validation() {
+        assert_eq!(platform("linux", "x86_64").unwrap(), LINUX);
+        assert!(platform("macos", "aarch64").is_ok());
+        assert!(platform("windows", "x86_64").is_ok());
+        assert!(platform("linux", "aarch64").is_err());
+        assert!(platform("macos", "x86_64").is_err());
+        for bad in [
+            "v",
+            "main",
+            "v.next",
+            "v2/../../evil",
+            "v2?x",
+            "v2%20",
+            "v0\n",
+        ] {
+            assert!(Options::try_parse_from(["ctxbus", "update", "--to", bad]).is_err());
+        }
+        let o =
+            Options::try_parse_from(["ctxbus", "--json", "update", "--check", "--to", "v2.1-rc_1"])
+                .unwrap();
+        assert!(
+            o.json
+                && matches!(
+                    o.command,
+                    Command::Update {
+                        check: true,
+                        to: Some(_)
+                    }
+                )
+        );
+    }
+
+    fn manifest(version: &str, data: &[u8]) -> String {
+        format!(
+            "{}  ctxbus-{version}-{LINUX}.tar.gz\n",
+            canonical::digest(data)
+        )
+    }
+
+    #[test]
+    fn reject_ambiguous_malformed_or_wrong_manifest() {
+        let line = manifest("v1", b"");
+        for bad in [line.repeat(2), manifest("v1/../bad", b""), line[1..].into()] {
+            assert!(select(&bad, LINUX, None).is_err());
+        }
+        assert!(select(&line, LINUX, Some("v2")).is_err());
+        assert!(select(&line, "x86_64-pc-windows-msvc", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn check_and_current_only_fetch_manifest() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ctxbus");
+        for (v, check, expected) in [
+            (CURRENT, false, false),
+            ("v99.0.0", true, true),
+            ("v0.0.1", false, false),
+        ] {
+            let result = apply(&dest, LINUX, check, None, async |path, _| {
+                assert_eq!(path, "latest/download/SHA256SUMS");
+                Ok(manifest(v, b"").into_bytes())
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.change, expected);
+            assert!(!result.updated);
+            assert!(!dest.exists());
+        }
+        assert!(available("v0.9.9", "v0.10.0", false).unwrap());
+    }
+
+    #[tokio::test]
+    async fn mismatch_preserves_binary_and_leaves_no_stage() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ctxbus");
+        fs::write(&dest, b"old").unwrap();
+        let err = apply(&dest, LINUX, false, None, async |path, _| {
+            if path.ends_with("SHA256SUMS") {
+                Ok(manifest("v99.1.0", b"good").into_bytes())
+            } else {
+                assert_eq!(
+                    path,
+                    format!("download/v99.1.0/ctxbus-v99.1.0-{LINUX}.tar.gz")
+                );
+                Ok(b"bad".to_vec())
+            }
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert_eq!(fs::read(dest).unwrap(), b"old");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn pinned_rollback_extracts_only_the_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let target = if cfg!(windows) {
+            "x86_64-pc-windows-msvc"
+        } else {
+            LINUX
+        };
+        let name = format!("ctxbus-v0.0.1-{target}");
+        let bin = if cfg!(windows) {
+            "ctxbus.exe"
+        } else {
+            "ctxbus"
+        };
+        let archive = format!("{name}.{}", if cfg!(windows) { "zip" } else { "tar.gz" });
+        let src = d.path().join(&name);
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join(bin), b"new").unwrap();
+        fs::write(src.join("README.md"), b"extra").unwrap();
+        assert!(
+            tar()
+                .current_dir(d.path())
+                .args([if cfg!(windows) { "-acf" } else { "-czf" }, &archive, &name])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bytes = fs::read(d.path().join(&archive)).unwrap();
+        fs::remove_dir_all(&src).unwrap();
+        let dest = d.path().join(bin);
+        fs::write(&dest, b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o751)).unwrap();
+        }
+        let result = apply(&dest, target, false, Some("v0.0.1"), async |path, _| {
+            if path == "download/v0.0.1/SHA256SUMS" {
+                Ok(format!("{}  {archive}", canonical::digest(&bytes)).into_bytes())
+            } else {
+                assert_eq!(path, format!("download/v0.0.1/{archive}"));
+                Ok(bytes.clone())
+            }
+        })
+        .await
+        .unwrap();
+        assert!(result.updated);
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dest).unwrap().permissions().mode() & 0o777,
+                0o751
+            );
+        }
+    }
+
+    #[test]
+    fn restart_hint_only_for_updated_workspace_with_live_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Home {
+            dir: d.path().into(),
+            json: true,
+            ws: WorkspaceId::default(),
+        };
+        assert!(restart_hint(&h, true).is_none());
+        assert!(!d.path().join("daemon.lock").exists());
+        let guard = h.lock("daemon.lock").unwrap();
+        assert!(restart_hint(&h, false).is_none());
+        assert_eq!(
+            restart_hint(&h, true).as_deref(),
+            Some("ctxbus stop && ctxbus start")
+        );
+        drop(guard);
+        assert!(restart_hint(&h, true).is_none());
+    }
+
+    #[test]
+    fn reject_directory_masquerading_as_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let src = format!("ctxbus-v1-{LINUX}");
+        let nested = d.path().join(&src).join("ctxbus");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("extra"), b"extra").unwrap();
+        assert!(
+            tar()
+                .current_dir(d.path())
+                .args(["-czf", "bad.tar.gz", &src])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bytes = fs::read(d.path().join("bad.tar.gz")).unwrap();
+        let release = select(&manifest("v1", &bytes), LINUX, None).unwrap();
+        let dest = d.path().join("ctxbus");
+        fs::write(&dest, b"old").unwrap();
+        assert!(install(&dest, &release, &bytes).is_err());
+        assert_eq!(fs::read(dest).unwrap(), b"old");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 3);
+    }
+}

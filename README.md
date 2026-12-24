@@ -20,6 +20,19 @@ The installers verify the latest release archive against `SHA256SUMS` before ins
 
 To pin a release, run `export CTXBUS_VERSION=v0.3.0` or `$env:CTXBUS_VERSION = 'v0.3.0'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
+## Update
+
+```sh
+ctxbus update --check       # Check the latest release without installing
+ctxbus update               # Install a newer release
+ctxbus update --to v0.3.0   # Select an exact tag, including a rollback
+ctxbus --json update --check
+```
+
+The updater reads the GitHub release manifest over HTTPS and verifies the archive against its SHA-256 checksum before using system tar to extract only the executable. It needs write access to the executable directory. The manifest and archive come from the same GitHub release, so verification relies on the security of that release. A tag selection applies to this invocation only.
+
+Updates leave your workspace, CLI settings and running hub alone. To load the new version in the hub, run `ctxbus stop && ctxbus start` with your usual workspace and startup flags. On Windows, close other old CLI sessions promptly so the previous executable can be removed.
+
 ## Start with setup
 
 In one terminal run

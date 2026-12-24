@@ -240,7 +240,7 @@ pub(crate) fn tls(root: &[u8], id: &Identity, cert: Option<&[u8]>) -> Result<Cli
 }
 // Ring is the explicitly selected provider on all lanes.
 #[allow(deprecated)]
-fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

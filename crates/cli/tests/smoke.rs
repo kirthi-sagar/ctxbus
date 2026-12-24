@@ -327,3 +327,21 @@ fn background_start_duplicate_and_graceful_stop() {
     drop(guard);
     assert!(!path.join("pid").exists());
 }
+
+#[test]
+fn update_validation_does_not_initialize_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ctxbus"))
+            .env("CTXBUS_HOME", dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["update", "--help"]).status.success());
+    assert!(run(&["-V"]).status.success());
+    let bad = run(&["update", "--to", "v1/evil"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("release tag"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}

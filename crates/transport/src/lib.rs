@@ -2,6 +2,7 @@
 mod client;
 mod identity;
 pub mod local;
+pub mod releases;
 mod server;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 pub use client::*;

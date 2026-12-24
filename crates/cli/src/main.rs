@@ -7,6 +7,7 @@ mod onboarding;
 mod output;
 mod remote;
 mod service;
+mod update;
 use args::{Command, Options, TokenAction};
 use clap::Parser;
 use ctxbus_console::{Action, Board};
@@ -40,10 +41,15 @@ async fn main() -> std::process::ExitCode {
         .with_writer(std::io::stderr)
         .with_max_level(level)
         .init();
+    let update_json = options.json && matches!(options.command, Command::Update { .. });
     match run(options).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("ctxbus: {e}");
+            if update_json {
+                eprintln!("{}", json!({"error":e.to_string()}));
+            } else {
+                eprintln!("ctxbus: {e}");
+            }
             std::process::ExitCode::FAILURE
         }
     }
@@ -67,7 +73,11 @@ async fn run(o: Options) -> Result<()> {
         )
         .await;
     }
-    let h = Home::new(ws, o.json)?;
+    let h = if matches!(o.command, Command::Update { .. }) {
+        Home::paths(ws, o.json)?
+    } else {
+        Home::new(ws, o.json)?
+    };
     if matches!(
         o.command,
         Command::Mcp
@@ -84,6 +94,7 @@ async fn run(o: Options) -> Result<()> {
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
+        Command::Update { check, to } => update::run(&h, check, to.as_deref()).await,
         Command::Setup {
             display,
             foreground,
