@@ -2,39 +2,87 @@ use ctxbus_core::MessageId;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
-    path::PathBuf,
+    io::{BufRead, BufReader, Read, Write},
     process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
-struct Home(PathBuf);
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+// Bound both child exit and EOF. A detached grandchild holding a pipe
+// writer can keep wait_with_output blocked even after the launcher exits.
+fn bounded_output(cmd: &mut Command) -> std::io::Result<Output> {
+    fn drain(
+        mut pipe: impl Read + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(result);
+        });
+        rx
     }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "CLI did not exit within 30s",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let eof = |stream| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("CLI exited but {stream} did not close within 30s"),
+        )
+    };
+    Ok(Output {
+        status,
+        stdout: stdout
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| eof("stdout"))??,
+        stderr: stderr
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| eof("stderr"))??,
+    })
 }
+
+struct Home(tempfile::TempDir);
 impl Home {
     fn new() -> Self {
-        let h = Self(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target")
-                .join(MessageId::fresh().to_string()),
-        );
+        // macOS runner TMPDIR can itself be long enough to exhaust sun_path.
+        #[cfg(unix)]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(windows)]
+        let dir = tempfile::tempdir().unwrap();
+        let h = Self(dir);
         h.ok(&["init"]);
         h
     }
+    fn root(&self) -> std::path::PathBuf {
+        self.0.path().join("bus")
+    }
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctxbus"));
-        cmd.env("CTXBUS_HOME", &self.0)
+        cmd.env("CTXBUS_HOME", self.root())
             .env_remove("CTXBUS_PEER")
             .stdin(Stdio::null());
         cmd
     }
     fn raw(&self, args: &[&str]) -> Output {
-        self.command().args(args).output().unwrap()
+        bounded_output(self.command().args(args)).unwrap_or_else(|e| panic!("{args:?}: {e}"))
     }
     fn ok(&self, args: &[&str]) -> Value {
-        let o = self.command().arg("--json").args(args).output().unwrap();
+        let o = self.raw(&[&["--json"][..], args].concat());
         assert!(
             o.status.success(),
             "{args:?} {}",
@@ -124,7 +172,7 @@ fn commands_and_holds() {
 fn doctor_detects_changed_history_and_corrupt_file() {
     let h = Home::new();
     h.ok(&["send", "--to", "shared:general", "audit-marker"]);
-    let path = h.0.join("local/bus.db");
+    let path = h.root().join("local/bus.db");
     let mut bytes = fs::read(&path).unwrap();
     let needle = b"audit-marker";
     let offsets: Vec<_> = bytes
@@ -215,7 +263,7 @@ fn hold_fences_task_claim_and_dispatch_until_release() {
     let out = h.ok(&["send", "--to", "shared:general", "task"]);
     let id = serde_json::from_value(out["message_id"].clone()).unwrap();
     let mut db = Store::open(
-        &h.0.join("local/bus.db"),
+        &h.root().join("local/bus.db"),
         StoreConfig {
             workspace: WorkspaceId::default(),
             now_ms: 1000,
@@ -249,7 +297,7 @@ fn hold_fences_task_claim_and_dispatch_until_release() {
 #[test]
 fn stop_ignores_stale_pid_and_other_workspaces() {
     let h = Home::new();
-    let pid = h.0.join("local/pid");
+    let pid = h.root().join("local/pid");
     fs::write(&pid, std::process::id().to_string()).unwrap();
     assert_eq!(h.ok(&["--workspace", "other", "stop"])["stopped"], false);
     assert!(pid.exists());
@@ -261,17 +309,17 @@ fn stop_ignores_stale_pid_and_other_workspaces() {
 #[test]
 fn failed_start_reports_log_and_releases_lock() {
     let h = Home::new();
-    fs::write(h.0.join("local/bus.db"), b"invalid SQLite database").unwrap();
+    fs::write(h.root().join("local/bus.db"), b"invalid SQLite database").unwrap();
     let out = h.raw(&["start", "--lan", "127.0.0.1:0", "--no-console"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("daemon.log"));
     assert_eq!(h.ok(&["stop"])["stopped"], false);
-    assert!(!h.0.join("local/pid").exists());
+    assert!(!h.root().join("local/pid").exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            fs::metadata(h.0.join("local/daemon.log"))
+            fs::metadata(h.root().join("local/daemon.log"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -281,19 +329,29 @@ fn failed_start_reports_log_and_releases_lock() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn smoke_home_fits_unix_socket_address() {
+    let h = Home::new();
+    let socket = h.root().join("local/run/bus.sock");
+    std::os::unix::net::SocketAddr::from_pathname(&socket).unwrap();
+    // Darwin has a 104-byte sun_path, including the terminating NUL.
+    assert!(socket.as_os_str().len() < 104, "{}", socket.display());
+}
+
 #[test]
 fn background_start_duplicate_and_graceful_stop() {
     let h = Home::new();
     let args = ["start", "--bind", "127.0.0.1:0", "--lan", "127.0.0.1:0"];
-    let started = h.ok(&args);
     struct Stop<'a>(&'a Home);
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
-            let _ = self.0.raw(&["stop"]);
+            let _ = bounded_output(self.0.command().arg("stop"));
         }
     }
     let guard = Stop(&h);
-    let path = h.0.join("local");
+    let started = h.ok(&args);
+    let path = h.root().join("local");
     let pid = fs::read_to_string(path.join("pid"))
         .unwrap()
         .parse::<u32>()

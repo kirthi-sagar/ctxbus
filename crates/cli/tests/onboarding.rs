@@ -209,16 +209,19 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
             .spawn()
             .unwrap(),
     );
-    let mut stdout = BufReader::new(daemon.0.stdout.take().unwrap());
-    let mut line = String::new();
-    while !line.contains("--token=") {
-        line.clear();
-        assert_ne!(
-            stdout.read_line(&mut line).unwrap(),
-            0,
-            "hub did not reach readiness"
-        );
-    }
+    let stdout = daemon.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("--token=") {
+                let _ = tx.send(line);
+                break;
+            }
+        }
+    });
+    let line = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("foreground hub did not issue an invite within 30s");
     let args = line.split_whitespace().skip(1).collect::<Vec<_>>();
     let joined = Client::new();
     joined.ok(&[&args[..], &["--label", "remote-tab", "--no-device-name"]].concat());

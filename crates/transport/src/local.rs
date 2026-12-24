@@ -154,6 +154,32 @@ pub(crate) async fn request(path: &Path, data: &[u8]) -> Result<Reply> {
     decode(&read(&mut socket).await?)
 }
 
+/// Called only in the short-lived Windows launcher, before spawning the hub.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn exclude_launcher_stdio() -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // SAFETY: the process owns these standard handles throughout launch.
+        // Only clear the inheritance bit. Never close or transfer the handles.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn detach_session() -> std::io::Result<()> {
     rustix::process::setsid()?;

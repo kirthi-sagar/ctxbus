@@ -160,9 +160,14 @@ pub async fn start(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // Redirecting stdio alone does not remove other inheritable handles
+        // from the launcher. Keep the invoking process's pipes out of the hub.
+        transport::local::exclude_launcher_stdio()?;
         // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         cmd.creation_flags(0x0800_0200);
     }
+    // A fresh, private pipe carries one readiness line (including the
+    // operator link). The launcher never waits for EOF on this pipe.
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
