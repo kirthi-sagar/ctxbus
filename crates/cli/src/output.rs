@@ -285,7 +285,7 @@ pub fn doctor(v: &Value) {
         println!("Transport  {}", text(&v["lanes"]));
     }
     println!(
-        "Hardware   {} ({})  {} vCPU  {} MiB RAM  disk {}",
+        "Hardware   {} ({})  {} cores  {} MiB RAM  disk {}",
         text(&h["cpu_model"]),
         text(&h["cpu_arch"]),
         h["vcpus"],
@@ -389,11 +389,20 @@ pub fn changelog(v: &Value) {
 }
 pub fn watch(v: &Value) {
     status(&v["status"]);
-    peers(&v["peers"]);
+    if !rows(&v["peers"]).is_empty() {
+        peers(&v["peers"]);
+    }
     for f in rows(&v["snapshot"]["facts"]) {
         fact(f);
     }
     for e in rows(&v["recent"]["events"]) {
+        if let Some(sender) = e.get("origin_peer_id") {
+            if sender == &v["status"]["peer_id"] {
+                print!("Sent by {}  ", text(sender));
+            } else {
+                print!("Received from {}  ", text(sender));
+            }
+        }
         event(e);
     }
 }
@@ -426,5 +435,36 @@ pub fn demo_failover(v: &Value) {
     println!(
         "3 voters  active {} -> {}  epoch {}  recovery verified",
         v["previous"], v["active"], v["epoch"]
+    );
+}
+
+pub fn channels(rows: &Value) {
+    println!("KIND    MEMBERS  UNREAD  LABEL                 CHANNEL");
+    for r in rows.as_array().into_iter().flatten() {
+        println!(
+            "{:<7} {:>7}  {:>6}  {:<20}  {}",
+            text(&r["channel_kind"]),
+            text(&r["member_count"]),
+            text(&r["unread_count"]),
+            text(&r["label"]),
+            text(&r["room_id"])
+        );
+    }
+}
+pub fn added(v: &Value) {
+    println!("Added {} to {}", text(&v["peer_id"]), text(&v["channel"]));
+}
+pub fn approved(v: &Value) {
+    println!(
+        "Approved finding for {} (approval sequence {})",
+        text(&v["target"]),
+        text(&v["approval_seq"])
+    );
+}
+pub fn reused(v: &Value) {
+    println!(
+        "Shared approved finding with {} at sequence {}",
+        text(&v["target"]),
+        text(&v["seq"])
     );
 }

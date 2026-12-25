@@ -25,7 +25,10 @@ pub async fn run(
 ) -> Result<()> {
     match &cmd {
         Command::Peers { room: Some(r), .. }
-        | Command::Watch { room: Some(r), .. }
+        | Command::Watch {
+            room: Some(r),
+            once: false,
+        }
         | Command::Changelog { room: Some(r) }
         | Command::Conflicts { room: Some(r), .. }
             if h.room(r)? != room =>
@@ -131,6 +134,22 @@ pub async fn run(
                 output::changelog,
                 json!({"changes":changes,"pending":s.room_request(epoch,R::Changes).await?}),
             )
+        }
+        Command::Watch {
+            once: true,
+            room: Some(name),
+        } if h.room(&name)? != room => {
+            let selected = h.room(&name)?;
+            let scoped = |request| R::InChannel {
+                channel: Some(selected.clone()),
+                request: Box::new(request),
+            };
+            let view = json!({
+                "snapshot":s.room_request(epoch,scoped(R::Snapshot{conflicts:false})).await?,
+                "status":s.room_request(epoch,scoped(R::Status{state:None})).await?,
+                "peers":[],"recent":s.room_request(epoch,scoped(R::Recent)).await?
+            });
+            h.emit(output::watch, view)
         }
         Command::Watch { once, .. } => {
             let snap = s

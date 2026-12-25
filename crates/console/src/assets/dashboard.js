@@ -14,14 +14,23 @@ function draw(){
  if(!state)return;
  const s=state, picker=$("room"),prior=picker.value;
  const roomName=(label,id)=>label||id.split(":").pop();
- if(picker.options.length!==s.rooms.length||s.rooms.some((r,i)=>picker.options[i].value!==r.id||picker.options[i].textContent!==roomName(r.room_label,r.id))){
-   picker.replaceChildren(...s.rooms.map(r=>{
-     const option=node("option",roomName(r.room_label,r.id));
-     option.value=r.id;
-     option.title=r.id;
-     return option;
+ const categories=[["dm","Direct"],["group","Groups"],["topic","Rooms"]];
+ const groups=categories.map(([kind,title])=>[title,s.rooms.filter(r=>r.channel_kind===kind)]);
+ const caption=r=>roomName(r.room_label,r.id)+" · "+r.member_count+" members";
+ const ordered=groups.flatMap(([,items])=>items);
+ if(picker.options.length!==ordered.length||ordered.some((r,i)=>picker.options[i].value!==r.id||picker.options[i].textContent!==caption(r))){
+   picker.replaceChildren(...groups.filter(([,items])=>items.length).map(([title,items])=>{
+     const group=node("optgroup","");
+     group.label=title;
+     for(const r of items){
+       const option=node("option",caption(r));
+       option.value=r.id;
+       option.title=r.id;
+       group.append(option);
+     }
+     return group;
    }));
-   if(s.rooms.some(r=>r.id===prior))picker.value=prior;
+   if(ordered.some(r=>r.id===prior))picker.value=prior;
  }
  picker.title=picker.value;
  const r=s.rooms.find(r=>r.id===picker.value);

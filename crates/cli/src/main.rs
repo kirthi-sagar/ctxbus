@@ -1,4 +1,5 @@
 mod args;
+mod channels;
 mod daemon;
 mod demo;
 mod display;
@@ -94,6 +95,10 @@ async fn run(o: Options) -> Result<()> {
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
+        Command::Thread(t) => channels::thread(&h, t),
+        Command::Channels | Command::Dm { .. } | Command::Group(_) | Command::Outcome(_) => {
+            channels::run(&h, h.selected(o.as_peer)?, o.command).await
+        }
         Command::Update { check, to } => update::run(&h, check, to.as_deref()).await,
         Command::Setup {
             display,
@@ -347,21 +352,32 @@ async fn run(o: Options) -> Result<()> {
             let id = h.selected(o.as_peer)?;
             let mut db = h.db()?;
             let p = db.registered_peer(&id.peer, &id.public())?;
-            if scope(room)?.is_some_and(|r| r != p.room) {
-                return Err("select the enrolled room".into());
-            }
+            let selected = scope(room)?.unwrap_or_else(|| p.room.clone());
+            let scoped = |request| R::InChannel {
+                channel: Some(selected.clone()),
+                request: Box::new(request),
+            };
             let a = CommitAuthority {
                 peer_id: id.peer.clone(),
                 ..auth(&db)?
             };
-            let view = json!({"snapshot":db.room_request(&a,R::Snapshot{conflicts:false})?,"status":db.room_request(&a,R::Status{state:None})?,"peers":db.room_request(&a,R::Directory)?,"recent":db.room_request(&a,R::Recent)?});
+            let peers = if selected == p.room {
+                db.room_request(&a, R::Directory)?
+            } else {
+                json!([])
+            };
+            let view = json!({
+                "snapshot":db.room_request(&a,scoped(R::Snapshot{conflicts:false}))?,
+                "status":db.room_request(&a,scoped(R::Status{state:None}))?,
+                "peers":peers,"recent":db.room_request(&a,scoped(R::Recent))?
+            });
             let mut after = view["recent"]["through_seq"]
                 .as_u64()
                 .ok_or("invalid cursor")?;
             h.emit(output::watch, view)?;
             if !once {
                 loop {
-                    let page = db.events_after(&id.peer, &p.room, after, 256)?;
+                    let page = db.events_after(&id.peer, &selected, after, 256)?;
                     for e in page.events {
                         println!("{}", json!({"Event":e}));
                     }

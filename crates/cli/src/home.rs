@@ -177,6 +177,16 @@ impl Home {
         disk: Option<String>,
         display: store::PeerDisplay,
     ) -> Result<Value> {
+        self.enroll(room, mode, disk, display, true)
+    }
+    pub fn enroll(
+        &self,
+        room: RoomId,
+        mode: DeliveryMode,
+        disk: Option<String>,
+        display: store::PeerDisplay,
+        select: bool,
+    ) -> Result<Value> {
         let _guard = self.lock("init.lock")?;
         let mut db = self.db()?;
         let a = auth(&db)?;
@@ -206,7 +216,9 @@ impl Home {
             AccessTier::Admin,
             acl::Capabilities::FULL,
         )?;
-        private_write(&self.dir.join("current"), id.as_str().as_bytes())?;
+        if select {
+            private_write(&self.dir.join("current"), id.as_str().as_bytes())?;
+        }
         let mut info = db.own_display(&id)?;
         info["peer_id"] = json!(id);
         info["room"] = json!(room.canonical());

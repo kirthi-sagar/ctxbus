@@ -67,20 +67,15 @@ impl Store {
         if self.epoch()? != a.coordinator_epoch {
             return Err(Error::StaleEpoch);
         }
-        let rooms = self
-            .db
-            .prepare("SELECT room_id,room_label FROM rooms ORDER BY room_id")?
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rooms = self.list_channels(&p.peer_id)?;
         let mut notebooks = vec![];
         let mut feed = vec![];
         let head = self.head()?;
         let anchor = self.archive_anchor()?;
         let mut conflicts = 0;
-        for (name, label) in rooms {
-            let room: RoomId = name.parse()?;
+        for channel in rooms {
+            let room = channel.room_id;
+            let name = room.canonical();
             let Ok(acl) = policy(&self.db, &p, &room) else {
                 continue;
             };
@@ -93,7 +88,7 @@ impl Store {
                 .iter()
                 .filter(|f| f.status == FactStatus::Conflicted)
                 .count();
-            notebooks.push(object!({"id":name,"room_label":label.as_deref().and_then(display_label),"seq":snap.seq,"facts":facts,"held":held(&self.db,&name)?,"room_hold":meta(&self.db,&format!("hold:{name}")).is_ok_and(|s|s=="1")}));
+            notebooks.push(object!({"id":name,"room_label":display_label(&channel.label),"channel_kind":channel.channel_kind,"member_count":channel.member_count,"seq":snap.seq,"facts":facts,"held":held(&self.db,&name)?,"room_hold":meta(&self.db,&format!("hold:{name}")).is_ok_and(|s|s=="1")}));
         }
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut query = tx.prepare(

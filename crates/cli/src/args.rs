@@ -21,6 +21,19 @@ pub struct Options {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// List this peer's channels and unread counts.
+    Channels,
+    /// Send a signed direct message to one peer.
+    Dm { peer: String, msg: String },
+    /// Manage group membership.
+    #[command(subcommand)]
+    Group(Group),
+    /// Approve or reuse an individual finding on this host.
+    #[command(subcommand)]
+    Outcome(Outcome),
+    /// Enroll one coding CLI thread without changing defaults.
+    #[command(subcommand)]
+    Thread(Thread),
     /// Check for or install a verified GitHub release.
     Update {
         /// Report availability without downloading the archive.
@@ -159,7 +172,7 @@ pub enum Command {
         #[arg(long)]
         room: Option<String>,
     },
-    /// Serve the ten ctxbus MCP tools over stdio.
+    /// Serve the thirteen ctxbus MCP tools over stdio.
     Mcp,
     /// Workspace health, resource usage and control state.
     Status {
@@ -205,4 +218,42 @@ pub struct Send {
     #[arg(long)]
     pub message_id: Option<String>,
     pub msg: String,
+}
+
+#[derive(Subcommand)]
+pub enum Group {
+    Create {
+        label: String,
+        #[arg(long, value_delimiter = ',', required = true)]
+        with: Vec<String>,
+    },
+    /// Local operator only. History starts at the current head.
+    Add { channel: String, peer: String },
+}
+#[derive(Subcommand)]
+pub enum Outcome {
+    Share {
+        source: String,
+        key: String,
+        #[arg(long)]
+        version: u64,
+        #[arg(long)]
+        to: String,
+    },
+    Reuse {
+        approval_seq: u64,
+        #[arg(long)]
+        to: String,
+    },
+}
+#[derive(Subcommand)]
+pub enum Thread {
+    Register {
+        #[arg(long)]
+        cli: String,
+        #[command(flatten)]
+        display: crate::display::DisplayArgs,
+        #[arg(long, default_value = "shared:general")]
+        room: String,
+    },
 }

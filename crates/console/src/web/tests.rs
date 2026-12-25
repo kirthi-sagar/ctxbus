@@ -126,6 +126,11 @@ async fn hashed_air_gap() {
         assert!(policy.contains(&csp_hash(inner.as_bytes())));
     }
     for required in [
+        "optgroup",
+        "Direct",
+        "Groups",
+        "Rooms",
+        "r.member_count",
         "option.value=r.id",
         "option.title=r.id",
         "roomName(p.room_label,p.room)",
@@ -322,4 +327,38 @@ async fn dashboard_http_contract() {
             && events.contains("id: 4"),
         "{events}"
     );
+}
+
+#[tokio::test]
+async fn picker_metadata_only_includes_readable_channels() {
+    let (_fixture, session, _) = setup();
+    let board = &session.board;
+    let private = board
+        .0
+        .execute(Priority::P1, |db, a| {
+            let first = PeerId::new("T1")?;
+            let second = PeerId::new("T2")?;
+            db.ensure_dm(a, &first)?;
+            db.create_group(a, "Release review", &[first.clone(), second.clone()])?;
+            let member = CommitAuthority {
+                peer_id: first,
+                ..a.clone()
+            };
+            Ok(db.ensure_dm(&member, &second)?.canonical())
+        })
+        .await
+        .unwrap();
+    let view = board.view(0).await.unwrap();
+    let rooms = list(&view, "rooms");
+    assert_eq!(rooms.len(), 3);
+    assert!(rooms.iter().all(|r| r["id"] != private));
+    for (kind, label, count) in [
+        ("topic", "a", 4),
+        ("dm", "T1", 2),
+        ("group", "Release review", 3),
+    ] {
+        let room = rooms.iter().find(|r| r["channel_kind"] == kind).unwrap();
+        assert_eq!(room["room_label"], label);
+        assert_eq!(room["member_count"], count);
+    }
 }

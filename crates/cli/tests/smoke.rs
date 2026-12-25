@@ -403,3 +403,195 @@ fn update_validation_does_not_initialize_workspace() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("release tag"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn thread_keys_and_selection_are_independent() {
+    let h = Home::new();
+    h.ok(&["register", "--cli", "shell"]);
+    let dir = h.root().join("local");
+    let before = fs::read(dir.join("current")).unwrap();
+    let config = h.0.path().join(".codex/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "keep").unwrap();
+    for peer in ["T2", "T3"] {
+        let o = bounded_output(
+            h.command()
+                .env("HOME", h.0.path())
+                .env("USERPROFILE", h.0.path())
+                .env("CODEX_HOME", config.parent().unwrap())
+                .args([
+                    "--json", "thread", "register", "--cli", "codex", "--label", "Review",
+                    "--room", "api",
+                ]),
+        )
+        .unwrap();
+        assert!(o.status.success(), "{:?}", o.stderr);
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(
+            v["mcp_command"],
+            format!("ctxbus --workspace=local --as-peer={peer} mcp")
+        );
+        assert_eq!(v["peer_id"], peer);
+        assert_eq!(v["room"], "local:shared:api");
+    }
+    assert_eq!(fs::read(dir.join("current")).unwrap(), before);
+    assert_eq!(fs::read_to_string(config).unwrap(), "keep");
+    assert!(fs::read(dir.join("T2.key")).unwrap() != fs::read(dir.join("T3.key")).unwrap());
+}
+
+#[test]
+fn direct_and_group_channels_keep_history_private() {
+    let h = Home::new();
+    for label in ["Dev", "Review", "Late"] {
+        h.ok(&["thread", "register", "--cli", "codex", "--label", label]);
+    }
+    h.ok(&["--as-peer", "T1", "dm", "T2", "review this"]);
+    let channels = h.ok(&["--as-peer", "T2", "channels"]);
+    let dm = channels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["channel_kind"] == "dm")
+        .unwrap();
+    let pair = dm["room_id"].as_str().unwrap();
+    assert!(pair.starts_with("local:dm:"));
+    assert_eq!(dm["label"], "Dev");
+    assert_eq!(dm["unread_count"], 1);
+    assert_eq!(dm["member_count"], 2);
+    h.ok(&["--as-peer", "T2", "dm", "T1", "received"]);
+    let g = h.ok(&[
+        "--as-peer",
+        "T1",
+        "group",
+        "create",
+        "Migration",
+        "--with",
+        "T2,T0",
+    ]);
+    let group = g["channel"].as_str().unwrap();
+    assert!(group.starts_with("local:grp:"));
+    h.ok(&["--as-peer", "T1", "send", "--to", group, "before join"]);
+    let other = h.ok(&["--as-peer", "T3", "channels"]).to_string();
+    assert!(!other.contains(pair) && !other.contains(group));
+    assert!(
+        !h.raw(&["--as-peer", "T3", "watch", "--once", "--room", pair])
+            .status
+            .success()
+    );
+    assert!(
+        !h.raw(&["--as-peer", "T3", "group", "add", group, "T3"])
+            .status
+            .success()
+    );
+    h.ok(&["--as-peer", "T1", "group", "add", group, "T3"]);
+    h.ok(&["--as-peer", "T1", "send", "--to", group, "after join"]);
+    let recent = h
+        .ok(&["--as-peer", "T3", "watch", "--once", "--room", group])
+        .to_string();
+    assert!(recent.contains("after join") && !recent.contains("before join"));
+    let direct = h
+        .ok(&["--as-peer", "T1", "watch", "--once", "--room", pair])
+        .to_string();
+    assert!(
+        direct.contains("review this")
+            && direct.contains("received")
+            && !direct.contains("after join")
+    );
+    assert!(!h.raw(&["group", "add", pair, "T3"]).status.success());
+    let output = h.raw(&["--as-peer", "T1", "watch", "--once", "--room", pair]);
+    let transcript = String::from_utf8(output.stdout).unwrap();
+    assert!(transcript.contains("Sent by T1") && transcript.contains("Received from T2"));
+    assert!(!transcript.contains("No matching peers"));
+}
+
+#[test]
+fn operator_shares_only_the_approved_fact() {
+    use ctxbus_core::{store::*, *};
+    let h = Home::new();
+    for _ in 0..3 {
+        h.ok(&["thread", "register", "--cli", "shell"]);
+    }
+    let g = h.ok(&[
+        "--as-peer",
+        "T1",
+        "group",
+        "create",
+        "Private",
+        "--with",
+        "T2",
+    ]);
+    let source = g["channel"].as_str().unwrap();
+    h.ok(&["--as-peer", "T1", "dm", "T3", "ready"]);
+    let channels = h.ok(&["--as-peer", "T3", "channels"]);
+    let target = channels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["channel_kind"] == "dm")
+        .unwrap()["room_id"]
+        .as_str()
+        .unwrap();
+    h.ok(&[
+        "--as-peer",
+        "T1",
+        "send",
+        "--to",
+        source,
+        "internal discussion",
+    ]);
+    {
+        let mut db = Store::open(
+            &h.root().join("local/bus.db"),
+            StoreConfig {
+                workspace: WorkspaceId::default(),
+                now_ms: 1000,
+            },
+        )
+        .unwrap();
+        let a = CommitAuthority {
+            coordinator_epoch: db.epoch().unwrap(),
+            peer_id: PeerId::new("T1").unwrap(),
+            now_ms: 1000,
+        };
+        db.publish_channel(
+            &a,
+            &source.parse().unwrap(),
+            FactMutation::new("api", json!("API v3"), Some(0)).unwrap(),
+            None,
+        )
+        .unwrap();
+    }
+    h.ok(&["--as-peer", "T1", "watch", "--once", "--room", source]);
+    assert!(
+        !h.raw(&["--as-peer", "T1", "dm", "T3", "private copy"])
+            .status
+            .success()
+    );
+    let mark = h.ok(&[
+        "--as-peer",
+        "T1",
+        "outcome",
+        "share",
+        source,
+        "api",
+        "--version",
+        "1",
+        "--to",
+        target,
+    ]);
+    let seq = mark["approval_seq"].as_u64().unwrap().to_string();
+    assert!(
+        !h.raw(&["--as-peer", "T3", "outcome", "reuse", &seq, "--to", target])
+            .status
+            .success()
+    );
+    h.ok(&["--as-peer", "T1", "outcome", "reuse", &seq, "--to", target]);
+    let page = h
+        .ok(&["--as-peer", "T3", "watch", "--once", "--room", target])
+        .to_string();
+    assert!(
+        page.contains("API v3")
+            && page.contains("approval_event_id")
+            && !page.contains("internal discussion")
+    );
+}

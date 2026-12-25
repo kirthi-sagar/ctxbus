@@ -32,6 +32,13 @@ fn room_name<'a>(v: &'a Value, id: &'a str) -> &'a str {
         .as_str()
         .unwrap_or_else(|| id.rsplit(':').next().unwrap_or(id))
 }
+fn category(room: &Value) -> (u8, &'static str) {
+    match txt(room, "channel_kind") {
+        "dm" => (0, "Direct"),
+        "group" => (1, "Groups"),
+        _ => (2, "Rooms"),
+    }
+}
 fn peer_line(p: &Value) -> String {
     let field = |key: &str| p[key].as_str().unwrap_or("-");
     let label = p["label"]
@@ -52,7 +59,10 @@ fn peer_line(p: &Value) -> String {
         p["cpu_score"],
         p["ram_total_mb"],
         field("disk_tier"),
-        p["load_pct"],
+        p["load_pct"]
+            .as_f64()
+            .map(|n| format!("{n:.1}"))
+            .unwrap_or_else(|| "-".into()),
         p["in_flight"],
         if p["healthy"] == true {
             "healthy"
@@ -86,18 +96,21 @@ pub async fn watch(
             history.push_front(e.clone());
             history.truncate(256)
         }
-        let rooms = list(&v, "rooms");
+        let mut rooms: Vec<_> = list(&v, "rooms").iter().collect();
+        rooms.sort_by_key(|r| category(r).0);
         if rooms.is_empty() {
             return Err("no authorized rooms".into());
         }
         let index = rooms.iter().position(|r| txt(r, "id") == room).unwrap_or(0);
-        let r = &rooms[index];
+        let r = rooms[index];
         room = txt(r, "id").into();
         let mut lines = vec![
             Line::styled(
                 format!(
-                    "ctxbus  {} ({room})   {}  active {}  epoch {}  seq {}  WAL {} B  archive {}  hold {}",
+                    "ctxbus  {} / {} · {} members ({room})   {}  active {}  epoch {}  seq {}  WAL {} B  archive {}  hold {}",
+                    category(r).1,
                     room_name(r, &room),
+                    r["member_count"],
                     txt(&v, "mode"),
                     v["active"],
                     v["epoch"],
@@ -109,7 +122,7 @@ pub async fn watch(
                 Style::default().fg(Color::Cyan),
             ),
             Line::from(
-                "Tab room • w waiting • ↑↓ scroll • h room hold • H global hold • n sibling • Enter keep • q exit",
+                "Tab channel • w waiting • ↑↓ scroll • h room hold • H global hold • n sibling • Enter keep • q exit",
             ),
             Line::from(clean(format!(
                 "{}  {}",
@@ -212,7 +225,7 @@ pub async fn watch(
         let action = match key.code {
             KeyCode::Esc | KeyCode::Char('q') => break,
             KeyCode::Tab => {
-                room = txt(&rooms[(index + 1) % rooms.len()], "id").into();
+                room = txt(rooms[(index + 1) % rooms.len()], "id").into();
                 selected = 0;
                 scroll = 0;
                 continue;
@@ -256,8 +269,9 @@ pub async fn watch(
 
 #[test]
 fn label_row_preserves_identity_and_escapes_controls() {
-    let p = json!({"id":"T2","label":"review","terminal_app":"kitty","cli_name":"codex","room_label":"Checkout API","room":"local:app:checkout-api","device_name":"work\u{001b}[0m","state":"idle","healthy":true});
+    let p = json!({"id":"T2","label":"review","terminal_app":"kitty","cli_name":"codex","room_label":"Checkout API","room":"local:app:checkout-api","device_name":"work\u{001b}[0m","state":"idle","healthy":true,"load_pct":12.345});
     let row = peer_line(&p);
+    assert!(row.contains("12.3%"));
     assert!(row.starts_with("T2 (review) | codex | kitty | work[0m | Checkout API | idle"));
     assert_eq!(room_name(&json!({}), "local:shared:general"), "general");
     assert_eq!(row.split(" | ").count(), PEER_HEADERS.split(" | ").count());

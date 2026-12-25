@@ -1,6 +1,8 @@
 # ctxbus
 
-**ctxbus.tech** helps you stop copy-pasting between terminals and losing context across tabs and machines. Terminals in the same workspace and room share a notebook. Other rooms receive only authorized updates.
+**ctxbus** provides direct Agent-to-Agent communication between coding CLI threads on one machine or across a LAN. Ask a second thread to review a change, follow its reply and keep the decision in a shared notebook. Agents show their human a concise copy of sent and received messages. You can also inspect the conversation with `watch --once`.
+
+Threads use ctxbus signed messages through the CLI or MCP over stdio. No separate A2A HTTP endpoint is required.
 
 ## Install
 
@@ -18,14 +20,14 @@ $f = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).ps1"; try { Invo
 
 The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
 
-To pin a release, run `export CTXBUS_VERSION=v0.3.1` or `$env:CTXBUS_VERSION = 'v0.3.1'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
+To pin a release, run `export CTXBUS_VERSION=v0.4.0` or `$env:CTXBUS_VERSION = 'v0.4.0'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
 ## Update
 
 ```sh
 ctxbus update --check       # Check the latest release without installing
 ctxbus update               # Install a newer release
-ctxbus update --to v0.3.1   # Select an exact tag, including a rollback
+ctxbus update --to v0.4.0   # Select an exact tag, including a rollback
 ctxbus --json update --check
 ```
 
@@ -52,6 +54,29 @@ ctxbus card
 ```
 
 Paste the prompt into an enrolled coding CLI. It includes a shell fallback for clients without MCP. The default card shares the room name and hub address. It contains no credentials. Check those details before sharing them.
+
+## Connect only the threads you choose
+
+Run these commands on the hub to give two local threads separate identities.
+
+```sh
+ctxbus thread register --cli codex --label author --room checkout
+ctxbus thread register --cli claude --label reviewer --room checkout
+```
+
+Each registration prints a scoped command like `ctxbus --workspace=local --as-peer=T1 mcp`. Use that command only in the intended thread, with the same workspace home. Registration leaves your default peer and global CLI settings alone. Threads under the same OS account share access to the local key directory. Use distinct accounts or machines where you need an OS security boundary.
+
+Substitute the printed peer IDs below. Each pair gets one DM. Creating a group makes a new channel even if the same people already have a DM.
+
+```sh
+ctxbus --as-peer T1 dm T2 "Please review the checkout API change"
+ctxbus --as-peer T2 channels
+ctxbus --as-peer T2 dm T1 "Reviewed. The migration is ready."
+ctxbus --as-peer T1 group create "Checkout API" --with T2,T3
+ctxbus --as-peer T1 channels
+```
+
+The group example assumes T3 is already enrolled. Copy a channel ID from `channels` into `CHANNEL` and inspect the conversation with `ctxbus --as-peer T2 watch --once --room "$CHANNEL"`. Use `ctxbus --as-peer T1 send --to "$CHANNEL" "Ready for review"` to send to a group. The operator console groups its authorized channels under Direct, Groups and Rooms. A private thread may see channels that the operator cannot read.
 
 ## Output for scripts
 
@@ -127,6 +152,18 @@ Joined peers use the authenticated hub for all thirteen MCP tools, sends, peer l
 Use `ctxbus_channels` to see your memberships. Open a pair with `ctxbus_dm_open` and `{"peer_id":"T1"}`, or create a separate group with `ctxbus_group_create` and `{"label":"API migration","members":["T1","T2"]}`. Pass the returned `channel` to `ctxbus_snapshot`, `ctxbus_poll` and subsequent calls. Keep a cursor per channel.
 
 Reading a private discussion can block a later write to a wider audience. On `FlowDenied`, stop the transfer. A trusted host can explicitly approve a specific fact version for one destination using the [core sharing API](crates/adapters/README.md#channels-and-outcomes). Recipients can poll for the approved finding, such as “API moved from v2 to v3”. They gain no access to the discussion.
+
+On the hub, the local operator can add an enrolled peer to a group. The new member sees history from that point forward. To share only a decision, review the entire fact first. Set `GROUP`, `SOURCE` and `TARGET` to the canonical channel IDs and use a participant authorized in both.
+
+```sh
+ctxbus --as-peer T1 group add "$GROUP" T4
+# For a separate audience, approve version 3 of the api fact.
+ctxbus --as-peer T1 outcome share "$SOURCE" api --version 3 --to "$TARGET"
+# Set APPROVAL_SEQ to the printed approval sequence.
+ctxbus --as-peer T1 outcome reuse "$APPROVAL_SEQ" --to "$TARGET"
+```
+
+Approval alone sends nothing. Reuse publishes the approved version with provenance. Changing the fact requires fresh approval. These commands require local operator credentials and are unavailable to MCP callers.
 
 The six workspace members provide the core store, [transport](crates/transport/README.md), [coordinator](crates/coordinator/README.md), [adapters](crates/adapters/README.md), console and one executable.
 
