@@ -353,7 +353,7 @@ async fn picker_metadata_only_includes_readable_channels() {
     assert_eq!(rooms.len(), 3);
     assert!(rooms.iter().all(|r| r["id"] != private));
     for (kind, label, count) in [
-        ("topic", "a", 4),
+        ("topic", "operator (legacy)", 4),
         ("dm", "T1", 2),
         ("group", "Release review", 3),
     ] {
