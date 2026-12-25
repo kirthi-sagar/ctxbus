@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use ctxbus_core::{
     hardware::*,
-    store::{CommitAuthority, CommitOutcome, PeerRegistration, StoreConfig},
+    store::{CommitAuthority, PeerRegistration, StoreConfig},
     *,
 };
 use tempfile::TempDir;
@@ -103,9 +103,4 @@ pub fn message() -> Envelope {
         },
         signature: "signed".into(),
     }
-}
-pub fn submit(db: &mut Store, p: &CommitAuthority, e: &Envelope) -> Result<CommitOutcome> {
-    db.commit(p, e, |public, bytes, signature| {
-        public.len() == 64 && !bytes.is_empty() && signature == "signed"
-    })
 }

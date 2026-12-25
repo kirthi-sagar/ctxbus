@@ -43,4 +43,4 @@ Local IPC and loopback TCP/UDP tests require socket permissions. Report blocked 
 
 ## Limits
 
-OpenRaft voters share one process. There is no cross-host Raft RPC. Sparse SQLite image replication costs grow with history. Virtual disks may rank as Unknown. Windows and macOS still need live verification. Keep those qualifications in release notes until direct evidence changes them.
+OpenRaft voters share one process. There is no cross-host Raft RPC. Sparse SQLite image replication costs grow with history. Virtual disks may rank as Unknown. Linux, macOS and Windows passed v0.4.0 CI. Benchmark figures cover one Linux host. Keep those qualifications in release notes until direct evidence changes them.

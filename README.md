@@ -223,7 +223,9 @@ For a disposable isolation, conflict resolution and failover walkthrough, run `c
 
 The CLI and adapters submit signed envelopes through local IPC or QUIC with HTTPS fallback. Core stores the event log, shared facts and private delivery state in SQLite WAL. The coordinator handles leases, scheduling and embedded replication. The console displays operator state over SSE and submits authenticated POST actions. See the [security model](docs/security.md) and [43-case test matrix](docs/edge-cases.md).
 
-The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 500-message single-sender burst and 1.129 ms median fact commit time on a 4-vCPU VM. For v0.1, the operator verified **199 passed, 0 failed, 0 ignored** on instabox-gfg (4 AMD EPYC vCPUs, 8 GiB RAM).
+The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 500-message single-sender burst and 1.129 ms median fact commit time on a 4-vCPU VM.
+
+For v0.4.0, the workspace passed **263 tests** on instabox-gfg (4 AMD EPYC vCPUs, 8 GiB RAM). The separate invariants run passed **108 tests**. Both runs had zero failures and zero ignored tests. [CI passed on Linux, macOS and Windows](https://github.com/kirthi-sagar/ctxbus/actions/runs/51699240044). The benchmark figures below cover one Linux host.
 
 | Live profile | Result |
 |---|---|
@@ -237,7 +239,8 @@ The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 5
 
 - Embedded voters share a process. Cross-host Raft RPC is absent. Replicating sparse database images increases disk and memory use with history size.
 - Virtual disks can report Unknown. Override the tier only with reliable storage information.
-- Live Windows and macOS verification is pending.
+- There is no auto-wake relay for idle threads. Check for new messages with `ctxbus watch` or `ctxbus_poll`.
+- On the local VM, timestamp counter skew can trip OpenRaft debug assertions. Pin affected tests to one CPU with `taskset -c 0`.
 
 ## LAN and recovery
 

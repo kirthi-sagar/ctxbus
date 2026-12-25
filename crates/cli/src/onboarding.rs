@@ -422,7 +422,7 @@ pub async fn setup(h: &Home, display: &display::DisplayArgs, foreground: bool) -
     };
     let tools = loop {
         let input = ask(
-            "Coding CLIs (codex,claude,gemini,opencode, comma separated)",
+            "Coding CLIs, comma separated (codex, claude, gemini, opencode)",
             "codex",
         )?
         .to_ascii_lowercase();
