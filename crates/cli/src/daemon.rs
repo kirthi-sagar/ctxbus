@@ -66,7 +66,7 @@ fn available(h: &Home) -> Result<Option<fs::File>> {
     }
 }
 
-pub async fn stop(h: &Home) -> Result<()> {
+pub async fn stop_quiet(h: &Home) -> Result<bool> {
     let _launch = h.lock("launch.lock")?;
     let stopped = if let Some(_guard) = available(h)? {
         cleanup(h)?;
@@ -91,6 +91,10 @@ pub async fn stop(h: &Home) -> Result<()> {
         cleanup(h)?;
         true
     };
+    Ok(stopped)
+}
+pub async fn stop(h: &Home) -> Result<()> {
+    let stopped = stop_quiet(h).await?;
     if h.json {
         println!(
             "{}",

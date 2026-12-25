@@ -218,8 +218,12 @@ impl Store {
         let mut rows = stmt.query(params![self.workspace.as_str(), id.as_str(), p.tier as u8])?;
         let mut out = vec![];
         while let Some(r) = rows.next()? {
-            let room_id = r.get::<_, String>(0)?.parse()?;
-            let label = r.get::<_, Option<String>>(5)?.unwrap_or(r.get(2)?);
+            let name = r.get::<_, String>(0)?;
+            let room_id = name.parse()?;
+            let label = display::operator_label(id.as_str(), &name)
+                .map(str::to_owned)
+                .or(r.get::<_, Option<String>>(5)?)
+                .unwrap_or(r.get(2)?);
             out.push(ChannelInfo {
                 room_id,
                 channel_kind: parse_kind(&r.get::<_, String>(1)?)?,

@@ -8,6 +8,7 @@ mod onboarding;
 mod output;
 mod remote;
 mod service;
+mod uninstall;
 mod update;
 use args::{Command, Options, TokenAction};
 use clap::Parser;
@@ -74,7 +75,10 @@ async fn run(o: Options) -> Result<()> {
         )
         .await;
     }
-    let h = if matches!(o.command, Command::Update { .. }) {
+    let h = if matches!(
+        o.command,
+        Command::Update { .. } | Command::Uninstall { .. }
+    ) {
         Home::paths(ws, o.json)?
     } else {
         Home::new(ws, o.json)?
@@ -92,10 +96,13 @@ async fn run(o: Options) -> Result<()> {
         if let Some((session, room)) = remote::open(&h, &id)? {
             return remote::run(&h, id, session, room, o.command).await;
         }
+        // Reject retired identities before entering a local operator view.
+        h.db()?.registered_peer(&id.peer, &id.public())?;
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
-        Command::Thread(t) => channels::thread(&h, t),
+        Command::Uninstall { dry_run, purge } => uninstall::run(&h, dry_run, purge).await,
+        Command::Thread(t) => channels::thread(&h, t, o.as_peer),
         Command::Channels | Command::Dm { .. } | Command::Group(_) | Command::Outcome(_) => {
             channels::run(&h, h.selected(o.as_peer)?, o.command).await
         }
@@ -125,6 +132,8 @@ async fn run(o: Options) -> Result<()> {
             invite,
             room,
         } => {
+            let bind = bind.unwrap_or_else(|| h.loopback(8787));
+            let lan = lan.unwrap_or_else(|| h.loopback(8788));
             if daemon_child {
                 #[cfg(unix)]
                 transport::local::detach_session()?;

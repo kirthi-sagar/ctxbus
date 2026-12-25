@@ -191,7 +191,6 @@ fn replace(stage: &Path, dest: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn replace(stage: &Path, dest: &Path) -> Result<()> {
-    use std::os::windows::process::CommandExt;
     let old = dest.with_file_name(format!(".ctxbus-{}.old", MessageId::fresh()));
     fs::rename(dest, &old)?;
     if let Err(e) = fs::rename(stage, dest) {
@@ -203,6 +202,11 @@ fn replace(stage: &Path, dest: &Path) -> Result<()> {
         })?;
         return Err(e.into());
     }
+    cleanup_old(old)
+}
+#[cfg(windows)]
+pub(super) fn cleanup_old(old: PathBuf) -> Result<()> {
+    use std::os::windows::process::CommandExt;
     // Windows may keep the previous image mapped until this process exits.
     // Pass the path as data only. Never interpolate paths into shell code.
     if fs::remove_file(&old).is_err() {

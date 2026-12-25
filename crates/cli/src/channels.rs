@@ -4,7 +4,48 @@ use args::{Group, Outcome, Thread};
 use store::RoomRequest;
 use transport::Identity;
 
-pub fn thread(h: &Home, Thread::Register { cli, display, room }: Thread) -> Result<()> {
+fn detect_cli() -> String {
+    [
+        ("CODEX_THREAD_ID", "codex"),
+        ("CLAUDECODE", "claude"),
+        ("GEMINI_CLI", "gemini"),
+        ("OPENCODE", "opencode"),
+    ]
+    .into_iter()
+    .find(|(k, _)| std::env::var_os(k).is_some())
+    .map_or("shell", |(_, v)| v)
+    .to_owned()
+}
+
+pub fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<()> {
+    let Thread::Register { cli, display, room } = action else {
+        let _lock = h.lock("init.lock")?;
+        let id = h.selected(choice)?;
+        if id.peer == root() {
+            return Err("cannot retire T0, the workspace operator".into());
+        }
+        let (mut db, mut a) = local_operator(h, &id)?;
+        a.peer_id = id.peer.clone();
+        db.retire_member(&a)?;
+        // Keep the key path reserved so this ID is never reassigned.
+        for name in [
+            "current",
+            "connect-codex",
+            "connect-claude",
+            "connect-gemini",
+            "connect-opencode",
+        ] {
+            let path = h.dir.join(name);
+            if fs::read_to_string(&path).is_ok_and(|s| s.trim() == id.peer.as_str()) {
+                fs::remove_file(path)?;
+            }
+        }
+        return h.emit(
+            |v| println!("Retired {}", v["peer_id"].as_str().unwrap_or_default()),
+            json!({"peer_id":id.peer,"retired":true}),
+        );
+    };
+    let cli = cli.unwrap_or_else(detect_cli);
     let room = h.room(&room)?;
     h.init()?;
     let mut info = h.enroll(
@@ -14,6 +55,16 @@ pub fn thread(h: &Home, Thread::Register { cli, display, room }: Thread) -> Resu
         display.fields(&cli, None),
         false,
     )?;
+    info.as_object_mut()
+        .ok_or("invalid registration")?
+        .entry("label")
+        .or_insert(Value::Null);
+    let db = h.db()?;
+    if db.active_labels(&auth(&db)?)?.len() > 33 {
+        eprintln!(
+            "More than 32 active peers. Retire unused threads with ctxbus --as-peer ID thread leave."
+        );
+    }
     let peer = info["peer_id"].as_str().ok_or("missing peer id")?;
     info["mcp_command"] = json!(format!("ctxbus --workspace={} --as-peer={peer} mcp", h.ws));
     h.emit(
@@ -45,6 +96,67 @@ async fn request(h: &Home, id: &Arc<Identity>, req: RoomRequest) -> Result<Value
     Ok(db.room_request(&a, req)?)
 }
 
+async fn resolve(h: &Home, id: &Arc<Identity>, names: &[String]) -> Result<Vec<PeerId>> {
+    let mut directory = None;
+    let mut result = Vec::new();
+    for name in names {
+        let name = name.trim();
+        // A label can never shadow an issued local or remote identifier.
+        if name
+            .strip_prefix('T')
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            || name.starts_with("T-")
+        {
+            result.push(PeerId::new(name)?);
+            continue;
+        }
+        if directory.is_none() {
+            directory = Some(if h.dir.join(format!("{}.remote", id.peer)).try_exists()? {
+                let v = request(h, id, RoomRequest::Directory).await?;
+                let mut entries = Vec::new();
+                for row in v.as_array().ok_or("invalid peer directory")? {
+                    entries.push((
+                        serde_json::from_value::<PeerId>(row["id"].clone())?,
+                        row["label"].as_str().map(str::to_owned),
+                    ));
+                }
+                entries
+            } else {
+                let (db, a) = local_operator(h, id)?;
+                db.active_labels(&a)?
+            });
+        }
+        let peers = directory.as_deref().unwrap_or_default();
+        let matches = peers
+            .iter()
+            .filter(|(_, l)| l.as_deref() == Some(name))
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [one] => result.push(PeerId::new(one)?),
+            [] => {
+                return Err(format!(
+                    "No matching peer label. Available peer IDs: {}",
+                    peers
+                        .iter()
+                        .map(|(p, _)| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+                .into());
+            }
+            _ => {
+                return Err(format!(
+                    "Ambiguous peer label. Specify a peer ID: {}",
+                    matches.join(", ")
+                )
+                .into());
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
     match cmd {
         Command::Channels => {
@@ -56,7 +168,7 @@ pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
             h.emit(output::channels, rows)
         }
         Command::Dm { peer, msg } => {
-            let peer = PeerId::new(&peer)?;
+            let peer = resolve(h, &id, &[peer]).await?.remove(0);
             let dm = request(h, &id, RoomRequest::OpenDm { peer: peer.clone() }).await?;
             let to = dm["channel"]
                 .as_str()
@@ -81,10 +193,7 @@ pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
             .await
         }
         Command::Group(Group::Create { label, with }) => {
-            let members = with
-                .iter()
-                .map(|s| PeerId::new(s.trim()))
-                .collect::<corebus::Result<Vec<_>>>()?;
+            let members = resolve(h, &id, &with).await?;
             let group = request(h, &id, RoomRequest::CreateGroup { label, members }).await?;
             h.emit(
                 |v| {
@@ -107,7 +216,7 @@ pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
             {
                 return Err("select a group member or the local operator".into());
             }
-            let member = PeerId::new(&peer)?;
+            let member = resolve(h, &id, &[peer]).await?.remove(0);
             db.add_group_member(&operator, &room, &member)?;
             h.emit(
                 output::added,

@@ -31,7 +31,7 @@ pub enum Command {
     /// Approve or reuse an individual finding on this host.
     #[command(subcommand)]
     Outcome(Outcome),
-    /// Enroll one coding CLI thread without changing defaults.
+    /// Register or retire a local coding CLI thread.
     #[command(subcommand)]
     Thread(Thread),
     /// Check for or install a verified GitHub release.
@@ -53,6 +53,14 @@ pub enum Command {
     },
     /// Gracefully stop the selected workspace hub.
     Stop,
+    /// Remove integrations and this executable. Retain workspace data unless purged.
+    Uninstall {
+        #[arg(long)]
+        dry_run: bool,
+        /// Permanently delete recognized workspace directories, including keys.
+        #[arg(long)]
+        purge: bool,
+    },
     /// Register this CLI and install its MCP configuration and skill.
     Connect {
         #[command(flatten)]
@@ -80,10 +88,12 @@ pub enum Command {
         daemon_child: bool,
         #[arg(long)]
         no_console: bool,
-        #[arg(long, default_value = "127.0.0.1:8787")]
-        bind: SocketAddr,
-        #[arg(long, default_value = "127.0.0.1:8788")]
-        lan: SocketAddr,
+        /// Console address (local 127.0.0.1:8787, other workspaces use a free loopback port).
+        #[arg(long)]
+        bind: Option<SocketAddr>,
+        /// Hub address (local 127.0.0.1:8788, other workspaces use a free loopback port).
+        #[arg(long)]
+        lan: Option<SocketAddr>,
         /// Print a single-use room invite for five minutes.
         #[arg(long)]
         invite: bool,
@@ -248,9 +258,12 @@ pub enum Outcome {
 }
 #[derive(Subcommand)]
 pub enum Thread {
+    /// Retire the selected local identity permanently.
+    Leave,
+    /// Create a separate identity without changing defaults or CLI settings.
     Register {
         #[arg(long)]
-        cli: String,
+        cli: Option<String>,
         #[command(flatten)]
         display: crate::display::DisplayArgs,
         #[arg(long, default_value = "shared:general")]

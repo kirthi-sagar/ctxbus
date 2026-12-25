@@ -62,6 +62,18 @@ impl PeerDisplay {
         Ok(())
     }
 }
+pub(super) fn operator_label(id: &str, room: &str) -> Option<&'static str> {
+    if id != "T0" {
+        return None;
+    }
+    if room == "local:A:a" {
+        Some("operator (legacy)")
+    } else if room.ends_with(":system:operator") {
+        Some("operator")
+    } else {
+        None
+    }
+}
 impl Store {
     pub fn register_with_display(
         &mut self,

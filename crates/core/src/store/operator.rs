@@ -5,6 +5,48 @@ pub(super) fn held(db: &Connection, room: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*',?1) AND meta_value='1')",[format!("hold:{room}")],|r|r.get(0))?)
 }
 impl Store {
+    /// Local operator directory without fetching notebook contents or tainting a session.
+    pub fn active_labels(&self, a: &CommitAuthority) -> Result<Vec<(PeerId, Option<String>)>> {
+        admin(&principal(&self.db, &a.peer_id)?)?;
+        if self.epoch()? != a.coordinator_epoch {
+            return Err(Error::StaleEpoch);
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT peer_id, label FROM peers
+             WHERE workspace_id=?1 AND revoked_at_ms IS NULL ORDER BY peer_id",
+        )?;
+        let mut rows = stmt.query([self.workspace.as_str()])?;
+        let mut labels = Vec::new();
+        while let Some(row) = rows.next()? {
+            labels.push((
+                PeerId::new(&row.get::<_, String>(0)?)?,
+                row.get::<_, Option<String>>(1)?
+                    .as_deref()
+                    .and_then(display_label),
+            ));
+        }
+        Ok(labels)
+    }
+
+    /// Revoke a local member without deleting the public key or signed history.
+    pub fn retire_member(&mut self, a: &CommitAuthority) -> Result<()> {
+        self.write(a, |tx, p| {
+            if p.peer_id.as_str() == "T0" || p.tier != AccessTier::Member {
+                return Err(Error::Denied);
+            }
+            let args = params![a.now_ms, p.room.workspace().as_str(), p.peer_id.as_str()];
+            tx.execute(
+                "UPDATE peers SET revoked_at_ms=?1 WHERE workspace_id=?2 AND peer_id=?3",
+                args,
+            )?;
+            tx.execute(
+                "UPDATE room_acl SET revoked_at_ms=?1, policy_version=policy_version+1
+                 WHERE workspace_id=?2 AND peer_id=?3 AND revoked_at_ms IS NULL",
+                args,
+            )?;
+            Ok(())
+        })
+    }
     pub fn operator_hold(
         &mut self,
         a: &CommitAuthority,
@@ -161,7 +203,7 @@ impl Store {
                 "terminal_app":r.get::<_,Option<String>>(15)?.as_deref().and_then(display_label),
                 "device_name":r.get::<_,Option<String>>(16)?.as_deref().and_then(display_label),
                 "label":r.get::<_,Option<String>>(17)?.as_deref().and_then(display_label),
-                "room_label":r.get::<_,Option<String>>(18)?.as_deref().and_then(display_label),"mode":r.get::<_,String>(2)?,"seq":r.get::<_,u64>(3)?,"vcpus":r.get::<_,u32>(4)?,"cpu_score":r.get::<_,u64>(5)?,"ram_total_mb":r.get::<_,u64>(6)?,"disk_tier":(["Unknown","HDD","SSD","NVMe"][r.get::<_,usize>(7)?]),"load_pct":r.get::<_,f64>(8)?,"in_flight":running.max(r.get::<_,usize>(9)?),"ram_avail_mb":r.get::<_,u64>(10)?,"last_heartbeat_ms":r.get::<_,i64>(11)?,"healthy":r.get::<_,bool>(12)? && a.now_ms.abs_diff(r.get::<_,i64>(11)?)<=6000,"state":state}));
+                "room_label":display::operator_label(&id,&room).map(str::to_owned).or(r.get::<_,Option<String>>(18)?.as_deref().and_then(display_label)),"mode":r.get::<_,String>(2)?,"seq":r.get::<_,u64>(3)?,"vcpus":r.get::<_,u32>(4)?,"cpu_score":r.get::<_,u64>(5)?,"ram_total_mb":r.get::<_,u64>(6)?,"disk_tier":(["Unknown","HDD","SSD","NVMe"][r.get::<_,usize>(7)?]),"load_pct":r.get::<_,f64>(8)?,"in_flight":running.max(r.get::<_,usize>(9)?),"ram_avail_mb":r.get::<_,u64>(10)?,"last_heartbeat_ms":r.get::<_,i64>(11)?,"healthy":r.get::<_,bool>(12)? && a.now_ms.abs_diff(r.get::<_,i64>(11)?)<=6000,"state":state}));
         }
         let wal = self.wal_stats()?;
         Ok(

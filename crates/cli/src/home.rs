@@ -151,7 +151,7 @@ impl Home {
         let reg = PeerRegistration {
             id: root(),
             device_id: DeviceId::fresh(),
-            room: self.room("shared:general")?,
+            room: self.room("system:operator")?,
             mode: DeliveryMode::Auto,
             tier: AccessTier::Admin,
             public_key: key.public(),
@@ -227,10 +227,37 @@ impl Home {
     pub fn board(&self) -> Result<Board> {
         Ok(Board(Writer::start(self.db()?, root())?))
     }
+    pub fn loopback(&self, port: u16) -> SocketAddr {
+        (
+            [127, 0, 0, 1],
+            if self.ws.as_str() == "local" { port } else { 0 },
+        )
+            .into()
+    }
     pub fn address(&self) -> Result<SocketAddr> {
         Ok(fs::read_to_string(self.dir.join("address"))
             .unwrap_or_else(|_| "127.0.0.1:8788".into())
             .trim()
             .parse()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn loopback_defaults_are_workspace_scoped() {
+        for (ws, ports) in [("local", [8787, 8788]), ("review", [0, 0])] {
+            let h = Home {
+                dir: PathBuf::new(),
+                ws: WorkspaceId::new(ws).unwrap(),
+                json: false,
+            };
+            for (p, want) in [8787, 8788].into_iter().zip(ports) {
+                let addr = h.loopback(p);
+                assert!(addr.ip().is_loopback());
+                assert_eq!(addr.port(), want);
+            }
+        }
     }
 }

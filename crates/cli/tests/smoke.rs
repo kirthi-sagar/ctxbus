@@ -162,7 +162,7 @@ fn commands_and_holds() {
         "T0",
         "send",
         "--to",
-        "shared:general",
+        "system:operator",
         "--auto-lww",
         "telemetry.ephemeral.load=1",
     ]);
@@ -171,7 +171,7 @@ fn commands_and_holds() {
 #[test]
 fn doctor_detects_changed_history_and_corrupt_file() {
     let h = Home::new();
-    h.ok(&["send", "--to", "shared:general", "audit-marker"]);
+    h.ok(&["send", "--to", "system:operator", "audit-marker"]);
     let path = h.root().join("local/bus.db");
     let mut bytes = fs::read(&path).unwrap();
     let needle = b"audit-marker";
@@ -260,7 +260,7 @@ fn token_lifetime_and_isolation() {
 fn hold_fences_task_claim_and_dispatch_until_release() {
     use ctxbus_core::{store::*, *};
     let h = Home::new();
-    let out = h.ok(&["send", "--to", "shared:general", "task"]);
+    let out = h.ok(&["send", "--to", "system:operator", "task"]);
     let id = serde_json::from_value(out["message_id"].clone()).unwrap();
     let mut db = Store::open(
         &h.root().join("local/bus.db"),
@@ -278,7 +278,7 @@ fn hold_fences_task_claim_and_dispatch_until_release() {
     let intent = OutboundIntent {
         id: DeliveryId::fresh(),
         message_id: id,
-        target: "shared:general".parse().unwrap(),
+        target: "system:operator".parse().unwrap(),
         target_peer: None,
         idempotency_key: "job".into(),
         external_ref: None,

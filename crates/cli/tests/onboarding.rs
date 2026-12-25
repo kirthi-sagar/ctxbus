@@ -255,9 +255,10 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
         joined.json(&["watch", "--once"])["status"]["room"],
         "local:shared:general"
     );
+    hub.ok(&["thread", "register", "--label", "local-participant"]);
     hub.ok(&[
         "--as-peer",
-        "T0",
+        "T2",
         "send",
         "--to",
         "shared:general",
@@ -275,7 +276,7 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
         "remote-response",
     ]);
     assert!(
-        hub.ok(&["--as-peer", "T0", "changelog"])
+        hub.ok(&["--as-peer", "T2", "changelog"])
             .contains("remote-response")
     );
     let mut mcp = joined
@@ -318,7 +319,7 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
     drop(input);
     assert!(mcp.wait().unwrap().success());
     assert!(
-        hub.ok(&["--as-peer", "T0", "changelog"])
+        hub.ok(&["--as-peer", "T2", "changelog"])
             .contains("mcp-response")
     );
 }
@@ -592,4 +593,276 @@ fn detection_uses_program_names_without_exporting_session_values() {
     assert_eq!(saved["device_id"], v["device_id"]);
     assert!(saved["device_name"].is_null());
     assert_eq!(saved["room_label"], "General");
+}
+
+// Always exercise self-removal on a private copy, including failure paths.
+impl Client {
+    fn copy_binary(&self) -> PathBuf {
+        let path = self
+            .home()
+            .join(format!("ctxbus{}", std::env::consts::EXE_SUFFIX));
+        fs::copy(env!("CARGO_BIN_EXE_ctxbus"), &path).unwrap();
+        path
+    }
+    fn copied(&self, exe: &std::path::Path, args: &[&str]) -> std::process::Output {
+        assert_eq!(exe.parent(), Some(self.home().as_path()));
+        Command::new(exe)
+            .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
+            .env("CTXBUS_HOME", self.home().join("bus"))
+            .env_remove("CTXBUS_PEER")
+            .env_remove("CODEX_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn uninstall_preserves_other_servers_and_only_purges_on_request() {
+    let c = Client::new();
+    let exe = c.copy_binary();
+    let entries = [
+        ("codex", ".codex/config.toml", ".agents/skills"),
+        ("claude", ".claude.json", ".claude/skills"),
+        ("gemini", ".gemini/settings.json", ".gemini/skills"),
+        (
+            "opencode",
+            ".config/opencode/opencode.json",
+            ".config/opencode/skills",
+        ),
+    ];
+    let original = "# keep\n[mcp_servers.other]\ncommand = \"existing\"\n";
+    for (name, file, _) in entries {
+        let path = c.home().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            if name == "codex" {
+                original
+            } else {
+                r#"{"other":17,"mcpServers":{"other":{}},"mcp":{"other":{}}}"#
+            },
+        )
+        .unwrap();
+        let res = c.copied(&exe, &["connect", name]);
+        assert!(res.status.success(), "{res:?}");
+    }
+    let dir = c.home().join("bus/local");
+    let key = fs::read(dir.join("T0.key")).unwrap();
+    let preview = c.copied(&exe, &["uninstall", "--purge", "--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(text.contains("Purge") && text.contains("executable"));
+    for (_, file, skill) in entries {
+        assert!(
+            fs::read_to_string(c.home().join(file))
+                .unwrap()
+                .contains("ctxbus")
+        );
+        assert!(c.home().join(skill).join("ctxbus/SKILL.md").exists());
+    }
+    let res = c.copied(&exe, &["uninstall"]);
+    assert!(res.status.success(), "{res:?}");
+    assert!(!exe.exists() && dir.join("bus.db").exists());
+    assert_eq!(key, fs::read(dir.join("T0.key")).unwrap());
+    for (name, file, skill) in entries {
+        let cfg = fs::read_to_string(c.home().join(file)).unwrap();
+        if name == "codex" {
+            assert_eq!(cfg, original)
+        } else {
+            assert_eq!(
+                serde_json::from_str::<Value>(&cfg).unwrap(),
+                json!({"other":17,"mcpServers":{"other":{}},"mcp":{"other":{}}})
+            );
+        }
+        assert!(!c.home().join(skill).join("ctxbus/SKILL.md").exists());
+    }
+    let exe = c.copy_binary();
+    c.ok(&["--workspace", "second", "init"]);
+    fs::create_dir(c.home().join("bus/unrelated")).unwrap();
+    let res = c.copied(&exe, &["uninstall", "--purge"]);
+    assert!(res.status.success(), "{res:?}");
+    assert!(!dir.exists() && !exe.exists() && !c.home().join("bus/second").exists());
+    assert!(c.home().join("bus/unrelated").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_refuses_link_before_any_change() {
+    let c = Client::new();
+    let exe = c.copy_binary();
+    assert!(c.copied(&exe, &["connect", "codex"]).status.success());
+    let file = c.home().join(".codex/config.toml");
+    let before = fs::read(&file).unwrap();
+    std::os::unix::fs::symlink(&file, c.home().join(".claude.json")).unwrap();
+    for args in [["uninstall", "--purge"], ["uninstall", "--dry-run"]] {
+        let res = c.copied(&exe, &args);
+        assert!(!res.status.success() && String::from_utf8_lossy(&res.stderr).contains("symlink"));
+        assert!(exe.exists() && c.home().join("bus/local/T0.key").exists());
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+}
+
+#[test]
+fn thread_lifecycle_and_display_lookup() {
+    let c = Client::new();
+    c.ok(&["init"]);
+    let operator = &c.json(&["peers"])[0];
+    assert_eq!(operator["room"], "local:system:operator");
+    assert_eq!(operator["room_label"], "operator");
+    assert_eq!(
+        c.json(&["connect", "codex"])["room"],
+        "local:shared:general"
+    );
+    let cfg = c.home().join(".codex/config.toml");
+    let before = fs::read(&cfg).unwrap();
+    let out = c
+        .cmd()
+        .env("CODEX_THREAD_ID", "never-export")
+        .args(["--json", "thread", "register", "--label", "reviewer"])
+        .output()
+        .unwrap();
+    let info: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["cli_name"], "codex");
+    assert_eq!(info["peer_id"], "T2");
+    assert_eq!(info["label"], "reviewer");
+    assert_eq!(info["room"], "local:shared:general");
+    assert!(
+        info["mcp_command"]
+            .as_str()
+            .unwrap()
+            .contains("--as-peer=T2")
+    );
+    assert!(!info.to_string().contains("never-export"));
+    assert_eq!(fs::read(&cfg).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(c.home().join("bus/local/current")).unwrap(),
+        "T1"
+    );
+    c.ok(&["dm", "reviewer", "private review"]);
+    let group = c.json(&["group", "create", "Review", "--with", "reviewer"]);
+    c.ok(&["thread", "register", "--label", "late"]);
+    c.ok(&["group", "add", group["channel"].as_str().unwrap(), "late"]);
+    c.ok(&["thread", "register", "--label", "reviewer"]);
+    for (label, reason) in [("reviewer", "Ambiguous"), ("missing", "No matching")] {
+        let out = c.cmd().args(["dm", label, "blocked"]).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && error.contains(reason)
+                && error.contains("T2")
+                && error.contains("T4"),
+            "{error}"
+        );
+    }
+    c.fails(&["--as-peer", "T0", "thread", "leave"]);
+    c.ok(&["--as-peer", "T2", "thread", "leave"]);
+    c.fails(&["--as-peer", "T2", "channels"]);
+    c.fails(&["--as-peer", "T2", "peers"]);
+    c.fails(&["--as-peer", "T2", "dm", "T1", "blocked"]);
+    assert!(c.ok(&["channels"]).contains("Review"));
+    c.ok(&["dm", "reviewer", "now unique"]);
+    c.ok(&["thread", "leave"]);
+    c.fails(&["--as-peer", "T1", "channels"]);
+    assert_eq!(c.json(&["doctor"])["healthy"], true);
+    assert_eq!(c.json(&["thread", "register"])["peer_id"], "T5");
+}
+
+#[test]
+fn demo_verifies_channels_and_approved_outcome() {
+    let c = Client::new();
+    let demo = c.json(&["demo"]);
+    let v = &demo["channels"];
+    assert_eq!(v["cross_channel"], "FlowDenied");
+    assert_eq!(v["outside"], "denied");
+    assert_ne!(v["dm"], v["group"]);
+    assert_eq!(v["outcome"], "API moved from v2 to v3");
+    assert!(v["approval_seq"].as_u64().unwrap() < v["reuse_seq"].as_u64().unwrap());
+    assert!(
+        fs::read_dir(c.home().join("bus/local"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn nonlocal_hubs_choose_free_ports_and_uninstall_stops_both() {
+    let c = Client::new();
+    let exe = c.copy_binary();
+    struct Stop<'a>(&'a Client);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            for ws in ["one", "two"] {
+                let _ = self.0.cmd().args(["--workspace", ws, "stop"]).output();
+            }
+        }
+    }
+    let _stop = Stop(&c);
+    let mut ports = std::collections::BTreeSet::new();
+    for ws in ["one", "two"] {
+        let v = c.json(&["--workspace", ws, "start"]);
+        let dashboard = v["dashboard"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        for host in [dashboard, v["address"].as_str().unwrap()] {
+            let addr = host.parse::<std::net::SocketAddr>().unwrap();
+            assert!(addr.ip().is_loopback() && addr.port() != 0 && ports.insert(addr.port()));
+        }
+    }
+    let dry = c.copied(&exe, &["uninstall", "--dry-run"]);
+    assert_eq!(
+        String::from_utf8_lossy(&dry.stdout)
+            .matches("Stop hub")
+            .count(),
+        2
+    );
+    for ws in ["one", "two"] {
+        assert!(c.home().join("bus").join(ws).join("pid").exists());
+    }
+    let result = c.copied(&exe, &["uninstall"]);
+    assert!(result.status.success(), "{result:?}");
+    for ws in ["one", "two"] {
+        assert!(!c.home().join("bus").join(ws).join("pid").exists());
+    }
+}
+
+#[test]
+fn uninstall_requests_authenticated_shutdown_only_after_preview() {
+    let c = Client::new();
+    let exe = c.copy_binary();
+    c.ok(&["init"]);
+    let dir = c.home().join("bus/local");
+    let lock = fs::File::create(dir.join("daemon.lock")).unwrap();
+    lock.lock().unwrap();
+    fs::write(dir.join("pid"), "12345").unwrap();
+    fs::write(dir.join("run.key"), "private-test-key").unwrap();
+    let preview = c.copied(&exe, &["--json", "uninstall", "--dry-run"]);
+    assert!(preview.status.success());
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(text.contains("Stop hub") && !text.contains("private-test-key"));
+    assert!(!dir.join("stop.request").exists());
+    let request = dir.join("stop.request");
+    let worker = std::thread::spawn(move || {
+        for _ in 0..500 {
+            if let Ok(value) = fs::read_to_string(&request) {
+                assert_eq!(value, "12345 private-test-key");
+                drop(lock);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("no stop request")
+    });
+    let result = c.copied(&exe, &["uninstall"]);
+    worker.join().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(!dir.join("pid").exists() && !exe.exists());
 }

@@ -43,6 +43,7 @@ pub async fn run(h: &Home) -> Result<()> {
         (&a, "Checkout API", "codex"),
         (&a, "Checkout API", "claude"),
         (&d, "Billing (private)", "gemini"),
+        (&d, "Billing (private)", "shell"),
     ] {
         demo.register(
             room.clone(),
@@ -113,6 +114,16 @@ pub async fn run(h: &Home) -> Result<()> {
         output::demo_resolution(&resolution);
         pause()?;
     }
+    let channels = walkthrough(&mut db, &root)?;
+    if !h.json {
+        println!(
+            "Exclusive DM   T1 and T2, T3 denied
+API group      T1, T2 and T3, T4 denied
+FlowDenied     Private discussion blocked from reaching T4
+Approved       T4 received only the outcome: API moved from v2 to v3"
+        );
+        pause()?;
+    }
     let q = Quorum::open(&demo.dir, 3, None).await?;
     let (old, e) = owner(&q).await?;
     q.append(old, e, serde_json::to_vec(&resolved)?).await?;
@@ -134,10 +145,66 @@ pub async fn run(h: &Home) -> Result<()> {
     if h.json {
         println!(
             "{}",
-            json!({"rooms":rooms,"resolution":resolution,"failover":failover})
+            json!({"channels":channels,"rooms":rooms,"resolution":resolution,"failover":failover})
         );
     } else {
         output::demo_failover(&failover);
     }
     Ok(())
+}
+
+fn walkthrough(db: &mut Store, admin: &CommitAuthority) -> Result<Value> {
+    let actor = CommitAuthority {
+        peer_id: PeerId::new("T1")?,
+        ..admin.clone()
+    };
+    let second = PeerId::new("T2")?;
+    let third = PeerId::new("T3")?;
+    let outside = PeerId::new("T4")?;
+    let pair = db.ensure_dm(&actor, &second)?;
+    let group = db.create_group(&actor, "API migration", &[second, third.clone()])?;
+    let destination = db.ensure_dm(&actor, &outside)?;
+    let fact = |key: &str, text: &str| FactMutation::new(key, json!(text), Some(0));
+    db.publish_channel(&actor, &pair, fact("review", "Private review")?, None)?;
+    if !matches!(db.snapshot(&third, &pair), Err(Error::Denied))
+        || !matches!(db.snapshot(&outside, &group), Err(Error::Denied))
+    {
+        return Err("channel isolation check failed".into());
+    }
+    let finding = db.publish_channel(
+        &actor,
+        &group,
+        fact("api", "API moved from v2 to v3")?,
+        None,
+    )?;
+    db.events_after(&actor.peer_id, &group, 0, 10)?;
+    if !matches!(
+        db.publish_channel(
+            &actor,
+            &destination,
+            fact("chat", "private discussion")?,
+            None
+        ),
+        Err(Error::FlowDenied { .. })
+    ) {
+        return Err("expected FlowDenied".into());
+    }
+    let approval = db.mark_shareable(
+        &actor,
+        &group,
+        &finding.fact_key,
+        finding.version,
+        &destination,
+    )?;
+    let reused = db.reuse_outcome(&actor, approval, &destination)?;
+    let page = db.events_after(&outside, &destination, 0, 10)?;
+    if page.events.len() != 1
+        || page.events[0].seq != reused.seq
+        || page.events[0].payload["data"]["outcome"]["value"] != "API moved from v2 to v3"
+    {
+        return Err("outcome verification failed".into());
+    }
+    Ok(
+        json!({"dm":pair.canonical(),"group":group.canonical(),"outside":"denied","cross_channel":"FlowDenied","approval_seq":approval,"reuse_seq":reused.seq,"outcome":"API moved from v2 to v3"}),
+    )
 }

@@ -444,3 +444,34 @@ fn pending_dispatch_rechecks_original_session_after_restart() {
         DeliveryState::IntentLogged
     );
 }
+
+#[test]
+fn legacy_operator_label_and_retirement_preserve_chain() {
+    let (dir, mut db, root) = fixture();
+    let member = join(&mut db, &root, "T1", "A:a");
+    let other = join(&mut db, &root, "T2", "A:a");
+    let dm = db.ensure_dm(&member, &other.peer_id).unwrap();
+    submit(&mut db, &root, &message()).unwrap();
+    let head = db.verify_chain().unwrap();
+    assert_eq!(
+        db.operator_view(&root, 0).unwrap()["peers"][0]["room_label"],
+        "operator (legacy)"
+    );
+    assert!(matches!(db.retire_member(&root), Err(Error::Denied)));
+    assert!(matches!(db.active_labels(&member), Err(Error::Denied)));
+    let mut stale = member.clone();
+    stale.coordinator_epoch += 1;
+    assert!(matches!(db.retire_member(&stale), Err(Error::StaleEpoch)));
+    assert!(db.snapshot(&member.peer_id, &dm).is_ok());
+    db.retire_member(&member).unwrap();
+    drop(db);
+    let mut db = reopen(&dir);
+    assert!(matches!(
+        db.snapshot(&member.peer_id, &dm),
+        Err(Error::Denied)
+    ));
+    assert!(db.snapshot(&other.peer_id, &dm).is_ok());
+    assert_eq!(db.verify_chain().unwrap().hash, head.hash);
+    let events = db.events_after(&root.peer_id, &room(), 0, 10).unwrap();
+    assert_eq!(events.events[0].room_id.canonical(), "local:A:a");
+}
