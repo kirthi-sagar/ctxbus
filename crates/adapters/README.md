@@ -3,10 +3,10 @@
 The CLI launches this adapter library for local and joined terminals. The [agent skill](skills/ctxbus/SKILL.md) describes the
 tool protocol for an enrolled coding CLI.
 
-## MCP over stdio in v0.3.1
+## MCP over stdio
 
 Run `ctxbus mcp` under the enrolled client. Both local and joined sessions
-advertise the same ten tools. The server name is `ctxbus` and its version
+advertise the same thirteen tools. The server name is `ctxbus` and its version
 comes from the workspace package version. Stdout carries JSON-RPC only.
 
 - [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
@@ -23,6 +23,9 @@ Tool errors use a bounded message without internal diagnostics.
 
 | Tool | Success fields |
 |---|---|
+| ctxbus_channels | channels array with channel, kind, label, member_count and unread_count |
+| ctxbus_dm_open | channel for the caller and peer_id |
+| ctxbus_group_create | new channel for the caller and members, named by label |
 | ctxbus_send | message_id, correlation_id, event_id, seq, duplicate |
 | ctxbus_publish | Fact record including room_id, fact_key, version and conflict_set |
 | ctxbus_poll | through_seq, confidence, entries |
@@ -47,6 +50,23 @@ intentionally deferred. The [Agent Skills](https://agentskills.io/specification)
 file is installed locally by `ctxbus connect`. It grants no tool approvals.
 Review and back up any older installed skill before replacing it. The
 authenticated hub transport is separate from the MCP stdio interface.
+
+## Channels and outcomes
+
+Pass an optional canonical `channel` to send, poll, snapshot, publish, conflicts,
+resolve, ack and changelog. Omission preserves home-room behavior and the
+existing send destination syntax. Supply either `channel` or `to_room` on send.
+Opening a DM returns the same pair each time. Creating a group always creates
+a new channel. On `isError` with `structuredContent.error.code` equal to
+`FlowDenied`, stop. Changing channels does not clear session read history.
+
+Only a trusted host can call `Store::mark_shareable(auth, source, key, version, target)`.
+Review the entire fact first. The operation audits the approval in the source
+and returns its sequence. A participant can then use
+`Store::reuse_outcome(auth, approval_seq, target)` through the host.
+The destination receives the scrubbed key/value finding, version, author,
+source sequence and approval event ID via poll. Changed versions require
+fresh approval. External data cannot be approved. MCP exposes no override.
 
 ## Session ownership
 
@@ -74,7 +94,8 @@ the ordered inbox. The batch wrapper does not change terminal settings.
 
 ## Context and recall
 
-Create one `context::Compiler` per session. Pass a validated active envelope
+Create one `context::Compiler` per enrolled peer and session. The active
+envelope’s destination selects a channel-specific checkpoint and scratchpad. Pass a validated active envelope
 and a monotonic instant to `turn`. Call `open_call` and `close_call` around
 tools. No new context is emitted while any call remains open. Use
 `clear_scratch` after a task. Supply the client's token counter via

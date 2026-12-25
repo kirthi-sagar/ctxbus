@@ -153,3 +153,56 @@ async fn cached_prefix_does_not_bypass_revocation() {
     .unwrap();
     assert!(c.turn(&a, now).await.is_err());
 }
+
+#[tokio::test]
+async fn dm_checkpoints_deltas_scratch_and_conflicts_are_isolated() {
+    let (_d, mut db, a, id) = setup();
+    conflict(&mut db, &a);
+    let x = db.ensure_dm(&a, &PeerId::new("T1").unwrap()).unwrap();
+    let y = db.ensure_dm(&a, &PeerId::new("T2").unwrap()).unwrap();
+    db.publish_channel(&a, &x, fact("same", "alpha", 0), None)
+        .unwrap();
+    db.publish_channel(&a, &y, fact("same", "bravo", 0), None)
+        .unwrap();
+    let w = ctxbus_coordinator::Writer::start(db, a.peer_id).unwrap();
+    let t = ctxbus_adapters::Terminal::attach(w.clone(), id)
+        .await
+        .unwrap();
+    let mut c = Compiler::new(t.clone(), "policy", 100000);
+    let now = Instant::now();
+    let mut active = message();
+    assert!(!c.turn(&active, now).await.unwrap().conflicts.is_empty());
+    active.to_room = x.clone();
+    let first = c.turn(&active, now).await.unwrap();
+    assert!(first.checkpoint.contains("alpha") && first.conflicts.is_empty());
+    c.open_call("private-call".into(), json!("alpha")).unwrap();
+    active.to_room = y.clone();
+    assert!(matches!(c.turn(&active, now).await, Err(Failure::OpenCall)));
+    c.close_call("private-call", json!("alpha result")).unwrap();
+    let y2 = y.clone();
+    w.execute(Priority::P2, move |db, a| {
+        let b = ctxbus_core::store::CommitAuthority {
+            peer_id: PeerId::new("T2")?,
+            ..a.clone()
+        };
+        db.publish_channel(&b, &y2, fact("change", "bravo-only", 0), None)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let second = c.turn(&active, now).await.unwrap();
+    assert!(second.header.contains(&y.canonical()) && second.checkpoint.contains("bravo-only"));
+    assert!(!second.prompt().contains("alpha") && second.conflicts.is_empty());
+    active.to_room = x;
+    let again = c.turn(&active, now).await.unwrap();
+    assert_eq!(first.checkpoint, again.checkpoint);
+    assert!(again.local.contains("alpha result") && !again.prompt().contains("bravo"));
+    assert!(
+        !Compiler::new(t, "policy", 100000)
+            .turn(&active, now)
+            .await
+            .unwrap()
+            .local
+            .contains("alpha result")
+    );
+}

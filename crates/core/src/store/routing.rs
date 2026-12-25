@@ -12,7 +12,17 @@ fn allows(
     tier: AccessTier,
     subscribe: bool,
 ) -> Result<bool> {
-    for room in [&p.room, source] {
+    allows_in(db, p, &p.room, source, tier, subscribe)
+}
+fn allows_in(
+    db: &Connection,
+    p: &Principal,
+    receiver: &RoomId,
+    source: &RoomId,
+    tier: AccessTier,
+    subscribe: bool,
+) -> Result<bool> {
+    for room in [receiver, source] {
         let acl = match policy(db, p, room) {
             Ok(a) => a,
             Err(Error::Denied) => return Ok(false),
@@ -32,19 +42,19 @@ fn receiver_can_read(
     tier: AccessTier,
 ) -> Result<bool> {
     let mut stmt = db.prepare(
-        "SELECT peer_id
-            FROM peers
-            WHERE workspace_id=?1
-            AND room_id=?2
-            AND revoked_at_ms IS NULL",
+        "SELECT a.peer_id FROM room_acl a JOIN peers p USING(workspace_id,peer_id)
+         JOIN rooms r ON r.workspace_id=a.workspace_id AND r.room_id=a.room_id
+         WHERE a.workspace_id=?1 AND a.room_id=?2 AND a.revoked_at_ms IS NULL
+           AND p.revoked_at_ms IS NULL AND (r.channel_kind!='topic' OR p.room_id=a.room_id)",
     )?;
     for id in stmt.query_map(
         params![target.workspace().as_str(), target.canonical()],
         |r| r.get::<_, String>(0),
     )? {
-        if allows(
+        if allows_in(
             db,
             &principal(db, &PeerId::new(&id?)?)?,
+            target,
             source,
             tier,
             false,
@@ -298,8 +308,30 @@ impl Store {
         key: &FactKey,
         seen_seq: Seq,
     ) -> Result<()> {
+        let room = principal(&self.db, &auth.peer_id)?.room;
+        self.receipt_in(auth, &room, source, key, seen_seq)
+    }
+    pub(super) fn receipt_in(
+        &mut self,
+        auth: &CommitAuthority,
+        receiver: &RoomId,
+        source: &RoomId,
+        key: &FactKey,
+        seen_seq: Seq,
+    ) -> Result<()> {
         let peer = principal(&self.db, &auth.peer_id)?;
-        if peer.room == *source || !allows(&self.db, &peer, source, AccessTier::Restricted, false)?
+        if !peer.room.same_workspace(receiver) {
+            return Err(Error::Denied);
+        }
+        if receiver == source
+            || !allows_in(
+                &self.db,
+                &peer,
+                receiver,
+                source,
+                AccessTier::Restricted,
+                false,
+            )?
         {
             return Err(Error::Denied);
         }
@@ -309,7 +341,9 @@ impl Store {
             None
         };
         self.write(auth, |tx, p| {
-            if seen_seq <= channels::joined(tx, &auth.peer_id, source)? {
+            if seen_seq <= channels::joined(tx, &auth.peer_id, receiver)?
+                || seen_seq <= channels::joined(tx, &auth.peer_id, source)?
+            {
                 return Err(Error::Denied);
             }
             let current = blackboard::load(tx, source, key)?.ok_or(Error::Missing)?;
@@ -338,9 +372,10 @@ impl Store {
             if previous.fact_key != *key
                 || previous.room_id != *source
                 || previous.updated_by_seq != seen_seq
-                || !allows(
+                || !allows_in(
                     tx,
                     p,
+                    receiver,
                     source,
                     previous.visibility_tier.min(current.visibility_tier),
                     false,
@@ -360,7 +395,7 @@ impl Store {
                     source.workspace().as_str(),
                     source.canonical(),
                     key.as_str(),
-                    p.room.canonical(),
+                    receiver.canonical(),
                     previous.version,
                     json(&previous.value_json)?,
                     seen_seq,
@@ -382,7 +417,7 @@ impl Store {
                     source.workspace().as_str(),
                     source.canonical(),
                     key.as_str(),
-                    p.room.canonical(),
+                    receiver.canonical(),
                     previous.version
                 ],
             )?;
@@ -392,14 +427,27 @@ impl Store {
                 } else {
                     EventKind::FactUpsert
                 };
-                coalesce(tx, auth, Some(&previous), &current, &p.room, RECEIPT, kind)?;
+                coalesce(tx, auth, Some(&previous), &current, receiver, RECEIPT, kind)?;
             }
             Ok(())
         })
     }
     pub fn pending_changelogs(&self, id: &PeerId, now: i64) -> Result<Vec<ChangelogEntry>> {
+        let room = principal(&self.db, id)?.room;
+        self.pending_in(id, &room, now)
+    }
+    pub(super) fn pending_in(
+        &self,
+        id: &PeerId,
+        receiver: &RoomId,
+        now: i64,
+    ) -> Result<Vec<ChangelogEntry>> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let p = principal(&tx, id)?;
+        if !policy(&tx, &p, receiver)?.capabilities.read {
+            return Err(Error::Denied);
+        }
+        let receiver_floor = channels::joined(&tx, id, receiver)?;
         let mut stmt = tx.prepare(
             "SELECT *
             FROM pending_changelogs
@@ -409,8 +457,8 @@ impl Store {
             ORDER BY last_seq, fact_key",
         )?;
         let mut rows = stmt.query(params![
-            p.room.workspace().as_str(),
-            p.room.canonical(),
+            receiver.workspace().as_str(),
+            receiver.canonical(),
             now
         ])?;
         let mut result = Vec::new();
@@ -426,15 +474,15 @@ impl Store {
             let tier = fact
                 .visibility_tier
                 .min(r.get::<_, u8>("visibility_tier")?.try_into()?);
-            if !allows(&tx, &p, &source, tier, false)? {
+            if !allows_in(&tx, &p, receiver, &source, tier, false)? {
                 continue;
             }
             if r.get::<_, u8>("target_sources")? == TOPIC
-                && !subscriptions(&tx, &fact, tier)?.contains(&p.room)
+                && !subscriptions(&tx, &fact, tier)?.contains(receiver)
             {
                 continue;
             }
-            let floor = channels::joined(&tx, id, &source)?;
+            let floor = receiver_floor.max(channels::joined(&tx, id, &source)?);
             let first: Seq = r.get("first_seq")?;
             if first <= floor {
                 continue;
@@ -463,7 +511,7 @@ impl Store {
                 new_value: parse("new_value")?,
                 seq: r.get("last_seq")?,
                 reason,
-                targets: BTreeSet::from([p.room.clone()]),
+                targets: BTreeSet::from([receiver.clone()]),
                 intermediate_change_count: r.get("intermediate_change_count")?,
                 from_version: r.get("from_version")?,
                 to_version: r.get("to_version")?,

@@ -120,7 +120,13 @@ ctxbus watch --once
 ctxbus send --to shared:general --intent review "Please review the changes"
 ```
 
-Joined peers use the authenticated hub for all ten MCP tools, sends, peer lists, changes, conflict inspection and CAS resolution, watch and status. Remote watch prints a room snapshot and recent history, then streams new events until Ctrl-C. The remote status and peer views omit operator diagnostics. Direct room views are limited to the enrolled room. Sends, subscriptions and receipts require the corresponding permissions. Use `--workspace NAME` throughout for a non-default workspace. Remote enrollment does not create a replica.
+Joined peers use the authenticated hub for all thirteen MCP tools, sends, peer lists, changes, conflict inspection and CAS resolution, watch and status. Remote watch prints a room snapshot and recent history, then streams new events until Ctrl-C. The remote status and peer views omit operator diagnostics. MCP room tools default to the enrolled room. Sends, subscriptions and receipts require the corresponding permissions. Use `--workspace NAME` throughout for a non-default workspace. Remote enrollment does not create a replica.
+
+### Private channels and shared decisions
+
+Use `ctxbus_channels` to see your memberships. Open a pair with `ctxbus_dm_open` and `{"peer_id":"T1"}`, or create a separate group with `ctxbus_group_create` and `{"label":"API migration","members":["T1","T2"]}`. Pass the returned `channel` to `ctxbus_snapshot`, `ctxbus_poll` and subsequent calls. Keep a cursor per channel.
+
+Reading a private discussion can block a later write to a wider audience. On `FlowDenied`, stop the transfer. A trusted host can explicitly approve a specific fact version for one destination using the [core sharing API](crates/adapters/README.md#channels-and-outcomes). Recipients can poll for the approved finding, such as “API moved from v2 to v3”. They gain no access to the discussion.
 
 The six workspace members provide the core store, [transport](crates/transport/README.md), [coordinator](crates/coordinator/README.md), [adapters](crates/adapters/README.md), console and one executable.
 

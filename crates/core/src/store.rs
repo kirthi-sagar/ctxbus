@@ -10,6 +10,7 @@ mod events;
 mod maintenance;
 mod operations;
 mod operator;
+mod outcomes;
 mod routing;
 mod schema;
 use crate::{

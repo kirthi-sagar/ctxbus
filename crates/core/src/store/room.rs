@@ -12,6 +12,13 @@ pub enum RoomRequest {
         request: Box<RoomRequest>,
     },
     Channels,
+    OpenDm {
+        peer: PeerId,
+    },
+    CreateGroup {
+        label: String,
+        members: Vec<PeerId>,
+    },
     Status {
         state: Option<String>,
     },
@@ -75,7 +82,8 @@ impl Store {
                     | Events { .. }
                     | Publish { .. }
                     | Resolve { .. }
-                    | Ack { receipt: None, .. }
+                    | Ack { .. }
+                    | Changes
                     | Status { state: None }
             )
         {
@@ -84,6 +92,13 @@ impl Store {
         Ok(match request {
             InChannel { .. } => return Err(Error::Invalid("nested channel request")),
             Channels => object!(self.list_channels(id)?),
+            OpenDm { peer } => object!({"channel":self.ensure_dm(a,&peer)?.canonical()}),
+            CreateGroup { label, members } => {
+                if !members.iter().any(|m| m != id) {
+                    return Err(Error::Invalid("group members"));
+                }
+                object!({"channel":self.create_group(a,&label,&members)?.canonical()})
+            }
             Status { state } => {
                 if let Some(s) = state {
                     self.peer_signal(a, &s)?;
@@ -143,7 +158,7 @@ impl Store {
                 let page = self.events_after(id, room, after, limit.min(512))?;
                 object!({"through_seq":page.through_seq,"events":page.events})
             }
-            Changes => object!(self.pending_changelogs(id, a.now_ms)?),
+            Changes => object!(self.pending_in(id, room, a.now_ms)?),
             Publish {
                 key,
                 value,
@@ -175,7 +190,7 @@ impl Store {
                 object!(self.resolve_conflict(a, room, &key, &expected, Resolution::Keep(keep))?)
             }
             Ack { seq, receipt } => Value::Bool(if let Some((source, key)) = receipt {
-                self.record_receipt(a, &source, &key, seq)?;
+                self.receipt_in(a, room, &source, &key, seq)?;
                 true
             } else {
                 self.advance_cursor(a, room, seq)?

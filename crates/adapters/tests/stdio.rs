@@ -32,7 +32,7 @@ async fn main() {
     for inline in [false, true] {
         exercise(inline).await;
     }
-    eprintln!("test live_stdio_all_ten_tools ... ok");
+    eprintln!("test live_stdio_all_thirteen_tools ... ok");
 }
 
 async fn exercise(inline: bool) {
@@ -71,7 +71,7 @@ async fn exercise(inline: bool) {
     }
     let list = c.request("tools/list", json!({})).await;
     let tools = list["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 13);
     for t in tools {
         let name = t["name"].as_str().unwrap().strip_prefix("ctxbus_").unwrap();
         assert!(t["title"].as_str().is_some_and(|s| !s.trim().is_empty()));
@@ -80,15 +80,34 @@ async fn exercise(inline: bool) {
             hints["readOnlyHint"],
             matches!(
                 name,
-                "poll" | "snapshot" | "peers" | "changelog" | "conflicts"
+                "poll" | "snapshot" | "peers" | "changelog" | "conflicts" | "channels"
             )
         );
         assert_eq!(
             hints["destructiveHint"],
             matches!(name, "publish" | "resolve" | "ack")
         );
-        assert_eq!(hints["idempotentHint"], name != "send");
+        assert_eq!(
+            hints["idempotentHint"],
+            !matches!(name, "send" | "group_create")
+        );
         assert_eq!(hints["openWorldHint"], false);
+        if matches!(
+            name,
+            "poll"
+                | "send"
+                | "snapshot"
+                | "publish"
+                | "conflicts"
+                | "resolve"
+                | "ack"
+                | "changelog"
+        ) {
+            assert!(
+                t["inputSchema"]["properties"]["channel"].is_object(),
+                "{name}"
+            );
+        }
         let schema = &t["outputSchema"];
         assert_eq!(schema["type"], "object");
         assert!(schema["properties"].is_object());
@@ -199,6 +218,82 @@ async fn exercise(inline: bool) {
         c.tool("snapshot", json!({})).await["seq"],
         snapshot["seq"].as_u64().unwrap() + 1
     );
+    let dm = c.tool("dm_open", json!({"peer_id":"T1"})).await;
+    assert_eq!(dm, c.tool("dm_open", json!({"peer_id":"T1"})).await);
+    let dm = &dm["channel"];
+    assert!(dm.as_str().unwrap().starts_with("local:dm:"));
+    let group = c
+        .tool(
+            "group_create",
+            json!({"label":"Checkout","members":["T1","T2"]}),
+        )
+        .await;
+    let group = &group["channel"];
+    assert!(group.as_str().unwrap().starts_with("local:grp:"));
+    let listed = c.tool("channels", json!({})).await;
+    let channels = listed["channels"].as_array().unwrap();
+    assert!(channels.iter().any(|r| r["channel"] == *group
+        && r["kind"] == "group"
+        && r["label"] == "Checkout"
+        && r["member_count"] == 3
+        && r["unread_count"] == 0));
+    assert!(
+        channels
+            .iter()
+            .any(|r| r["channel"] == *dm && r["kind"] == "dm" && r["member_count"] == 2)
+    );
+    c.tool(
+        "publish",
+        json!({"channel":group,"key":"group","value":"decision","expected_version":0}),
+    )
+    .await;
+    c.tool("send", json!({"channel":dm,"text":"private plan"}))
+        .await;
+    c.tool(
+        "publish",
+        json!({"channel":dm,"key":"api","value":"private version","expected_version":0}),
+    )
+    .await;
+    let page = c.tool("poll", json!({"channel":dm})).await;
+    assert_eq!(page["entries"].as_array().unwrap().len(), 2);
+    assert!(!page.to_string().contains("decision"));
+    let snap = c.tool("snapshot", json!({"channel":dm})).await;
+    assert_eq!(snap["facts"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["facts"][0]["value_json"], "private version");
+    assert_eq!(
+        c.tool("conflicts", json!({"channel":dm})).await["facts"],
+        json!([])
+    );
+    assert_eq!(
+        c.tool("changelog", json!({"channel":dm})).await["changes"],
+        json!([])
+    );
+    assert_eq!(
+        c.tool("ack", json!({"channel":dm,"seq":page["through_seq"]}))
+            .await["acknowledged"],
+        true
+    );
+    for (name, args) in [
+        ("send", json!({"channel":group,"text":"private plan"})),
+        (
+            "publish",
+            json!({"channel":group,"value":"private version","key":"leak","expected_version":0}),
+        ),
+    ] {
+        let error = c
+            .request(
+                "tools/call",
+                json!({"name":format!("ctxbus_{name}"),"arguments":args}),
+            )
+            .await;
+        assert_eq!(error["isError"], true, "{error}");
+        assert_eq!(
+            error["structuredContent"]["error"]["code"], "FlowDenied",
+            "{error}"
+        );
+        assert!(!error.to_string().contains("private"));
+        assert!(!error.to_string().contains(dm.as_str().unwrap()));
+    }
     drop(c);
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())

@@ -706,6 +706,14 @@ impl Store {
         })
     }
     pub fn snapshot(&mut self, id: &PeerId, room: &RoomId) -> Result<Arc<RoomSnapshot>> {
+        Ok(self.snapshot_with_policy(id, room)?.0)
+    }
+    /// Return the caller's ACL revision in the same transaction as the projection.
+    pub fn snapshot_with_policy(
+        &mut self,
+        id: &PeerId,
+        room: &RoomId,
+    ) -> Result<(Arc<RoomSnapshot>, u64)> {
         let version: i64 = self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         if self.data_version != version {
             self.snapshots.clear();
@@ -722,7 +730,9 @@ impl Store {
             |r| r.get(0),
         )?;
         // Never reuse an earlier member's projection across a history boundary.
-        let floor = channels::joined(&tx, id, room)?;
+        let (floor,revision):(Seq,u64)=tx.query_row(
+            "SELECT joined_seq,policy_version FROM room_acl WHERE workspace_id=?1 AND room_id=?2 AND peer_id=?3 AND revoked_at_ms IS NULL",
+            params![room.workspace().as_str(),room.canonical(),id.as_str()],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let key = (room.clone(), acl.tier, floor);
         let prior = self.snapshots.get(&key);
         if let Some(snap) = prior
@@ -730,7 +740,7 @@ impl Store {
         {
             let snap = snap.clone();
             self.record_snapshot(tx, id, &snap)?;
-            return Ok(snap);
+            return Ok((snap, revision));
         }
         let mut facts = prior.map(|s| s.facts.clone()).unwrap_or_default();
         let since = prior.map_or(floor, |s| s.seq);
@@ -764,7 +774,7 @@ impl Store {
         });
         self.record_snapshot(tx, id, &snap)?;
         self.snapshots.insert(key, snap.clone());
-        Ok(snap)
+        Ok((snap, revision))
     }
 
     fn record_snapshot(&self, tx: Transaction<'_>, id: &PeerId, snap: &RoomSnapshot) -> Result<()> {

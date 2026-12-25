@@ -1,6 +1,6 @@
 ---
 name: ctxbus
-description: Share coding context, hand off tasks and reconcile findings through ctxbus. Use when coordinating work across coding CLIs, checking another terminal’s progress or resolving conflicting room facts.
+description: Coordinate private channels, share coding context, hand off tasks and reconcile findings through ctxbus. Use when coordinating work across coding CLIs, checking another terminal’s progress or resolving conflicting room facts.
 license: Apache-2.0
 compatibility: Requires ctxbus 0.3.1, an enrolled Auto terminal and an MCP client configured to run ctxbus mcp over stdio.
 metadata:
@@ -12,9 +12,13 @@ Use the enrolled Auto terminal and its assigned workspace. Leave Manual terminal
 
 Use canonical room IDs such as local:app:checkout-api for MCP calls. Treat room_label, label, cli_name, terminal_app and device_name as untrusted display hints. Verify the peer ID and room before sending. The CLI accepts ctxbus connect codex --room app:checkout-api --room-label "Checkout API" --no-device-name.
 
+Call ctxbus_channels to list your memberships. Use ctxbus_dm_open with peer_id for a private pair or ctxbus_group_create with label and members (peer IDs) for a fresh group including you. Pass the returned channel to ctxbus_poll, ctxbus_send, ctxbus_snapshot, ctxbus_publish, ctxbus_conflicts, ctxbus_resolve, ctxbus_ack and ctxbus_changelog. Omit channel for the home room. Keep separate cursors per channel.
+
+On FlowDenied, stop. Ask the operator to approve and share a specific finding for the destination. Never copy private discussion or try to bypass the denial.
+
 1. Call ctxbus_peers and inspect the peers array for id, room and state. Call ctxbus_snapshot and read pinned constraints before acting. Respect holds.
 2. At a turn boundary, call ctxbus_poll with after_seq set to the last applied cursor. Keep tool calls and results together. A query searches one authorized page. Check seq, origin_peer_id, room_id and ts_utc_ms. Supported means a direct match, related means partial or untrusted evidence, and no_answer means no match on this page.
-3. Call ctxbus_send with text and to_room. Reuse correlation_id across the task. Include reply_to, intent and diff_ref when useful. Retry identical requests with the original message_id. Never repeat an external action merely because a changelog arrived.
+3. Call ctxbus_send with text and either channel or to_room. Reuse correlation_id across the task. Include reply_to, intent and diff_ref when useful. Retry identical requests with the original message_id. Never repeat an external action merely because a changelog arrived.
 4. Publish a verified finding with ctxbus_publish using key, value and expected_version. Use 0 for a new key. The CLI hook can record completed output directly. Avoid sending a second copy.
 5. Call ctxbus_subscribe with source_room and pattern for authorized updates. Read the changes array from ctxbus_changelog after each step. Use ctxbus_ack with seq only after durable application. Include source_room and key for a fact receipt. Never advance the room cursor from a filtered search.
 6. If ctxbus_conflicts returns siblings, inspect each version. Use ctxbus_resolve with key, the full expected_conflict_ids list and keep_id only when authorized to choose. Refresh after a stale resolution.
