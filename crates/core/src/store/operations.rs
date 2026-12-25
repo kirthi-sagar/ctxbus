@@ -63,6 +63,9 @@ pub(super) fn register(tx: &Transaction<'_>, reg: &PeerRegistration, epoch: u64)
             room.context()
         ],
     )?;
+    if channels::kind(tx, room)? != ChannelKind::Topic {
+        return Err(Error::Denied);
+    }
     let h = &reg.hardware;
     let key = canonical::hex(&reg.public_key);
     tx.execute(
@@ -90,26 +93,7 @@ pub(super) fn register(tx: &Transaction<'_>, reg: &PeerRegistration, epoch: u64)
             epoch
         ],
     )?;
-    let caps = match reg.tier {
-        AccessTier::Restricted => Capabilities::READ,
-        AccessTier::Member => Capabilities {
-            control: false,
-            ..Capabilities::FULL
-        },
-        _ => Capabilities::FULL,
-    };
-    tx.execute(
-        "INSERT INTO room_acl(workspace_id, room_id, peer_id, access_tier,
-            capabilities_json)
-        VALUES(?1,?2,?3,?4,?5)",
-        params![
-            room.workspace().as_str(),
-            room.canonical(),
-            reg.id.as_str(),
-            reg.tier as u8,
-            json(&caps)?
-        ],
-    )?;
+    channels::grant(tx, &reg.id, room, reg.tier, channels::caps(reg.tier))?;
     Ok(())
 }
 pub(super) fn rate_limit(tx: &Transaction<'_>, p: &Principal, now: i64) -> Result<()> {
@@ -492,10 +476,12 @@ impl Store {
             SecretScrubber.safe_identifier(r)?
         }
         intent.payload = SecretScrubber.scrub_json(&intent.payload)?;
+        let session = self.session;
         self.write(auth, |tx, p| {
             if !policy(tx, p, &intent.target)?.capabilities.send {
                 return Err(Error::Denied);
             }
+            session.guard(tx, auth, &intent.target, None)?;
             if let Some(id) = &intent.target_peer
                 && principal(tx, id)?.room != intent.target
             {
@@ -564,8 +550,8 @@ impl Store {
                 "INSERT INTO outbound_deliveries(delivery_id, workspace_id, target_room_id,
                     target_peer_id, idempotency_key, external_ref, coordinator_epoch,
                     fencing_token, intent_seq, delivery_state, payload_json, source_message_id,
-                    source_room_id, resource_key, origin_peer_id)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'intent_logged',?10,?11,?12,?13,?14)",
+                    source_room_id, resource_key, origin_peer_id,origin_session_id)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'intent_logged',?10,?11,?12,?13,?14,?15)",
                 params![
                     intent.id.to_string(),
                     p.room.workspace().as_str(),
@@ -580,7 +566,8 @@ impl Store {
                     intent.message_id.to_string(),
                     p.room.canonical(),
                     intent.lease.as_ref().map(|(k, _)| k.as_str()),
-                    p.peer_id.as_str()
+                    p.peer_id.as_str(),
+                    session.0.to_string()
                 ],
             )?;
             Ok(intent.id)
@@ -657,12 +644,15 @@ impl Store {
                     params![id.to_string(),auth.now_ms],|r|r.get(0)
                 )?;
                 if !current{return Err(Error::Busy)}
-                let (sender,target):(String,String)=tx.query_row(
-                    "SELECT origin_peer_id,target_room_id FROM outbound_deliveries WHERE delivery_id=?1",
-                    [id.to_string()],|r|Ok((r.get(0)?,r.get(1)?))
+                let (sender,target,session):(String,String,String)=tx.query_row(
+                    "SELECT origin_peer_id,target_room_id,origin_session_id FROM outbound_deliveries WHERE delivery_id=?1",
+                    [id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
                 )?;
                 let sender=principal(tx,&PeerId::new(&sender)?)?;
-                if !policy(tx,&sender,&target.parse()?)?.capabilities.send{return Err(Error::Denied)}
+                let target=target.parse()?;
+                if !policy(tx,&sender,&target)?.capabilities.send{return Err(Error::Denied)}
+                let origin=CommitAuthority{peer_id:sender.peer_id,..auth.clone()};
+                ChannelSession(Uuid::parse_str(&session).map_err(|_|Error::Schema)?).guard(tx,&origin,&target,None)?;
             }
             if !matches!(
                 (state, next),
@@ -759,17 +749,20 @@ impl Store {
         retroactive: Option<MessageId>,
         output: &Value,
     ) -> Result<Seq> {
+        let session = self.session;
         self.write(auth,|tx,p|{
             admin(p)?;
             let target:String=tx.query_row("SELECT target_room_id FROM inbox_messages
               WHERE message_id=?1 AND state='running' AND coordinator_epoch=?2",params![id.to_string(),auth.coordinator_epoch],|r|r.get(0)).optional()?.ok_or(Error::Busy)?;
+            let target:RoomId=target.parse()?;
+            session.guard(tx,auth,&target,None)?;
             let mut query=tx.prepare("SELECT external_ref,delivery_id FROM outbound_deliveries
               WHERE source_message_id=?1 AND delivery_state='acked' ORDER BY intent_seq")?;
             let effects=query.query_map([retroactive.unwrap_or(id).to_string()],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let kind=if cancelled||retroactive.is_some(){EventKind::Changelog}else{EventKind::Reply};
             let state=if cancelled{InboxState::Cancelled}else{InboxState::Completed};
             let body=object!({"message":id,"state":state,"related":retroactive,"completed_effects":effects,"output":SecretScrubber.scrub_json(output)?});
-            let out=append(tx,auth,p,Draft::local(&target.parse()?,kind,AccessTier::Admin,body))?;
+            let out=append(tx,auth,p,Draft::local(&target,kind,AccessTier::Admin,body))?;
             tx.execute("UPDATE inbox_messages SET state=?1,completed_seq=?2,updated_at_ms=?3 WHERE message_id=?4",params![state.as_str(),out.seq,auth.now_ms,id.to_string()])?;
             tx.execute("UPDATE resource_leases SET expires_at_ms=?1 WHERE holder_msg_id=?2 AND expires_at_ms>?1",params![auth.now_ms,id.to_string()])?;
             Ok(out.seq)

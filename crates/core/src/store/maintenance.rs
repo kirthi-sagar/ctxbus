@@ -485,6 +485,7 @@ impl Store {
                 now_ms: 0,
             },
         )?;
+        db.session = self.session;
         db.archive_dir = self.archive_dir.clone();
         Ok(StagedStore { db, _tmp: tmp })
     }

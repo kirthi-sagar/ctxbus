@@ -95,7 +95,8 @@ impl Store {
                 .count();
             notebooks.push(object!({"id":name,"room_label":label.as_deref().and_then(display_label),"seq":snap.seq,"facts":facts,"held":held(&self.db,&name)?,"room_hold":meta(&self.db,&format!("hold:{name}")).is_ok_and(|s|s=="1")}));
         }
-        let mut query = self.db.prepare(
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let mut query = tx.prepare(
             "SELECT * FROM context_events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 256",
         )?;
         let mut rows = query.query(params![after, head])?;
@@ -103,19 +104,30 @@ impl Store {
         while let Some(row) = rows.next()? {
             let e = events::decode(row)?;
             cursor = e.seq;
-            if policy(&self.db, &p, &e.room_id)
+            if policy(&tx, &p, &e.room_id)
                 .is_ok_and(|acl| acl.readable(&e.room_id, e.visibility_tier))
+                && e.seq > channels::joined(&tx, &p.peer_id, &e.room_id)?
             {
+                self.session
+                    .record(&tx, &p.peer_id, &e.room_id, e.seq, e.seq)?;
                 feed.push(object!({"seq":e.seq,"room":e.room_id.canonical(),"peer":e.origin_peer_id,"kind":e.event_kind,"data":e.payload["data"]}));
             }
         }
         drop(rows);
         drop(query);
+        self.finish_read(tx)?;
         let mut tasks = vec![];
         let mut q=self.db.prepare("SELECT message_id,target_room_id,target_peer_id,origin_peer_id,state,updated_at_ms,created_seq FROM inbox_messages WHERE state IN ('queued','running') AND (auto_reply_allowed=1 OR priority=0) ORDER BY created_seq")?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             let room: String = r.get(1)?;
+            let target: RoomId = room.parse()?;
+            if channels::kind(&self.db, &target)? != ChannelKind::Topic
+                && (!policy(&self.db, &p, &target).is_ok_and(|acl| acl.capabilities.read)
+                    || r.get::<_, Seq>(6)? <= channels::joined(&self.db, &p.peer_id, &target)?)
+            {
+                continue;
+            }
             let state: String = r.get(4)?;
             let state = if held(&self.db, &room)? {
                 "held"

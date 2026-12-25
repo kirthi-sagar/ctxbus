@@ -5,6 +5,13 @@ use crate::conflict::Resolution;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum RoomRequest {
+    /// Legacy variants retain their wire representation and use the home room.
+    InChannel {
+        #[serde(default)]
+        channel: Option<RoomId>,
+        request: Box<RoomRequest>,
+    },
+    Channels,
     Status {
         state: Option<String>,
     },
@@ -51,14 +58,48 @@ impl Store {
             return Err(Error::Denied);
         }
         let id = &p.peer_id;
-        let room = &p.room;
         use RoomRequest::*;
+        let (scope, request) = match request {
+            InChannel { channel, request } => (channel, *request),
+            other => (None, other),
+        };
+        let room = scope.as_ref().unwrap_or(&p.room);
+        if !policy(&self.db, &p, room)?.capabilities.read {
+            return Err(Error::Denied);
+        }
+        if room != &p.room
+            && !matches!(
+                request,
+                Snapshot { .. }
+                    | Recent
+                    | Events { .. }
+                    | Publish { .. }
+                    | Resolve { .. }
+                    | Ack { receipt: None, .. }
+                    | Status { state: None }
+            )
+        {
+            return Err(Error::Denied);
+        }
         Ok(match request {
+            InChannel { .. } => return Err(Error::Invalid("nested channel request")),
+            Channels => object!(self.list_channels(id)?),
             Status { state } => {
                 if let Some(s) = state {
                     self.peer_signal(a, &s)?;
                 }
-                object!({"peer_id":id,"room_label":self.own_display(id)?["room_label"],"workspace":room.workspace(),"room":room.canonical(),"epoch":a.coordinator_epoch,"seq":self.room_head(room)?,"held":operator::held(&self.db,&room.canonical())?,"archive_seq":self.archive_anchor()?.seq})
+                let label = if room == &p.room {
+                    self.own_display(id)?["room_label"].clone()
+                } else {
+                    object!(
+                        self.list_channels(id)?
+                            .into_iter()
+                            .find(|r| r.room_id == *room)
+                            .ok_or(Error::Denied)?
+                            .label
+                    )
+                };
+                object!({"peer_id":id,"room_label":label,"workspace":room.workspace(),"room":room.canonical(),"epoch":a.coordinator_epoch,"seq":self.room_head(room)?,"held":operator::held(&self.db,&room.canonical())?,"archive_seq":self.archive_anchor()?.seq})
             }
             SetDisplay(display) => {
                 self.set_display(a, display)?;
@@ -113,7 +154,14 @@ impl Store {
                 let m = FactMutation::new(&key, value, Some(version))?;
                 let meta = (intent.is_some() || diff_ref.is_some())
                     .then_some(HandoffMetadata { intent, diff_ref });
-                object!(self.publish_handoff(a, m, TaintLevel::InternalAgent, &[], meta)?)
+                object!(self.publish_in(
+                    a,
+                    room,
+                    m,
+                    TaintLevel::InternalAgent,
+                    &[],
+                    (meta, None)
+                )?)
             }
             Subscribe { source, pattern } => {
                 self.subscribe(a, &source, &pattern)?;

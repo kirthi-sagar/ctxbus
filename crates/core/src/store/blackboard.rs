@@ -92,6 +92,7 @@ fn next_edit(
     })
 }
 struct Change<'a> {
+    session: Option<ChannelSession>,
     handoff: Option<HandoffMetadata>,
     before: Option<BlackboardEntry>,
     after: BlackboardEntry,
@@ -105,6 +106,7 @@ fn save(
     change: Change<'_>,
 ) -> Result<BlackboardEntry> {
     let Change {
+        session,
         handoff,
         before,
         mut after,
@@ -162,7 +164,7 @@ fn save(
     draft.taint = after.taint_level;
     append(tx, auth, p, draft)?;
     project(tx, &after, auth.coordinator_epoch)?;
-    routing::queue(tx, auth, before.as_ref(), &after, targets, kind)?;
+    routing::queue(tx, auth, before.as_ref(), &after, targets, kind, session)?;
     Ok(after)
 }
 fn project(tx: &Transaction<'_>, after: &BlackboardEntry, epoch: CoordinatorEpoch) -> Result<()> {
@@ -287,7 +289,7 @@ impl Store {
         room: &RoomId,
         key: &FactKey,
     ) -> Result<Option<BlackboardEntry>> {
-        let tx = self.db.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let acl = policy(&tx, &principal(&tx, id)?, room)?;
         let item = load(&tx, room, key)?;
         if !acl.readable(
@@ -297,6 +299,13 @@ impl Store {
         ) {
             return Err(Error::Denied);
         }
+        let floor = channels::joined(&tx, id, room)?;
+        let item = item.filter(|v| v.updated_by_seq > floor);
+        if let Some(v) = &item {
+            self.session
+                .record(&tx, id, room, v.updated_by_seq, v.updated_by_seq)?;
+        }
+        self.finish_read(tx)?;
         Ok(item)
     }
     pub fn put_fact(
@@ -323,14 +332,50 @@ impl Store {
         targets: &[RoomId],
         handoff: Option<HandoffMetadata>,
     ) -> Result<BlackboardEntry> {
+        let room = principal(&self.db, &auth.peer_id)?.room;
+        self.publish_in(auth, &room, m, taint, targets, (handoff, None))
+    }
+    pub fn publish_channel(
+        &mut self,
+        auth: &CommitAuthority,
+        room: &RoomId,
+        m: FactMutation,
+        approval: Option<FlowApproval>,
+    ) -> Result<BlackboardEntry> {
+        self.publish_in(
+            auth,
+            room,
+            m,
+            TaintLevel::InternalAgent,
+            &[],
+            (None, approval),
+        )
+    }
+    pub(super) fn publish_in(
+        &mut self,
+        auth: &CommitAuthority,
+        room: &RoomId,
+        m: FactMutation,
+        taint: TaintLevel,
+        targets: &[RoomId],
+        options: (Option<HandoffMetadata>, Option<FlowApproval>),
+    ) -> Result<BlackboardEntry> {
+        let (handoff, approval) = options;
+        let session = self.session;
         self.write(auth, |tx, p| {
-            let acl = policy(tx, p, &p.room)?;
-            let before = load(tx, &p.room, &m.key)?;
+            let acl = policy(tx, p, room)?;
+            session.guard(tx, auth, room, approval.as_ref())?;
+            for target in targets {
+                if target != room {
+                    session.guard(tx, auth, target, None)?;
+                }
+            }
+            let before = load(tx, room, &m.key)?;
             let mut row = before
                 .clone()
-                .unwrap_or_else(|| empty(&p.room, &m.key, &p.peer_id));
+                .unwrap_or_else(|| empty(room, &m.key, &p.peer_id));
             acl.check_write(&m.key, row.owner_tier, taint)?;
-            if !acl.readable(&p.room, row.visibility_tier) {
+            if !acl.readable(room, row.visibility_tier) {
                 return Err(Error::Denied);
             }
             if row.status == FactStatus::Conflicted {
@@ -374,6 +419,7 @@ impl Store {
                 auth,
                 p,
                 Change {
+                    session: Some(session),
                     handoff,
                     before,
                     after: row,
@@ -384,7 +430,9 @@ impl Store {
         })
     }
     pub fn stage_offline_edit(&mut self, auth: &CommitAuthority, edit: &OfflineEdit) -> Result<()> {
+        let session = self.session;
         self.write(auth, |tx, p| {
+            session.guard(tx, auth, &edit.room_id, None)?;
             SecretScrubber.safe_identifier(edit.fact_key.as_str())?;
             let base = load(tx, &edit.room_id, &edit.fact_key)?
                 .unwrap_or_else(|| empty(&edit.room_id, &edit.fact_key, &p.peer_id));
@@ -472,7 +520,9 @@ impl Store {
             Some(seq) if seq <= self.archive_anchor()?.seq => Some(self.archived_event(seq)?),
             _ => None,
         };
+        let session = self.session;
         self.write(auth, |tx, p| {
+            session.guard(tx, auth, &edit.room_id, None)?;
             let before = load(tx, &edit.room_id, &edit.fact_key)?;
             let mut row = before
                 .clone()
@@ -513,6 +563,7 @@ impl Store {
                 auth,
                 p,
                 Change {
+                    session: Some(session),
                     handoff: None,
                     before,
                     after: row,
@@ -535,11 +586,16 @@ impl Store {
         expected: &BTreeSet<ConflictId>,
         choice: Resolution,
     ) -> Result<BlackboardEntry> {
+        let session = self.session;
         self.write(auth, |tx, p| {
+            session.guard(tx, auth, room, None)?;
             let acl = policy(tx, p, room)?;
             let before = load(tx, room, key)?.ok_or(Error::Missing)?;
             acl.check_write(key, before.owner_tier, TaintLevel::Trusted)?;
             if !acl.readable(room, before.visibility_tier) {
+                return Err(Error::Denied);
+            }
+            if before.updated_by_seq <= channels::joined(tx, &auth.peer_id, room)? {
                 return Err(Error::Denied);
             }
             let value = before.resolve(expected, choice)?;
@@ -551,6 +607,7 @@ impl Store {
                 auth,
                 p,
                 Change {
+                    session: Some(session),
                     handoff: None,
                     before: Some(before),
                     after: row,
@@ -594,6 +651,7 @@ impl Store {
                     auth,
                     p,
                     Change {
+                        session: None,
                         handoff: None,
                         before: Some(before),
                         after,
@@ -653,7 +711,7 @@ impl Store {
             self.snapshots.clear();
             self.data_version = version;
         }
-        let tx = self.db.transaction()?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let acl = policy(&tx, &principal(&tx, id)?, room)?;
         if !acl.capabilities.read {
             return Err(Error::Denied);
@@ -663,17 +721,19 @@ impl Store {
             params![room.workspace().as_str(), room.canonical()],
             |r| r.get(0),
         )?;
-        // A room has at most four projections. Re-authorize every read, including
-        // cache hits, and share unchanged subtrees with ongoing executions.
-        let key = (room.clone(), acl.tier);
+        // Never reuse an earlier member's projection across a history boundary.
+        let floor = channels::joined(&tx, id, room)?;
+        let key = (room.clone(), acl.tier, floor);
         let prior = self.snapshots.get(&key);
         if let Some(snap) = prior
             && snap.seq == seq
         {
-            return Ok(snap.clone());
+            let snap = snap.clone();
+            self.record_snapshot(tx, id, &snap)?;
+            return Ok(snap);
         }
         let mut facts = prior.map(|s| s.facts.clone()).unwrap_or_default();
-        let since = prior.map_or(0, |s| s.seq);
+        let since = prior.map_or(floor, |s| s.seq);
         {
             let mut query = tx.prepare_cached(
                 "SELECT * FROM shared_blackboard WHERE workspace_id=?1 AND room_id=?2
@@ -697,13 +757,21 @@ impl Store {
                 }
             }
         }
-        tx.commit()?;
         let snap = Arc::new(RoomSnapshot {
             room_id: room.clone(),
             seq,
             facts,
         });
+        self.record_snapshot(tx, id, &snap)?;
         self.snapshots.insert(key, snap.clone());
         Ok(snap)
+    }
+
+    fn record_snapshot(&self, tx: Transaction<'_>, id: &PeerId, snap: &RoomSnapshot) -> Result<()> {
+        if let Some(first) = snap.facts.values().map(|r| r.updated_by_seq).min() {
+            self.session
+                .record(&tx, id, &snap.room_id, first, snap.seq)?;
+        }
+        self.finish_read(tx)
     }
 }

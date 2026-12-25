@@ -319,6 +319,13 @@ impl Session {
         };
         match result {
             Reply::Denied => Err(Failure::Auth),
+            Reply::FlowDenied {
+                source_channel,
+                target,
+            } => Err(Failure::Store(ctxbus_core::Error::FlowDenied {
+                source_channel,
+                target,
+            })),
             Reply::Conflict => Err(Failure::Store(ctxbus_core::Error::Conflict)),
             Reply::Rejected => Err(Failure::Protocol),
             r => Ok(r),

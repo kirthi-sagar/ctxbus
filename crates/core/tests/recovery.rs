@@ -136,6 +136,7 @@ fn schema_checksum_and_future_versions_fail_closed() {
     for bad in [
         "UPDATE schema_migrations SET checksum=lower(hex(zeroblob(32)))",
         "UPDATE schema_migrations SET checksum=lower(hex(zeroblob(32))) WHERE version=2",
+        "UPDATE schema_migrations SET checksum=lower(hex(zeroblob(32))) WHERE version=3",
         "PRAGMA user_version=9",
     ] {
         let (d, db, _) = fixture();
@@ -253,6 +254,34 @@ fn legacy_display_migration_preserves_ids_acl_and_chain() {
     };
     let before = identities();
     assert_eq!(before.len(), 3);
+    let rollback_fixture = || {
+        raw(&dir)
+            .execute_batch(
+                "
+        ALTER TABLE outbound_deliveries DROP COLUMN origin_session_id;
+        DROP TABLE flow_approvals;
+        DROP TABLE session_taint;
+        DROP INDEX idx_dm_pair;
+        ALTER TABLE room_acl DROP COLUMN joined_seq;
+        ALTER TABLE rooms DROP COLUMN dm_pair_key;
+        ALTER TABLE rooms DROP COLUMN channel_kind;
+        DELETE FROM schema_migrations WHERE version=3;
+        PRAGMA user_version=2;",
+            )
+            .unwrap()
+    };
+    rollback_fixture();
+    let migrated = reopen(&dir);
+    assert_eq!(identities(), before);
+    assert_eq!(migrated.verify_chain().unwrap().seq, head.seq);
+    assert_eq!(
+        raw(&dir)
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        3
+    );
+    drop(migrated);
+    rollback_fixture();
     // Reconstruct the v0.2.x fixture without touching the original migration.
     raw(&dir)
         .execute_batch(

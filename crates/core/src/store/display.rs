@@ -76,9 +76,24 @@ impl Store {
         })
     }
     pub fn set_display(&mut self, a: &CommitAuthority, display: PeerDisplay) -> Result<()> {
+        let session = self.session;
         self.write(a, |tx, p| {
             if !policy(tx, p, &p.room)?.capabilities.read {
                 return Err(Error::Denied);
+            }
+            session.guard(tx, a, &p.room, None)?;
+            // A session label also appears in each counterparty's DM list.
+            if display.label.is_some() {
+                let mut stmt = tx.prepare(
+                    "SELECT room_id FROM room_acl JOIN rooms USING(workspace_id,room_id)
+                     WHERE workspace_id=?1 AND peer_id=?2 AND channel_kind='dm'",
+                )?;
+                for name in stmt.query_map(
+                    params![p.room.workspace().as_str(), p.peer_id.as_str()],
+                    |r| r.get::<_, String>(0),
+                )? {
+                    session.guard(tx, a, &name?.parse()?, None)?;
+                }
             }
             display.save(tx, &p.peer_id, &p.room, false)
         })

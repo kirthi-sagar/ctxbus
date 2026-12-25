@@ -10,6 +10,11 @@ pub enum Error {
     Invalid(&'static str),
     #[error("access denied")]
     Denied,
+    #[error("channel flow requires approval from {source_channel} to {target}")]
+    FlowDenied {
+        source_channel: Box<crate::RoomId>,
+        target: Box<crate::RoomId>,
+    },
     #[error("stale coordinator epoch")]
     StaleEpoch,
     #[error("idempotency key was reused with a different operation")]

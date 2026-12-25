@@ -423,3 +423,27 @@ pub fn overlaps(a: &[String], b: &[String]) -> Result<bool> {
     }
     Ok(false)
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelKind {
+    Topic,
+    Dm,
+    Group,
+}
+
+pub(crate) fn dm_pair_key(ws: &WorkspaceId, a: &PeerId, b: &PeerId) -> Result<String> {
+    if a == b {
+        return Err(Error::Invalid("DM requires distinct peers"));
+    }
+    let mut bytes = Vec::new();
+    for field in [ws.as_str(), a.min(b).as_str(), a.max(b).as_str()] {
+        bytes.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(field.as_bytes());
+    }
+    Ok(crate::canonical::digest(bytes))
+}
+
+pub fn dm_room_id(ws: &WorkspaceId, a: &PeerId, b: &PeerId) -> Result<RoomId> {
+    RoomId::new(ws.clone(), "dm", &dm_pair_key(ws, a, b)?[..32])
+}

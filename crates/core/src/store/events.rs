@@ -274,7 +274,7 @@ impl Store {
         after: Seq,
         limit: usize,
     ) -> Result<EventPage> {
-        let tx = self.db.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let p = principal(&tx, id)?;
         let access = policy(&tx, &p, room)?;
         if !access.capabilities.read {
@@ -283,6 +283,7 @@ impl Store {
         if !(1..=4096).contains(&limit) {
             return Err(Error::Invalid("page size"));
         }
+        let after = after.max(channels::joined(&tx, id, room)?);
         if after < counter(&tx, "archive_anchor_seq")? {
             return Err(Error::Invalid("snapshot required"));
         }
@@ -312,6 +313,12 @@ impl Store {
                 page.events.push(ev)
             }
         }
+        drop(rows);
+        drop(stmt);
+        if let (Some(first), Some(last)) = (page.events.first(), page.events.last()) {
+            self.session.record(&tx, id, room, first.seq, last.seq)?;
+        }
+        self.finish_read(tx)?;
         Ok(page)
     }
     /// Accept only envelopes verified by the embedding transport with the enrolled key.
@@ -321,6 +328,16 @@ impl Store {
         e: &Envelope,
         verify: impl FnOnce(&str, &[u8], &str) -> bool,
     ) -> Result<CommitOutcome> {
+        self.commit_with_approval(auth, e, verify, None)
+    }
+    pub fn commit_with_approval(
+        &mut self,
+        auth: &CommitAuthority,
+        e: &Envelope,
+        verify: impl FnOnce(&str, &[u8], &str) -> bool,
+        approval: Option<FlowApproval>,
+    ) -> Result<CommitOutcome> {
+        let session = self.session;
         let bytes = e.signing_bytes()?;
         if auth.peer_id != e.origin_peer_id || e.signature.is_empty() {
             return Err(Error::Denied);
@@ -375,6 +392,12 @@ impl Store {
             if let Some(result) = retry(tx, e, &hash)? {
                 return Ok(result);
             }
+            session.guard(tx, auth, &e.to_room, approval.as_ref())?;
+            for target in &e.payload.explicit_targets {
+                if target != &e.to_room {
+                    session.guard(tx, auth, target, None)?;
+                }
+            }
             if e.observed_seq > counter(tx, "head_seq")? {
                 return Err(Error::StaleVersion);
             }
@@ -382,7 +405,10 @@ impl Store {
                 e.delivery_mode == DeliveryMode::Auto && e.event_kind == EventKind::UserInput;
             if let Some(target) = &e.target_peer_id {
                 let target = principal(tx, target)?;
-                if target.room != e.to_room || !policy(tx, &target, &e.to_room)?.capabilities.read {
+                if (target.room != e.to_room
+                    && channels::kind(tx, &e.to_room)? == ChannelKind::Topic)
+                    || !policy(tx, &target, &e.to_room)?.capabilities.read
+                {
                     return Err(Error::Denied);
                 }
                 allow_auto &= target.mode == DeliveryMode::Auto;
@@ -439,16 +465,18 @@ fn authorize_relation(
     let Some(id) = e.relation.and_then(MessageRelation::target) else {
         return Ok(());
     };
-    let (sender, room, destination): (String, String, String) = tx
+    let (sender, room, destination, created): (String, String, String, Seq) = tx
         .query_row(
-            "SELECT origin_peer_id,from_room,target_room_id FROM inbox_messages
+            "SELECT origin_peer_id,from_room,target_room_id,created_seq FROM inbox_messages
          WHERE workspace_id=?1 AND message_id=?2",
             params![e.workspace_id.as_str(), id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?
         .ok_or(Error::Missing)?;
-    if destination != e.to_room.canonical() {
+    if destination != e.to_room.canonical()
+        || created <= channels::joined(tx, &auth.peer_id, &e.to_room)?
+    {
         return Err(Error::Denied);
     }
     let sender = principal(tx, &PeerId::new(&sender)?)?;

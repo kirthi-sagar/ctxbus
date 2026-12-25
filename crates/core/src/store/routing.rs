@@ -93,6 +93,7 @@ pub(super) fn queue(
     row: &BlackboardEntry,
     explicit: &[RoomId],
     kind: EventKind,
+    session: Option<ChannelSession>,
 ) -> Result<()> {
     let source = &row.room_id;
     let visibility = old.map_or(row.visibility_tier, |o| {
@@ -151,6 +152,10 @@ pub(super) fn queue(
         receiver_can_read(tx, source, dest, visibility)
     })?;
     for (dest, flags) in targets {
+        // Receipt and subscription fan-out cannot bypass a session restriction.
+        if let Some(session) = session {
+            session.guard(tx, auth, &dest, None)?;
+        }
         coalesce(tx, auth, old, row, &dest, flags, kind)?;
     }
     Ok(())
@@ -304,6 +309,9 @@ impl Store {
             None
         };
         self.write(auth, |tx, p| {
+            if seen_seq <= channels::joined(tx, &auth.peer_id, source)? {
+                return Err(Error::Denied);
+            }
             let current = blackboard::load(tx, source, key)?.ok_or(Error::Missing)?;
             let previous = if current.updated_by_seq == seen_seq {
                 current.clone()
@@ -390,7 +398,7 @@ impl Store {
         })
     }
     pub fn pending_changelogs(&self, id: &PeerId, now: i64) -> Result<Vec<ChangelogEntry>> {
-        let tx = self.db.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let p = principal(&tx, id)?;
         let mut stmt = tx.prepare(
             "SELECT *
@@ -426,6 +434,13 @@ impl Store {
             {
                 continue;
             }
+            let floor = channels::joined(&tx, id, &source)?;
+            let first: Seq = r.get("first_seq")?;
+            if first <= floor {
+                continue;
+            }
+            self.session
+                .record(&tx, id, &source, first, r.get("last_seq")?)?;
             let reason: String = r.get("reason")?;
             let parse = |k: &str| -> Result<Option<Value>> {
                 Ok(r.get::<_, Option<String>>(k)?
@@ -440,7 +455,11 @@ impl Store {
             result.push(ChangelogEntry {
                 source_room: source,
                 key,
-                previous_value: parse("previous_value")?,
+                previous_value: if floor == 0 {
+                    parse("previous_value")?
+                } else {
+                    None
+                },
                 new_value: parse("new_value")?,
                 seq: r.get("last_seq")?,
                 reason,
@@ -453,6 +472,9 @@ impl Store {
                 taint_level: r.get::<_, String>("taint_level")?.parse()?,
             });
         }
+        drop(rows);
+        drop(stmt);
+        self.finish_read(tx)?;
         Ok(result)
     }
     pub fn advance_cursor(

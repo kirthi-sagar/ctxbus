@@ -161,8 +161,15 @@ impl Update {
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Room(serde_json::Value),
-    Profile { epoch: u64, role: EnrollmentRole },
+    Profile {
+        epoch: u64,
+        role: EnrollmentRole,
+    },
     Denied,
+    FlowDenied {
+        source_channel: Box<RoomId>,
+        target: Box<RoomId>,
+    },
     Rejected,
     Conflict,
     Leaf(Vec<u8>),
@@ -189,6 +196,43 @@ mod tests {
         let signature = id.sign(&encode(&body).unwrap());
         encode(&Request { body, signature }).unwrap()
     }
+    #[tokio::test]
+    async fn signed_poll_cannot_clear_channel_taint_by_changing_request_nonce() {
+        let (dir, mut db, admin) = fixture();
+        let mut reg = fixtures::peer("sender", "A:a", AccessTier::Member);
+        let id = Identity::generate(reg.id.clone()).unwrap();
+        reg.public_key = id.public();
+        db.register_peer(&admin, &reg).unwrap();
+        let outside = fixtures::join(&mut db, &admin, "other", "B:b");
+        let source = db.ensure_dm(&admin, &id.peer).unwrap();
+        let target = db
+            .ensure_dm(&fixtures::auth(&reg), &outside.peer_id)
+            .unwrap();
+        db.publish_channel(&admin, &source, fixtures::fact("note", "private", 0), None)
+            .unwrap();
+        let hub = Hub::new(
+            db,
+            Authority::open(&dir.path().join("ca")).unwrap(),
+            admin.peer_id,
+        );
+        let call = |op| hub.clone().dispatch(Remote::Local, frame(&id, op));
+        assert!(matches!(
+            call(Op::Poll {
+                room: source.clone(),
+                after: 0
+            })
+            .await,
+            Reply::Page(_)
+        ));
+        let mut envelope = message();
+        envelope.to_room = target.clone();
+        envelope.origin_peer_id = id.peer.clone();
+        envelope.access_tier = AccessTier::Member;
+        id.sign_envelope(&mut envelope).unwrap();
+        assert!(matches!(call(Op::Send(Box::new(envelope))).await,
+            Reply::FlowDenied{source_channel,target:dest} if *source_channel==source && *dest==target));
+    }
+
     #[tokio::test]
     async fn signed_room_actions_enforce_scope_epoch_visibility_and_revocation() {
         use store::RoomRequest as R;

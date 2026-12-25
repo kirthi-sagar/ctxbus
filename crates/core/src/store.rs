@@ -1,4 +1,6 @@
 //! One synchronous writer per local workspace. No transaction spans external I/O.
+mod channels;
+pub use channels::{ChannelInfo, ChannelSession, FlowApproval};
 mod display;
 pub use display::{PeerDisplay, display_label, short_hostname};
 mod room;
@@ -37,7 +39,8 @@ pub struct Store {
     db: Connection,
     workspace: WorkspaceId,
     archive_dir: PathBuf,
-    snapshots: BTreeMap<(RoomId, AccessTier), Arc<RoomSnapshot>>,
+    session: ChannelSession,
+    snapshots: BTreeMap<(RoomId, AccessTier, Seq), Arc<RoomSnapshot>>,
     data_version: i64,
     fence: Option<Arc<std::sync::RwLock<CoordinatorEpoch>>>,
 }
@@ -157,19 +160,27 @@ impl Store {
         }
         let actor = principal(&tx, &authority.peer_id)?;
         let result = action(&tx, &actor)?;
-        let guard = self
-            .fence
+        Self::commit_fenced(tx, self.fence.as_deref(), authority.coordinator_epoch)?;
+        Ok(result)
+    }
+    fn commit_fenced(
+        tx: Transaction<'_>,
+        fence: Option<&std::sync::RwLock<CoordinatorEpoch>>,
+        expected: CoordinatorEpoch,
+    ) -> Result<()> {
+        let guard = fence
             .as_ref()
             .map(|f| f.read().map_err(|_| Error::StaleEpoch))
             .transpose()?;
-        if guard
-            .as_deref()
-            .is_some_and(|epoch| *epoch != authority.coordinator_epoch)
-        {
+        if guard.as_deref().is_some_and(|epoch| *epoch != expected) {
             return Err(Error::StaleEpoch);
         }
         tx.commit()?;
-        Ok(result)
+        Ok(())
+    }
+    fn finish_read(&self, tx: Transaction<'_>) -> Result<()> {
+        let epoch = counter(&tx, "coordinator_epoch")?;
+        Self::commit_fenced(tx, self.fence.as_deref(), epoch)
     }
     /// Only call after a fenced promotion or a committed election.
     pub fn advance_epoch(&mut self, auth: &CommitAuthority, epoch: CoordinatorEpoch) -> Result<()> {
@@ -195,22 +206,7 @@ impl Store {
             if !p.room.same_workspace(room) || principal(tx, peer)?.tier > tier {
                 return Err(Error::Denied);
             }
-            tx.execute(
-                "INSERT INTO room_acl(workspace_id, room_id, peer_id, access_tier,
-                    capabilities_json)
-                VALUES(?1,?2,?3,?4,?5)
-                ON CONFLICT DO UPDATE
-                SET access_tier=excluded.access_tier,
-                    capabilities_json=excluded.capabilities_json, policy_version=policy_version+1,
-                    revoked_at_ms=NULL",
-                params![
-                    room.workspace().as_str(),
-                    room.canonical(),
-                    peer.as_str(),
-                    tier as u8,
-                    json(&caps)?
-                ],
-            )?;
+            channels::grant(tx, peer, room, tier, caps)?;
             Ok(())
         })
     }

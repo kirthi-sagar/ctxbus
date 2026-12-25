@@ -275,6 +275,13 @@ impl Hub {
         tokio::task::spawn_blocking(move || {
             match decode(&data).and_then(|r| self.handle(remote, r)) {
                 Ok(reply) => reply,
+                Err(Failure::Store(ctxbus_core::Error::FlowDenied {
+                    source_channel,
+                    target,
+                })) => Reply::FlowDenied {
+                    source_channel,
+                    target,
+                },
                 Err(Failure::Auth | Failure::Store(ctxbus_core::Error::Denied)) => Reply::Denied,
                 Err(Failure::Store(
                     ctxbus_core::Error::Conflict | ctxbus_core::Error::StaleVersion,
