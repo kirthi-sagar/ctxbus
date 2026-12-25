@@ -1,0 +1,604 @@
+//! Opt-in wake hints. No message content is ever passed to the terminal.
+use super::*;
+use args::Relay;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+use store::RoomRequest as R;
+use transport::Identity;
+
+trait TerminalDriver {
+    fn capture_tail(&self) -> Result<String>;
+    fn send_literal(&self, line: &str) -> Result<()>;
+    fn send_enter(&self) -> Result<()>;
+}
+
+#[cfg(unix)]
+struct TmuxDriver(String);
+#[cfg(unix)]
+impl TmuxDriver {
+    fn new(pane: &str) -> Result<Self> {
+        if !pane.strip_prefix('%').is_some_and(|s| {
+            !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u32>().is_ok()
+        }) {
+            return Err("expected an exact tmux pane ID such as %3".into());
+        }
+        Ok(Self(pane.into()))
+    }
+    fn call(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let out = std::process::Command::new("tmux").args(args).output()?;
+        if !out.status.success() {
+            return Err("tmux command failed; check the pane ID".into());
+        }
+        Ok(out.stdout)
+    }
+}
+#[cfg(unix)]
+impl TerminalDriver for TmuxDriver {
+    fn capture_tail(&self) -> Result<String> {
+        let screen = String::from_utf8(self.call(&["capture-pane", "-p", "-J", "-t", &self.0])?)?;
+        let tail = screen.trim_end();
+        let start = tail.rmatch_indices('\n').nth(9).map_or(0, |(i, _)| i + 1);
+        Ok(tail[start..].to_owned())
+    }
+    fn send_literal(&self, line: &str) -> Result<()> {
+        self.call(&["send-keys", "-t", &self.0, "-l", "--", line])?;
+        Ok(())
+    }
+    fn send_enter(&self) -> Result<()> {
+        self.call(&["send-keys", "-t", &self.0, "Enter"])?;
+        Ok(())
+    }
+}
+
+fn driver(o: &Relay) -> Result<Option<Box<dyn TerminalDriver>>> {
+    #[cfg(unix)]
+    if let Some(pane) = &o.pane {
+        return Ok(Some(Box::new(TmuxDriver::new(pane)?)));
+    }
+    if o.dry_run {
+        Ok(None)
+    } else {
+        Err("live relay requires Unix tmux and --pane %ID; use --dry-run for preview".into())
+    }
+}
+
+fn valid(channel: &str) -> bool {
+    (1..=390).contains(&channel.len())
+        && channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+fn idle(o: &Relay) -> &str {
+    o.idle_prefix
+        .as_deref()
+        .unwrap_or(match o.profile.as_str() {
+            "codex" => "›",
+            "claude" | "opencode" => "❯",
+            _ => ">",
+        })
+        .trim()
+}
+fn blocked(tail: &str, o: &Relay) -> bool {
+    let lower = tail.to_lowercase();
+    let busy = o
+        .busy_marker
+        .as_deref()
+        .unwrap_or(match o.profile.as_str() {
+            "codex" | "claude" => "esc to interrupt",
+            "gemini" => "esc to cancel",
+            "opencode" => "esc interrupt",
+            "muse" | "grok" => "thinking",
+            _ => "working",
+        });
+    lower.contains(&busy.to_lowercase())
+        || [
+            "[y/n]",
+            "(y/n)",
+            "password:",
+            "passphrase:",
+            "enter to continue",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+        || lower
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|s| matches!(s, "allow" | "approve" | "permission" | "sudo"))
+}
+
+#[derive(Clone, Copy)]
+struct Bell {
+    seq: u64,
+    hops: u64,
+    limit: u64,
+}
+#[derive(Default)]
+struct Cursor {
+    after: u64,
+    pending: Option<Bell>,
+    last: Option<Instant>,
+}
+impl Cursor {
+    fn at(head: u64) -> Self {
+        Self {
+            after: head,
+            ..Default::default()
+        }
+    }
+    fn observe(&mut self, peer: &PeerId, event: &Value) {
+        let Some(seq) = event["seq"].as_u64().filter(|n| *n > self.after) else {
+            return;
+        };
+        self.after = seq;
+        let data = &event["payload"]["data"];
+        if event["event_kind"] != "user_input"
+            || event["origin_peer_id"]
+                .as_str()
+                .is_none_or(|s| s == peer.as_str())
+            || data["delivery_mode"] != "auto"
+            || (!data["target_peer_id"].is_null() && data["target_peer_id"] != peer.as_str())
+        {
+            return;
+        }
+        self.pending = Some(Bell {
+            seq,
+            hops: event["hop_count"].as_u64().unwrap_or(u64::MAX),
+            limit: event["max_hops"].as_u64().unwrap_or(0),
+        });
+    }
+}
+#[derive(Debug, PartialEq)]
+enum Action {
+    Skip,
+    Wait,
+    Ring(String),
+}
+
+struct Gate<'a> {
+    auto: bool,
+    held: bool,
+    tail: &'a str,
+    stable_ms: u128,
+    elapsed_ms: u128,
+}
+
+fn decide_action(o: &Relay, channel: &str, b: Bell, g: Gate<'_>) -> Action {
+    if !valid(channel) || !g.auto || g.held || b.hops >= b.limit.min(u64::from(o.max_hops)) {
+        return Action::Skip;
+    }
+    if g.elapsed_ms < o.cooldown_ms.into()
+        || g.stable_ms < o.debounce_ms.into()
+        || idle(o).is_empty()
+        || blocked(g.tail, o)
+        || g.tail.lines().last().map(str::trim) != Some(idle(o))
+    {
+        return Action::Wait;
+    }
+    Action::Ring(format!(
+        "ctxbus inbox channel={channel} seq={} -- poll it with ctxbus_poll, process if allowed, reply via ctxbus_send, and summarize briefly here.",
+        b.seq
+    ))
+}
+
+// Never confirm a changed prompt, a refusal, or a partially echoed line.
+fn can_enter(o: &Relay, before: &str, echo: &str, line: &str) -> bool {
+    !blocked(echo, o)
+        && echo
+            .strip_suffix(line)
+            .is_some_and(|p| p.trim_end() == before.trim_end())
+}
+
+fn selected(rows: &Value, only: Option<&RoomId>) -> Result<Vec<RoomId>> {
+    let mut rooms = Vec::new();
+    for row in rows.as_array().ok_or("invalid channel directory")? {
+        let room: RoomId = serde_json::from_value(row["room_id"].clone())?;
+        if only.is_none_or(|r| r == &room) {
+            rooms.push(room)
+        }
+    }
+    if only.is_some() && rooms.is_empty() {
+        return Err("channel unavailable or unauthorized".into());
+    }
+    Ok(rooms)
+}
+
+enum Source {
+    Local(Box<Store>, Arc<Identity>),
+    Remote(Box<transport::Session>, u64, PeerId),
+}
+impl Source {
+    fn peer(&self) -> &PeerId {
+        match self {
+            Self::Local(_, id) => &id.peer,
+            Self::Remote(_, _, peer) => peer,
+        }
+    }
+    async fn get(&mut self, req: R) -> Result<Value> {
+        match self {
+            Self::Local(db, id) => {
+                db.registered_peer(&id.peer, &id.public())?;
+                let a = CommitAuthority {
+                    peer_id: id.peer.clone(),
+                    ..auth(db)?
+                };
+                Ok(db.room_request(&a, req)?)
+            }
+            Self::Remote(s, epoch, _) => Ok(s.room_request(*epoch, req).await?),
+        }
+    }
+    async fn auto(&mut self) -> Result<bool> {
+        if let Self::Local(db, id) = self {
+            return Ok(db.registered_peer(&id.peer, &id.public())?.mode == DeliveryMode::Auto);
+        }
+        let rows = self.get(R::Directory).await?;
+        Ok(rows.as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|p| p["id"] == self.peer().as_str() && p["mode"] == "auto")
+        }))
+    }
+    async fn scoped(&mut self, room: &RoomId, req: R) -> Result<Value> {
+        self.get(R::InChannel {
+            channel: Some(room.clone()),
+            request: Box::new(req),
+        })
+        .await
+    }
+    async fn status(&mut self, room: &RoomId) -> Result<(u64, bool)> {
+        let s = self.scoped(room, R::Status { state: None }).await?;
+        Ok((
+            s["seq"].as_u64().ok_or("missing room head")?,
+            s["held"] != false,
+        ))
+    }
+    async fn ready(&mut self, room: &RoomId) -> Result<bool> {
+        Ok(self.auto().await? && !self.status(room).await?.1)
+    }
+}
+
+pub async fn run(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
+    // Tokio's Unix signal handler needs a writable socket pair. If sandbox
+    // policy blocks it, retain the OS default SIGINT action instead.
+    #[cfg(unix)]
+    {
+        use std::{io::Write, os::unix::net::UnixStream};
+        if UnixStream::pair()
+            .and_then(|(mut tx, _rx)| tx.write_all(b"x"))
+            .is_err()
+        {
+            return poll(h, choice, o).await;
+        }
+    }
+    tokio::select! {
+        biased;
+        signal=tokio::signal::ctrl_c()=>Ok(signal?),
+        result=poll(h,choice,o)=>result,
+    }
+}
+
+async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
+    let driver = driver(&o)?;
+    if idle(&o).is_empty() || idle(&o).chars().any(char::is_control) {
+        return Err("invalid idle prefix".into());
+    }
+    let only = o.channel.as_deref().map(|s| h.room(s)).transpose()?;
+    let id = h.selected(choice)?;
+    let (mut source, period) = if let Some((mut session, _)) = remote::open(h, &id)? {
+        let (epoch, role) = session.profile().await?;
+        if role != EnrollmentRole::Peer {
+            return Err("terminal enrollment required".into());
+        }
+        (
+            Source::Remote(Box::new(session), epoch, id.peer.clone()),
+            1000,
+        )
+    } else {
+        (Source::Local(Box::new(h.db()?), id), 250)
+    };
+    if !source.auto().await? {
+        return Err("relay requires Auto mode".into());
+    }
+    let mut cursors = BTreeMap::new();
+    if o.dry_run {
+        eprintln!(
+            "Relay preview: no keys will be sent{}",
+            if driver.is_none() {
+                " (assuming idle prompt)"
+            } else {
+                ""
+            }
+        );
+    }
+    let mut previous = String::new();
+    let mut changed = Instant::now();
+    let mut interval = tokio::time::interval(Duration::from_millis(period));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let rooms = selected(&source.get(R::Channels).await?, only.as_ref())?;
+        cursors.retain(|r, _| rooms.contains(r));
+        let auto = source.auto().await?;
+        let mut rang = false;
+        let tail = match &driver {
+            Some(d) => d.capture_tail()?,
+            None => idle(&o).to_owned(),
+        };
+        if previous != tail {
+            previous = tail.clone();
+            changed = Instant::now()
+        }
+        for room in rooms {
+            let channel = room.canonical();
+            let (head, held) = source.status(&room).await?;
+            let cursor = cursors
+                .entry(room.clone())
+                .or_insert_with(|| Cursor::at(head));
+            if held || !auto {
+                cursor.pending = None;
+                cursor.after = cursor.after.max(head);
+                if o.dry_run {
+                    println!("{channel} paused (HOLD or Manual)")
+                }
+                continue;
+            }
+            if cursor.after < head {
+                let page = source
+                    .scoped(
+                        &room,
+                        R::Events {
+                            after: cursor.after,
+                            limit: 128,
+                        },
+                    )
+                    .await?;
+                for event in page["events"].as_array().ok_or("invalid event page")? {
+                    cursor.observe(source.peer(), event);
+                }
+                cursor.after = cursor
+                    .after
+                    .max(page["through_seq"].as_u64().ok_or("missing cursor")?);
+            }
+            if rang {
+                continue;
+            }
+            let Some(b) = cursor.pending else { continue };
+            let action = decide_action(
+                &o,
+                &channel,
+                b,
+                Gate {
+                    auto,
+                    held,
+                    tail: &tail,
+                    stable_ms: changed.elapsed().as_millis(),
+                    elapsed_ms: cursor.last.map_or(u128::MAX, |t| t.elapsed().as_millis()),
+                },
+            );
+            if o.dry_run {
+                println!("{channel} seq={} {action:?}", b.seq);
+            }
+            match action {
+                Action::Wait => continue,
+                Action::Skip => cursor.pending = None,
+                Action::Ring(line) => {
+                    if !o.dry_run
+                        && let Some(d) = &driver
+                    {
+                        if !source.ready(&room).await? {
+                            continue;
+                        }
+                        if d.capture_tail()? != tail {
+                            changed = Instant::now();
+                            break;
+                        }
+                        d.send_literal(&line)?;
+                        tokio::time::sleep(Duration::from_millis(75)).await;
+                        if !source.ready(&room).await? {
+                            return Err("relay paused before Enter".into());
+                        }
+                        let echo = d.capture_tail()?;
+                        if !can_enter(&o, &tail, &echo, &line) {
+                            return Err(
+                                "pane changed or literal not confirmed; Enter withheld".into()
+                            );
+                        }
+                        d.send_enter()?;
+                    }
+                    cursor.pending = None;
+                    cursor.last = Some(Instant::now());
+                    rang = true;
+                    changed = Instant::now();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn options(extra: &[&str]) -> Relay {
+        let options = Options::parse_from(
+            ["ctxbus", "relay", "--dry-run"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        );
+        let Command::Relay(o) = options.command else {
+            panic!()
+        };
+        o
+    }
+    const ROOM: &str = "local:shared:general";
+    const BELL: Bell = Bell {
+        seq: 42,
+        hops: 0,
+        limit: 6,
+    };
+    fn idle_gate() -> Gate<'static> {
+        Gate {
+            auto: true,
+            held: false,
+            tail: ">",
+            stable_ms: 2500,
+            elapsed_ms: 5000,
+        }
+    }
+
+    #[test]
+    fn exact_doorbell_and_strict_alphabet() {
+        let o = options(&[]);
+        let Action::Ring(line) = decide_action(&o, ROOM, BELL, idle_gate()) else {
+            panic!()
+        };
+        assert_eq!(
+            line,
+            "ctxbus inbox channel=local:shared:general seq=42 -- poll it with ctxbus_poll, process if allowed, reply via ctxbus_send, and summarize briefly here."
+        );
+        assert!(!line.contains('|'));
+        for bad in [
+            "",
+            "a|b",
+            "$(id)",
+            "x;y",
+            "a b",
+            "a/b",
+            "a\n",
+            "💬",
+            "a\0",
+            &"x".repeat(391),
+        ] {
+            assert_eq!(decide_action(&o, bad, BELL, idle_gate()), Action::Skip);
+        }
+        assert!(valid("a-B_12.c:d") && valid(&"a".repeat(390)));
+    }
+    #[test]
+    fn per_channel_head_self_and_dedup() {
+        let me = PeerId::new("T1").unwrap();
+        let event = |seq: u64, from: &str| json!({"event_kind":"user_input","origin_peer_id":from,"seq":seq,"hop_count":1,"max_hops":6,"payload":{"data":{"delivery_mode":"auto","payload":{"text":"evil | draft"}}}});
+        let mut a = Cursor::at(40);
+        let mut b = Cursor::at(40);
+        a.observe(&me, &event(40, "T2"));
+        a.observe(&me, &event(41, "T1"));
+        assert!(a.pending.is_none());
+        let next = event(42, "T2");
+        a.observe(&me, &next);
+        let bell = a.pending.take().unwrap();
+        assert_eq!(
+            decide_action(&options(&[]), ROOM, bell, idle_gate()),
+            decide_action(&options(&[]), ROOM, BELL, idle_gate())
+        );
+        a.observe(&me, &next);
+        assert!(a.pending.is_none());
+        b.observe(&me, &next);
+        assert_eq!(b.pending.unwrap().seq, 42);
+        let mut wrong = event(43, "T2");
+        wrong["payload"]["data"]["target_peer_id"] = json!("T3");
+        a.observe(&me, &wrong);
+        assert!(a.pending.is_none());
+    }
+    #[test]
+    fn hold_manual_hops_and_cooldown() {
+        let o = options(&[]);
+        for g in [
+            Gate {
+                auto: false,
+                ..idle_gate()
+            },
+            Gate {
+                held: true,
+                ..idle_gate()
+            },
+        ] {
+            assert_eq!(decide_action(&o, ROOM, BELL, g), Action::Skip);
+        }
+        for b in [
+            Bell { hops: 6, ..BELL },
+            Bell {
+                hops: 2,
+                limit: 2,
+                ..BELL
+            },
+        ] {
+            assert_eq!(decide_action(&o, ROOM, b, idle_gate()), Action::Skip);
+        }
+        let mut g = idle_gate();
+        g.elapsed_ms -= 1;
+        assert_eq!(decide_action(&o, ROOM, BELL, g), Action::Wait);
+    }
+    fn with_tail(o: &Relay, tail: &str) -> Action {
+        decide_action(
+            o,
+            ROOM,
+            BELL,
+            Gate {
+                tail,
+                ..idle_gate()
+            },
+        )
+    }
+    #[test]
+    fn drafts_busy_and_recent_edits_wait() {
+        let o = options(&[]);
+        let mut g = idle_gate();
+        g.stable_ms -= 1;
+        assert_eq!(decide_action(&o, ROOM, BELL, g), Action::Wait);
+        for tail in ["", "> draft", "working\n>", "$", "foo >"] {
+            assert_eq!(with_tail(&o, tail), Action::Wait);
+        }
+        let custom = options(&["--idle-prefix", "Q:", "--busy-marker", "calculating"]);
+        assert_eq!(with_tail(&custom, "Calculating\nQ:"), Action::Wait);
+        assert!(matches!(with_tail(&custom, "Q:"), Action::Ring(_)));
+    }
+    #[test]
+    fn only_exact_echo_can_trigger_enter() {
+        let o = options(&[]);
+        assert!(can_enter(&o, ">", "> bell", "bell"));
+        for changed in [
+            "> be",
+            "> draft bell",
+            "> bell!",
+            "Allow\n> bell",
+            "Password: bell",
+        ] {
+            assert!(!can_enter(&o, ">", changed, "bell"));
+        }
+    }
+    #[test]
+    fn every_profile_refuses_confirmation_and_password_prompts() {
+        for name in [
+            "generic", "codex", "claude", "gemini", "opencode", "muse", "grok",
+        ] {
+            let o = options(&["--profile", name]);
+            for marker in [
+                "[y/N]",
+                "[Y/n]",
+                "(y/n)",
+                "Allow",
+                "Approve",
+                "Permission",
+                "Password:",
+                "Passphrase:",
+                "sudo",
+                "Enter to continue",
+            ] {
+                let tail = format!("{marker}\n{}", idle(&o));
+                assert_eq!(with_tail(&o, &tail), Action::Wait);
+            }
+        }
+    }
+    #[test]
+    fn single_channel_requires_exact_membership() {
+        let rows = json!([{"room_id":"shared:general"},{"room_id":"local:dm:abc"}]);
+        let room = RoomId::parse(ROOM).unwrap();
+        assert_eq!(selected(&rows, Some(&room)).unwrap(), [room]);
+        assert!(selected(&rows, Some(&RoomId::parse("other:shared:general").unwrap())).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn pane_id_is_not_a_command() {
+        assert!(TmuxDriver::new("%12").is_ok());
+        for bad in ["", "%", "1", "-t", "%1;", "%2\n", "%1 | sh", "%*"] {
+            assert!(TmuxDriver::new(bad).is_err());
+        }
+    }
+}

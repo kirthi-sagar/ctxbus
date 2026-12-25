@@ -8,6 +8,7 @@ mod home;
 mod onboarding;
 mod output;
 mod prompt;
+mod relay;
 mod remote;
 mod service;
 mod uninstall;
@@ -104,6 +105,7 @@ async fn run(o: Options) -> Result<()> {
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
         Command::Uninstall { dry_run, purge } => uninstall::run(&h, dry_run, purge).await,
+        Command::Relay(opts) => relay::run(&h, o.as_peer, opts).await,
         Command::Thread(t) => channels::thread(&h, t, o.as_peer),
         Command::Channels | Command::Dm { .. } | Command::Group(_) | Command::Outcome(_) => {
             channels::run(&h, h.selected(o.as_peer)?, o.command).await

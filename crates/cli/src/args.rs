@@ -21,6 +21,8 @@ pub struct Options {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// Ring a fixed doorbell in an idle coding CLI pane for new authorized messages.
+    Relay(Relay),
     /// List this peer's channels and unread counts.
     Channels,
     /// Send a signed direct message to one peer.
@@ -269,4 +271,29 @@ pub enum Thread {
         #[arg(long, default_value = "shared:general")]
         room: String,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct Relay {
+    /// Exact tmux pane ID, e.g. %3. Omit only for a policy preview.
+    #[arg(long, required_unless_present = "dry_run")]
+    pub pane: Option<String>,
+    #[arg(long, default_value="generic", value_parser=["generic","codex","claude","gemini","opencode","muse","grok"])]
+    pub profile: String,
+    #[arg(long)]
+    pub channel: Option<String>,
+    /// Entire empty prompt line, excluding surrounding whitespace.
+    #[arg(long)]
+    pub idle_prefix: Option<String>,
+    #[arg(long)]
+    pub busy_marker: Option<String>,
+    #[arg(long, default_value_t = 6)]
+    pub max_hops: u8,
+    #[arg(long, default_value_t = 5000)]
+    pub cooldown_ms: u64,
+    #[arg(long, default_value_t = 2500)]
+    pub debounce_ms: u64,
+    /// Print metadata-only decisions. Without a pane, preview assuming an idle prompt.
+    #[arg(long)]
+    pub dry_run: bool,
 }
