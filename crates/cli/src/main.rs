@@ -1,11 +1,13 @@
 mod args;
 mod channels;
+mod cpu;
 mod daemon;
 mod demo;
 mod display;
 mod home;
 mod onboarding;
 mod output;
+mod prompt;
 mod remote;
 mod service;
 mod uninstall;
@@ -139,16 +141,18 @@ async fn run(o: Options) -> Result<()> {
                 transport::local::detach_session()?;
                 return service::serve(&h, no_console, bind, lan, None, true).await;
             }
+            if invite {
+                eprintln!(
+                    "Printing a public card. Run ctxbus card --invite as the desired room member for a private device invite."
+                );
+            }
             daemon::start(
                 &h,
                 foreground,
                 no_console,
                 bind,
                 lan,
-                invite
-                    .then(|| h.room(&room))
-                    .transpose()?
-                    .map(|r| (r, true)),
+                invite.then(|| h.room(&room)).transpose()?,
             )
             .await
         }

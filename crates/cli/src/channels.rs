@@ -4,7 +4,7 @@ use args::{Group, Outcome, Thread};
 use store::RoomRequest;
 use transport::Identity;
 
-fn detect_cli() -> String {
+pub(super) fn detect_cli() -> String {
     [
         ("CODEX_THREAD_ID", "codex"),
         ("CLAUDECODE", "claude"),
@@ -49,7 +49,7 @@ pub fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<()> {
     let room = h.room(&room)?;
     h.init()?;
     let mut info = h.enroll(
-        room,
+        room.clone(),
         DeliveryMode::Auto,
         None,
         display.fields(&cli, None),
@@ -59,24 +59,24 @@ pub fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<()> {
         .ok_or("invalid registration")?
         .entry("label")
         .or_insert(Value::Null);
-    let db = h.db()?;
+    let mut db = h.db()?;
     if db.active_labels(&auth(&db)?)?.len() > 33 {
         eprintln!(
             "More than 32 active peers. Retire unused threads with ctxbus --as-peer ID thread leave."
         );
     }
-    let peer = info["peer_id"].as_str().ok_or("missing peer id")?;
+    let peer: PeerId = serde_json::from_value(info["peer_id"].clone())?;
     info["mcp_command"] = json!(format!("ctxbus --workspace={} --as-peer={peer} mcp", h.ws));
-    h.emit(
-        |v| {
-            output::register(v);
-            println!(
-                "Use only in this thread: {}",
-                v["mcp_command"].as_str().unwrap_or_default()
-            );
-        },
-        info,
-    )
+    let a = CommitAuthority {
+        peer_id: peer,
+        ..auth(&db)?
+    };
+    let peers = db.room_request(&a, RoomRequest::Peers)?;
+    let channels = db.room_request(&a, RoomRequest::Channels)?;
+    prompt::discovery(&mut info, &room, peers, channels);
+    info["health"] = json!("local registration verified");
+    prompt::attach(&mut info, &room, h.address()?, None);
+    h.emit(output::registration, info)
 }
 
 async fn request(h: &Home, id: &Arc<Identity>, req: RoomRequest) -> Result<Value> {

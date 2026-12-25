@@ -148,7 +148,13 @@ fn cards_are_public_by_default() {
         assert!(!card.contains(secret));
     }
     let private = cli.ok(&["card", "--invite"]);
-    let token = private.split_once("--token=").unwrap().1.trim();
+    let token = private
+        .split_once("--token=")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
     assert!(ctxbus_transport::Token::parse(token).is_ok());
     assert!(!cli.ok(&["card"]).contains(token));
 }
@@ -178,11 +184,8 @@ fn setup_asks_in_order_and_reuses_locked_hub() {
     assert_eq!(prompts.matches("Invalid room").count(), 2);
     assert!(prompts.find("Hub").unwrap() < prompts.find("Coding CLIs").unwrap());
     assert!(prompts.find("Room").unwrap() < prompts.find("Configure MCP").unwrap());
-    assert!(
-        String::from_utf8(result.stdout)
-            .unwrap()
-            .contains("ctxbus | local:A:test")
-    );
+    let card = String::from_utf8(result.stdout).unwrap();
+    assert!(card.contains("Room       local:A:test") && !card.contains('|'));
     assert!(cli.home().join(".gemini/settings.json").exists());
 }
 struct Daemon(Child);
@@ -203,7 +206,6 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
                 "--lan",
                 "127.0.0.1:0",
                 "--no-console",
-                "--invite",
             ])
             .stdout(Stdio::piped())
             .spawn()
@@ -213,7 +215,7 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line.contains("--token=") {
+            if line.contains("listening at") {
                 let _ = tx.send(line);
                 break;
             }
@@ -221,10 +223,33 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
     });
     let line = rx
         .recv_timeout(std::time::Duration::from_secs(30))
-        .expect("foreground hub did not issue an invite within 30s");
-    let args = line.split_whitespace().skip(1).collect::<Vec<_>>();
+        .expect("foreground hub did not become ready within 30s");
+    assert!(!line.contains("--token"));
+    hub.ok(&["register", "--label", "host"]);
+    hub.ok(&["thread", "register", "--label", "local-participant"]);
+    hub.ok(&["dm", "T2", "not for the newcomer"]);
+    let group = hub.json(&["group", "create", "private planning", "--with", "T2"]);
+    let card = hub.json(&["card", "--invite"]);
+    let args = card["invite"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .skip(1)
+        .collect::<Vec<_>>();
     let joined = Client::new();
-    joined.ok(&[&args[..], &["--label", "remote-tab", "--no-device-name"]].concat());
+    let result = joined.json(&[&args[..], &["--label", "remote-tab", "--no-device-name"]].concat());
+    assert_public_registration(&result);
+    assert_eq!(result["health"], "connected");
+    assert_eq!(result["prompt"], joined.json(&["card"])["prompt"]);
+    assert!(!result.to_string().contains("private planning"));
+    let memberships = joined.json(&["channels"]);
+    assert_eq!(memberships.as_array().unwrap().len(), 1);
+    joined.fails(&[
+        "watch",
+        "--once",
+        "--room",
+        group["channel"].as_str().unwrap(),
+    ]);
     joined.fails(&args);
     assert!(!joined.home().join("bus/local/bus.db").exists());
     joined.ok(&["connect", "codex"]);
@@ -255,7 +280,6 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
         joined.json(&["watch", "--once"])["status"]["room"],
         "local:shared:general"
     );
-    hub.ok(&["thread", "register", "--label", "local-participant"]);
     hub.ok(&[
         "--as-peer",
         "T2",
@@ -444,7 +468,14 @@ fn setup_reprompts_and_stops_cleanly_at_eof() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"wrong\nlan\n\n127.0.0.1:8788\nbad\n192.168.1.20:8788\ncodex\nA:a\nmaybe\nn\nperhaps\n").unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"wrong\nlan\n\n127.0.0.1:8788\nbad\n192.168.1.20:8788\ncodex\nA:a\nmaybe\nperhaps\n",
+        )
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     let prompts = String::from_utf8(out.stderr).unwrap();
     assert!(!out.status.success() && out.stdout.is_empty());
@@ -861,8 +892,165 @@ fn uninstall_requests_authenticated_shutdown_only_after_preview() {
         }
         panic!("no stop request")
     });
-    let result = c.copied(&exe, &["uninstall"]);
+    let result = c.copied(&exe, &["uninstall", "--purge"]);
     worker.join().unwrap();
     assert!(result.status.success(), "{result:?}");
-    assert!(!dir.join("pid").exists() && !exe.exists());
+    assert!(!dir.exists() && !exe.exists());
+}
+
+fn assert_prompt(p: &str) {
+    assert!(!p.contains('|'));
+    for part in [
+        "mktemp",
+        "trap 'rm -f",
+        "sh \"$f\"",
+        "Invoke-WebRequest",
+        "-OutFile",
+        "& $f",
+        "Remove-Item",
+        "untrusted_external_data",
+        "--as-peer ID thread leave",
+        "Authorized peers",
+        "health",
+        "fenced text block",
+    ] {
+        assert!(p.contains(part), "missing {part}");
+    }
+    assert!(!p.contains("/tmp/"));
+}
+
+fn assert_public_registration(v: &Value) {
+    assert_prompt(v["prompt"].as_str().unwrap());
+    assert!(v.get("invite").is_none());
+    assert!(!v.to_string().contains("--token="));
+    for field in [
+        "peer_id",
+        "label",
+        "cli_name",
+        "device_name",
+        "workspace",
+        "room",
+        "hub",
+        "health",
+        "safety_note",
+    ] {
+        assert!(v.get(field).is_some(), "missing {field}");
+    }
+    assert!(
+        v["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == v["peer_id"])
+    );
+    assert_eq!(v["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(v["channels"][0]["room_id"], v["room"]);
+}
+
+#[test]
+fn chainable_prompts_keep_display_data_and_tokens_out_of_public_text() {
+    let c = Client::new();
+    let reg = c.json(&[
+        "thread",
+        "register",
+        "--label",
+        "review | tab",
+        "--device",
+        "host|name",
+    ]);
+    assert_public_registration(&reg);
+    let public = c.json(&["--as-peer", "T1", "card"]);
+    assert_eq!(public["prompt"], reg["prompt"]);
+    assert!(!c.ok(&["--as-peer", "T1", "card"]).contains('|'));
+    assert!(public.get("invite").is_none());
+    assert!(!public["prompt"].as_str().unwrap().contains("review | tab"));
+    let human = c.ok(&["thread", "register"]);
+    let block = human
+        .split_once("```text\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    assert_eq!(block, public["prompt"]);
+    assert!(!human.contains('|'));
+    for field in [
+        "Peer ID",
+        "Label",
+        "CLI",
+        "Device",
+        "Workspace",
+        "Room",
+        "Hub",
+        "Health",
+        "Authorized peers",
+        "Authorized channels",
+        "thread leave",
+    ] {
+        assert!(human.contains(field));
+    }
+    let db = rusqlite::Connection::open_with_flags(
+        c.home().join("bus/local/bus.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM enrollment_tokens", [], |row| {
+            row.get::<_, usize>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 0);
+    let private = c.json(&["--as-peer", "T1", "card", "--invite"]);
+    assert_eq!(count(), 1);
+    assert_eq!(private["invite_ttl_seconds"], 300);
+    let warning = private["invite_warning"].as_str().unwrap();
+    assert!(warning.contains("Sensitive") && warning.contains("single-use"));
+    let p = private["prompt"].as_str().unwrap();
+    assert_prompt(p);
+    assert!(p.contains(private["invite"].as_str().unwrap()));
+    assert_eq!(p.matches("--token=").count(), 1);
+    assert_eq!(c.json(&["--as-peer", "T1", "card"]), public);
+    assert_eq!(count(), 1);
+}
+
+#[test]
+fn setup_marks_only_executable_path_matches_and_prefers_them() {
+    let c = Client::new();
+    let dir = c.home().join("bin");
+    fs::create_dir(&dir).unwrap();
+    for tool in ["claude", "opencode"] {
+        let file = dir.join(if cfg!(windows) {
+            format!("{tool}.cmd")
+        } else {
+            tool.to_string()
+        });
+        fs::write(&file, b"must never be run").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    fs::create_dir(dir.join("codex")).unwrap();
+    fs::write(dir.join("gemini"), b"not executable").unwrap();
+    let mut child = c
+        .cmd()
+        .env("PATH", &dir)
+        .arg("setup")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"local\n\n").unwrap();
+    let res = child.wait_with_output().unwrap();
+    let text = String::from_utf8(res.stderr).unwrap();
+    assert!(
+        text.contains("claude (installed)")
+            && text.contains("opencode (installed)")
+            && text.contains("[claude,opencode]"),
+        "{text}"
+    );
+    assert!(!text.contains("codex (installed)") && !text.contains("gemini (installed)"));
+    assert!(text.contains("Room (") && text.contains("setup cancelled"));
 }

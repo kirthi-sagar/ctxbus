@@ -149,7 +149,7 @@ fn table(v: &Value, wide: bool) {
                 "ROOM ID",
                 "DEVICE ID",
                 "MODE",
-                "CPU (cores/score)",
+                "CPU (count/score)",
                 "RAM MiB",
                 "DISK",
                 "SEQ",
@@ -285,10 +285,10 @@ pub fn doctor(v: &Value) {
         println!("Transport  {}", text(&v["lanes"]));
     }
     println!(
-        "Hardware   {} ({})  {} cores  {} MiB RAM  disk {}",
+        "Hardware   {} ({})  {}  {} MiB RAM  disk {}",
         text(&h["cpu_model"]),
         text(&h["cpu_arch"]),
-        h["vcpus"],
+        text(&h["cpu_description"]),
         h["ram_total_mb"],
         text(&h["disk_tier"])
     );
@@ -467,4 +467,51 @@ pub fn reused(v: &Value) {
         text(&v["target"]),
         text(&v["seq"])
     );
+}
+
+pub fn invite_prompt(v: &Value) {
+    if let Some(warning) = v["invite_warning"].as_str() {
+        println!("{warning}");
+    }
+    println!(
+        "Next-agent prompt\n```text\n{}\n```",
+        v["prompt"].as_str().unwrap_or_default()
+    );
+}
+
+pub fn registration(v: &Value) {
+    let field = |key: &str| text(&v[key]).replace('|', " ");
+    for (title, key) in [
+        ("Peer ID", "peer_id"),
+        ("Label", "label"),
+        ("CLI", "cli_name"),
+        ("Device", "device_name"),
+        ("Workspace", "workspace"),
+        ("Room", "room"),
+        ("Hub", "hub"),
+        ("Health", "health"),
+    ] {
+        println!("{title:<11}{}", field(key));
+    }
+    if let Some(cmd) = v["mcp_command"].as_str() {
+        println!("Thread MCP {cmd}");
+    }
+    println!("Authorized peers");
+    for p in rows(&v["peers"]) {
+        println!(
+            "  {}  {}",
+            peer_name(p).replace('|', " "),
+            text(&p["state"])
+        );
+    }
+    println!("Authorized channels");
+    for c in rows(&v["channels"]) {
+        println!(
+            "  {}  {} members",
+            text(&c["room_id"]),
+            text(&c["member_count"])
+        );
+    }
+    invite_prompt(v);
+    println!("{}", field("safety_note"));
 }

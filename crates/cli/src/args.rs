@@ -94,7 +94,7 @@ pub enum Command {
         /// Hub address (local 127.0.0.1:8788, other workspaces use a free loopback port).
         #[arg(long)]
         lan: Option<SocketAddr>,
-        /// Print a single-use room invite for five minutes.
+        /// Print a public connection card. Use card --invite for a private credential.
         #[arg(long)]
         invite: bool,
         #[arg(long, default_value = "shared:general")]

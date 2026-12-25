@@ -9,7 +9,7 @@ Threads use ctxbus signed messages through the CLI or MCP over stdio. No separat
 Linux x86_64 (GNU) or macOS arm64, using curl and tar
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kirthi-sagar/ctxbus/main/install.sh | sh
+( set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/kirthi-sagar/ctxbus/main/install.sh -o "$f"; sh "$f" )
 ```
 
 Windows x64, using PowerShell
@@ -47,7 +47,7 @@ In one terminal run
 ctxbus setup
 ```
 
-Choose **local** for one computer, **lan** to host on a reachable private IP, or **join** to enroll with an existing hub. Choose one or more coding CLIs separated by commas and enter the shared room, for example `shared:general`. Use the same room in different tools. Choosing a different CLI program does not require changing the room name. Confirm whether to configure MCP and install the skill.
+Choose **local** for one computer, **lan** to host on a reachable private IP, or **join** to enroll with an existing hub. Setup marks executable matches on PATH with `(installed)` and suggests them by default. Choose any supported coding CLIs separated by commas and enter the shared room, for example `shared:general`. Use the same room in different tools. Choosing a different CLI program does not require changing the room name. Confirm whether to configure MCP and install the skill.
 
 The default local workspace uses loopback ports 8787 for the dashboard and 8788 for the hub. Other workspaces use free loopback ports unless you set `--bind` or `--lan` explicitly.
 
@@ -59,7 +59,7 @@ In the same terminal run
 ctxbus card
 ```
 
-Paste the prompt into an enrolled coding CLI. It includes a shell fallback for clients without MCP. The default card shares the room name and hub address. It contains no credentials. Check those details before sharing them.
+Copy the fenced text into the next coding CLI. The prompt includes installer commands, room coordinates and instructions for reporting authorized peers and channels. Each new thread can issue another public card. The same text is available as `prompt` in JSON from `card`, `thread register` and peer `join`. It includes a shell fallback for clients without MCP. The default card shares the room name and hub address. It contains no credentials. Check those details before sharing them.
 
 ## Connect only the threads you choose
 
@@ -105,7 +105,7 @@ With `--json`, live watch and setup write one JSON value per update. Prompts and
 
 ## Rooms and display names
 
-New workspaces start in `shared:general`. A single CLI slug such as `--room checkout-api` expands to `shared:checkout-api` in the selected workspace. Use `app:checkout-api` for a separate scope. The legacy `register --cli A --ctx a` form still selects `A:a`.
+Regular threads default to `shared:general`. A single CLI slug such as `--room checkout-api` expands to `shared:checkout-api` in the selected workspace. Use `app:checkout-api` for a separate scope. The legacy `register --cli A --ctx a` form still selects `A:a`.
 
 ```sh
 ctxbus setup --room-label General --no-device-name
@@ -145,10 +145,13 @@ OpenCode respects XDG_CONFIG_HOME. Close config editors before installing. Exist
 Start a hub with a concrete private address on the host. The dashboard stays on loopback by default. Allow the chosen hub port over UDP and TCP between the machines.
 
 ```sh
-ctxbus start --lan 192.168.1.10:8788 --room shared:general --invite
+ctxbus start --lan 192.168.1.10:8788
+ctxbus thread register --room shared:general
+# Replace T1 with the returned ID
+ctxbus --as-peer T1 card --invite
 ```
 
-You can also run `ctxbus card --invite` on a host with a selected local peer. Send the private join command separately from the public prompt. Each invite works once for five minutes in its assigned workspace and room. Prefer the hidden token prompt in `ctxbus setup` on shared machines since command arguments can appear in history. After running the join command on the other computer, use
+Only `card --invite` adds a credential to the prompt. Treat the entire result as sensitive, including both `invite` and `prompt` in JSON. Give it only to the intended recipient through a private channel. After joining, forward only the new public prompt. The older `start --invite` flag now prints a public card and guidance. Each invite works once for five minutes in its assigned workspace and room. Prefer the hidden token prompt in `ctxbus setup` on shared machines since command arguments can appear in history. After running the join command on the other computer, use
 
 ```sh
 ctxbus connect gemini

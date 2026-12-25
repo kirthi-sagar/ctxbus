@@ -28,7 +28,7 @@ pub async fn serve(
     no_console: bool,
     bind: SocketAddr,
     lan: SocketAddr,
-    invite: Option<(RoomId, bool)>,
+    invite: Option<RoomId>,
     child: bool,
 ) -> Result<()> {
     // Retain the lock through Tokio teardown. Stop observes the OS closing
@@ -144,7 +144,7 @@ pub async fn join(
     let id = h.key(peer.clone(), true)?;
     let hardware = h.hardware(disk)?;
     let device = DeviceId::fresh();
-    let fields = display.fields("shell", None);
+    let fields = display.fields(&channels::detect_cli(), None).sanitized();
     let mut client = Transport::default()
         .join_device(
             token,
@@ -187,7 +187,28 @@ pub async fn join(
     ] {
         result[key] = saved[key].clone();
     }
-    h.emit(output::join, result)
+    if role != EnrollmentRole::Peer {
+        return h.emit(output::join, result);
+    }
+    // The credentials are already durable. A discovery outage must not
+    // cause a retry of the consumed enrollment credential.
+    let peers = client.room_request(epoch, store::RoomRequest::Peers).await;
+    let channels = client
+        .room_request(epoch, store::RoomRequest::Channels)
+        .await;
+    result["health"] = json!(if peers.is_ok() && channels.is_ok() {
+        "connected"
+    } else {
+        "joined, discovery incomplete"
+    });
+    prompt::discovery(
+        &mut result,
+        &room,
+        peers.unwrap_or_default(),
+        channels.unwrap_or_default(),
+    );
+    prompt::attach(&mut result, &room, addr, None);
+    h.emit(output::registration, result)
 }
 fn relation(s: &args::Send) -> Result<Option<MessageRelation>> {
     let target = || -> Result<MessageId> {
@@ -392,8 +413,11 @@ pub async fn doctor(h: &Home) -> Result<()> {
         lanes = json!({"ipc":ipc,"quic_udp":udp,"https_sse":https});
         reachable = ipc && https;
     }
+    let hardware = h.hardware(None)?;
+    let mut report = json!(hardware);
+    report["cpu_description"] = json!(cpu::report(hardware.vcpus));
     h.emit(output::doctor,
-        json!({"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":h.hardware(None)?,"daemon_running":online,"lanes":lanes}),
+        json!({"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":report,"daemon_running":online,"lanes":lanes}),
     )?;
     if !reachable {
         return Err("transport health check failed".into());

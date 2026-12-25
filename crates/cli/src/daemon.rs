@@ -108,7 +108,7 @@ pub async fn stop(h: &Home) -> Result<()> {
     Ok(())
 }
 
-pub fn report(h: &Home, info: Value, invite: Option<(RoomId, bool)>) -> Result<()> {
+pub fn report(h: &Home, info: Value, invite: Option<RoomId>) -> Result<()> {
     let addr: SocketAddr = serde_json::from_value(info["address"].clone())?;
     if h.json {
         println!("{info}");
@@ -123,8 +123,8 @@ pub fn report(h: &Home, info: Value, invite: Option<(RoomId, bool)>) -> Result<(
             println!("Private operator link {url}");
         }
     }
-    if let Some((room, issue)) = invite {
-        onboarding::show(h, addr, &room, issue)?;
+    if let Some(room) = invite {
+        onboarding::show(h, addr, &room)?;
     }
     Ok(())
 }
@@ -135,7 +135,7 @@ pub async fn start(
     no_console: bool,
     bind: SocketAddr,
     lan: SocketAddr,
-    invite: Option<(RoomId, bool)>,
+    invite: Option<RoomId>,
 ) -> Result<()> {
     let launch = h.lock("launch.lock")?;
     if available(h)?.is_none() {

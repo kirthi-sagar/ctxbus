@@ -249,6 +249,8 @@ pub async fn run(h: &Home, dry: bool, purge: bool) -> Result<()> {
             }
         }
         if purge {
+            // Windows cannot remove a workspace with our daemon.lock still open.
+            drop(guards);
             for home in homes {
                 check(&home.dir)?;
                 check_tree(&home.dir)?;
