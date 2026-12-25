@@ -212,6 +212,14 @@ async fn joined_room_reads_and_writes_across_fallback() {
     let mut listeners = listen(hub.clone()).await;
     let mut first = join(&token(&hub, &listeners), id("P1")).await.unwrap();
     let mut second = join(&token(&hub, &listeners), id("P2")).await.unwrap();
+    let notify = || R::Notifications {
+        only: Some(room()),
+        after: None,
+        max_hops: 6,
+    };
+    let baseline = second.room_request(1, notify()).await.unwrap();
+    assert_eq!(second.lane(), Lane::Quic);
+    assert!(baseline[0]["latest"].is_null());
     let publish = |version| R::Publish {
         key: "shared".into(),
         value: serde_json::json!(version),
@@ -234,5 +242,9 @@ async fn joined_room_reads_and_writes_across_fallback() {
         .await
         .unwrap();
     assert_eq!(page["events"][0]["origin_peer_id"], "P2");
+    let notifications = second.room_request(1, notify()).await.unwrap();
+    assert_eq!(notifications[0]["head_seq"], 2);
+    assert!(notifications[0]["latest"].is_null());
+    assert_eq!(second.lane(), Lane::Https);
     assert_eq!(first.lane(), Lane::Https);
 }

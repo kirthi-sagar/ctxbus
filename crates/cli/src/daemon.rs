@@ -160,6 +160,8 @@ pub async fn start(
         .arg(lan.to_string());
     if no_console {
         cmd.arg("--no-console");
+    } else {
+        cmd.arg("--operator");
     }
     #[cfg(windows)]
     {

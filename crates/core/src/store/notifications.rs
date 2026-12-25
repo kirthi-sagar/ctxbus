@@ -1,0 +1,112 @@
+//! Notification reads never materialize an envelope or enter a content session.
+use super::*;
+
+pub const NOTIFICATION_PAGE: usize = 128;
+
+#[derive(Serialize, Deserialize)]
+pub struct Doorbell {
+    pub seq: Seq,
+    pub origin_peer_id: PeerId,
+    pub target_peer_id: Option<PeerId>,
+    pub delivery_mode: DeliveryMode,
+    pub hop_count: u8,
+    pub max_hops: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Notification {
+    pub room_id: RoomId,
+    pub head_seq: Seq,
+    pub held: bool,
+    pub archive_anchor_seq: Seq,
+    pub joined_seq: Seq,
+    pub latest: Option<Doorbell>,
+}
+
+impl Store {
+    pub(super) fn notifications(
+        &self,
+        a: &CommitAuthority,
+        only: Option<RoomId>,
+        after: Option<RoomId>,
+        max_hops: u8,
+    ) -> Result<Value> {
+        // Pin membership, mode, holds and event visibility to one SQLite snapshot.
+        let tx = self.db.unchecked_transaction()?;
+        let p = principal(&tx, &a.peer_id)?;
+        if counter(&tx, "coordinator_epoch")? != a.coordinator_epoch {
+            return Err(Error::StaleEpoch);
+        }
+        if p.mode != DeliveryMode::Auto || !policy(&tx, &p, &p.room)?.capabilities.read {
+            return Err(Error::Denied);
+        }
+        let anchor = counter(&tx, "archive_anchor_seq")?;
+        // Seek backwards in idx_events_ws_room_seq. Apply all permanent filters
+        // before LIMIT so an unrelated or exhausted event cannot hide a wake.
+        let mut stmt = tx.prepare_cached(
+            "SELECT a.room_id,r.head_seq,a.joined_seq,
+             EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||a.room_id) AND meta_value='1'),
+             e.seq,e.origin_peer_id,json_extract(e.payload_json,'$.data.target_peer_id'),
+             e.hop_count,e.max_hops
+             FROM room_acl a JOIN rooms r USING(workspace_id,room_id)
+             LEFT JOIN sync_cursors c USING(workspace_id,room_id,peer_id)
+             LEFT JOIN context_events e ON e.seq=(
+               SELECT m.seq FROM context_events m
+               WHERE m.workspace_id=a.workspace_id AND m.room_id=a.room_id
+                 AND m.seq>max(a.joined_seq,?3,coalesce(c.applied_seq,0))
+                 AND m.visibility_tier>=max(a.access_tier,?4)
+                 AND m.event_kind='user_input' AND m.origin_peer_id<>a.peer_id
+                 AND m.hop_count<min(m.max_hops,?5)
+                 AND json_extract(m.payload_json,'$.data.delivery_mode')='auto'
+                 AND coalesce(json_extract(m.payload_json,'$.data.target_peer_id'),a.peer_id)=a.peer_id
+               ORDER BY m.seq DESC LIMIT 1)
+             WHERE a.workspace_id=?1 AND a.peer_id=?2 AND a.revoked_at_ms IS NULL
+               AND json_extract(a.capabilities_json,'$.read') AND a.room_id>?6
+               AND (?7 IS NULL OR a.room_id=?7)
+             ORDER BY a.room_id LIMIT ?8")?;
+        let mut rows = stmt.query(params![
+            self.workspace.as_str(),
+            p.peer_id.as_str(),
+            anchor,
+            p.tier as u8,
+            max_hops,
+            after.map(|r| r.canonical()).unwrap_or_default(),
+            only.as_ref().map(RoomId::canonical),
+            NOTIFICATION_PAGE
+        ])?;
+        let mut page = Vec::new();
+        while let Some(row) = rows.next()? {
+            let latest = if let Some(seq) = row.get(4)? {
+                Some(Doorbell {
+                    seq,
+                    origin_peer_id: PeerId::new(&row.get::<_, String>(5)?)?,
+                    target_peer_id: row
+                        .get::<_, Option<String>>(6)?
+                        .as_deref()
+                        .map(PeerId::new)
+                        .transpose()?,
+                    delivery_mode: DeliveryMode::Auto,
+                    hop_count: row.get(7)?,
+                    max_hops: row.get(8)?,
+                })
+            } else {
+                None
+            };
+            page.push(Notification {
+                room_id: row.get::<_, String>(0)?.parse()?,
+                head_seq: row.get(1)?,
+                joined_seq: row.get(2)?,
+                held: row.get(3)?,
+                archive_anchor_seq: anchor,
+                latest,
+            });
+        }
+        drop(rows);
+        drop(stmt);
+        self.finish_read(tx)?;
+        if only.is_some() && page.is_empty() {
+            return Err(Error::Denied);
+        }
+        Ok(object!(page))
+    }
+}

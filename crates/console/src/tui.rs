@@ -107,7 +107,7 @@ pub async fn watch(
         let mut lines = vec![
             Line::styled(
                 format!(
-                    "ctxbus  {} / {} · {} members ({room})   {}  active {}  epoch {}  seq {}  WAL {} B  archive {}  hold {}",
+                    "ctxbus operator  {} / {} · {} members ({room})   {}  active {}  epoch {}  seq {}  WAL {} B  archive {}  hold {}",
                     category(r).1,
                     room_name(r, &room),
                     r["member_count"],

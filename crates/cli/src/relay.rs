@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
-use store::RoomRequest as R;
+use store::{NOTIFICATION_PAGE, Notification, RoomRequest as R};
 use transport::Identity;
 
 trait TerminalDriver {
@@ -130,26 +130,29 @@ impl Cursor {
             ..Default::default()
         }
     }
-    fn observe(&mut self, peer: &PeerId, event: &Value) {
-        let Some(seq) = event["seq"].as_u64().filter(|n| *n > self.after) else {
-            return;
-        };
-        self.after = seq;
-        let data = &event["payload"]["data"];
-        if event["event_kind"] != "user_input"
-            || event["origin_peer_id"]
-                .as_str()
-                .is_none_or(|s| s == peer.as_str())
-            || data["delivery_mode"] != "auto"
-            || (!data["target_peer_id"].is_null() && data["target_peer_id"] != peer.as_str())
-        {
-            return;
+    fn observe(&mut self, peer: &PeerId, row: &Notification, max_hops: u8) {
+        let floor = row.archive_anchor_seq.max(row.joined_seq);
+        self.after = self.after.max(floor);
+        self.pending = self.pending.filter(|b| b.seq > floor);
+        if let Some(e) = &row.latest {
+            if e.seq > self.after
+                && e.seq <= row.head_seq
+                && e.origin_peer_id != *peer
+                && e.target_peer_id.as_ref().is_none_or(|id| id == peer)
+                && e.delivery_mode == DeliveryMode::Auto
+                && e.hop_count < e.max_hops.min(max_hops)
+            {
+                self.pending = Some(Bell {
+                    seq: e.seq,
+                    hops: e.hop_count.into(),
+                    limit: e.max_hops.into(),
+                });
+            }
+        } else {
+            // The server no longer has an eligible unread event (ack or ACL change).
+            self.pending = None;
         }
-        self.pending = Some(Bell {
-            seq,
-            hops: event["hop_count"].as_u64().unwrap_or(u64::MAX),
-            limit: event["max_hops"].as_u64().unwrap_or(0),
-        });
+        self.after = self.after.max(row.head_seq);
     }
 }
 #[derive(Debug, PartialEq)]
@@ -193,18 +196,38 @@ fn can_enter(o: &Relay, before: &str, echo: &str, line: &str) -> bool {
             .is_some_and(|p| p.trim_end() == before.trim_end())
 }
 
-fn selected(rows: &Value, only: Option<&RoomId>) -> Result<Vec<RoomId>> {
-    let mut rooms = Vec::new();
-    for row in rows.as_array().ok_or("invalid channel directory")? {
-        let room: RoomId = serde_json::from_value(row["room_id"].clone())?;
-        if only.is_none_or(|r| r == &room) {
-            rooms.push(room)
+async fn retry<T>(mut read: impl AsyncFnMut() -> Result<T>) -> Result<T> {
+    let mut delay = 1;
+    loop {
+        match read().await {
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<transport::Failure>(),
+                    Some(transport::Failure::Offline)
+                ) =>
+            {
+                eprintln!("Relay offline. Retrying in {delay}s");
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                delay = (delay * 2).min(30);
+            }
+            result => return result,
         }
     }
-    if only.is_some() && rooms.is_empty() {
-        return Err("channel unavailable or unauthorized".into());
+}
+
+// Also warns if Ctrl-C cancels the future between typing and Enter.
+struct Injection {
+    confirmed: bool,
+}
+impl Drop for Injection {
+    fn drop(&mut self) {
+        if self.confirmed {
+            return;
+        }
+        eprintln!(
+            "Relay interrupted. Literal text may already be in the pane. Inspect it before pressing Enter."
+        );
     }
-    Ok(rooms)
 }
 
 enum Source {
@@ -231,32 +254,41 @@ impl Source {
             Self::Remote(s, epoch, _) => Ok(s.room_request(*epoch, req).await?),
         }
     }
-    async fn auto(&mut self) -> Result<bool> {
-        if let Self::Local(db, id) = self {
-            return Ok(db.registered_peer(&id.peer, &id.public())?.mode == DeliveryMode::Auto);
+    async fn batch(&mut self, only: Option<&RoomId>, max_hops: u8) -> Result<Vec<Notification>> {
+        let mut after = None;
+        let mut all = Vec::new();
+        loop {
+            let page: Vec<Notification> = serde_json::from_value(
+                self.get(R::Notifications {
+                    only: only.cloned(),
+                    after: after.clone(),
+                    max_hops,
+                })
+                .await?,
+            )?;
+            let n = page.len();
+            if n > NOTIFICATION_PAGE || only.is_some() && n != 1 {
+                return Err("invalid notification batch".into());
+            }
+            for row in page {
+                if only.is_some_and(|r| r != &row.room_id)
+                    || after
+                        .as_ref()
+                        .is_some_and(|prev: &RoomId| prev.canonical() >= row.room_id.canonical())
+                {
+                    return Err("invalid channel order or scope".into());
+                }
+                after = Some(row.room_id.clone());
+                all.push(row);
+            }
+            if n < NOTIFICATION_PAGE {
+                return Ok(all);
+            }
         }
-        let rows = self.get(R::Directory).await?;
-        Ok(rows.as_array().is_some_and(|rows| {
-            rows.iter()
-                .any(|p| p["id"] == self.peer().as_str() && p["mode"] == "auto")
-        }))
     }
-    async fn scoped(&mut self, room: &RoomId, req: R) -> Result<Value> {
-        self.get(R::InChannel {
-            channel: Some(room.clone()),
-            request: Box::new(req),
-        })
-        .await
-    }
-    async fn status(&mut self, room: &RoomId) -> Result<(u64, bool)> {
-        let s = self.scoped(room, R::Status { state: None }).await?;
-        Ok((
-            s["seq"].as_u64().ok_or("missing room head")?,
-            s["held"] != false,
-        ))
-    }
-    async fn ready(&mut self, room: &RoomId) -> Result<bool> {
-        Ok(self.auto().await? && !self.status(room).await?.1)
+    async fn ready(&mut self, room: &RoomId, b: Bell, max_hops: u8) -> Result<bool> {
+        let rows = self.batch(Some(room), max_hops).await?;
+        Ok(!rows[0].held && rows[0].latest.as_ref().is_some_and(|e| e.seq == b.seq))
     }
 }
 
@@ -288,7 +320,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     let only = o.channel.as_deref().map(|s| h.room(s)).transpose()?;
     let id = h.selected(choice)?;
     let (mut source, period) = if let Some((mut session, _)) = remote::open(h, &id)? {
-        let (epoch, role) = session.profile().await?;
+        let (epoch, role) = retry(async || Ok(session.profile().await?)).await?;
         if role != EnrollmentRole::Peer {
             return Err("terminal enrollment required".into());
         }
@@ -299,9 +331,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     } else {
         (Source::Local(Box::new(h.db()?), id), 250)
     };
-    if !source.auto().await? {
-        return Err("relay requires Auto mode".into());
-    }
+    let mut warned = false;
     let mut cursors = BTreeMap::new();
     let mut baseline_done = false;
     if o.dry_run {
@@ -320,9 +350,9 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        let rooms = selected(&source.get(R::Channels).await?, only.as_ref())?;
+        let rows = retry(async || source.batch(only.as_ref(), o.max_hops).await).await?;
+        let rooms: std::collections::BTreeSet<_> = rows.iter().map(|r| &r.room_id).collect();
         cursors.retain(|r, _| rooms.contains(r));
-        let auto = source.auto().await?;
         let mut rang = false;
         let tail = match &driver {
             Some(d) => d.capture_tail()?,
@@ -332,36 +362,22 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             previous = tail.clone();
             changed = Instant::now()
         }
-        for room in rooms {
+        let refusal = blocked(&tail, &o);
+        if !refusal {
+            warned = false;
+        }
+        for row in rows {
+            let room = &row.room_id;
             let channel = room.canonical();
-            let (head, held) = source.status(&room).await?;
             let cursor = cursors
                 .entry(room.clone())
-                .or_insert_with(|| Cursor::discovered(head, baseline_done));
-            if held || !auto {
-                cursor.pending = None;
-                cursor.after = cursor.after.max(head);
-                if o.dry_run {
-                    println!("{channel} paused (HOLD or Manual)")
+                .or_insert_with(|| Cursor::discovered(row.head_seq, baseline_done));
+            cursor.observe(source.peer(), &row, o.max_hops);
+            if row.held {
+                if o.dry_run && cursor.pending.is_some() {
+                    println!("{channel} paused (HOLD)");
                 }
                 continue;
-            }
-            if cursor.after < head {
-                let page = source
-                    .scoped(
-                        &room,
-                        R::Events {
-                            after: cursor.after,
-                            limit: 128,
-                        },
-                    )
-                    .await?;
-                for event in page["events"].as_array().ok_or("invalid event page")? {
-                    cursor.observe(source.peer(), event);
-                }
-                cursor.after = cursor
-                    .after
-                    .max(page["through_seq"].as_u64().ok_or("missing cursor")?);
             }
             if rang {
                 continue;
@@ -372,8 +388,8 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 &channel,
                 b,
                 Gate {
-                    auto,
-                    held,
+                    auto: true,
+                    held: false,
                     tail: &tail,
                     stable_ms: changed.elapsed().as_millis(),
                     elapsed_ms: cursor.last.map_or(u128::MAX, |t| t.elapsed().as_millis()),
@@ -383,22 +399,31 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 println!("{channel} seq={} {action:?}", b.seq);
             }
             match action {
-                Action::Wait => continue,
+                Action::Wait => {
+                    if refusal && !warned {
+                        eprintln!(
+                            "Relay waiting: busy, permission, confirmation or password marker in pane tail."
+                        );
+                        warned = true;
+                    }
+                    continue;
+                }
                 Action::Skip => cursor.pending = None,
                 Action::Ring(line) => {
                     if !o.dry_run
                         && let Some(d) = &driver
                     {
-                        if !source.ready(&room).await? {
+                        if !retry(async || source.ready(room, b, o.max_hops).await).await? {
                             continue;
                         }
                         if d.capture_tail()? != tail {
                             changed = Instant::now();
                             break;
                         }
+                        let mut injection = Injection { confirmed: false };
                         d.send_literal(&line)?;
                         tokio::time::sleep(Duration::from_millis(75)).await;
-                        if !source.ready(&room).await? {
+                        if !source.ready(room, b, o.max_hops).await? {
                             return Err("relay paused before Enter".into());
                         }
                         let echo = d.capture_tail()?;
@@ -408,6 +433,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                             );
                         }
                         d.send_enter()?;
+                        injection.confirmed = true;
                     }
                     cursor.pending = None;
                     cursor.last = Some(Instant::now());
@@ -415,6 +441,9 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                     changed = Instant::now();
                 }
             }
+        }
+        if !baseline_done && o.dry_run {
+            println!("Relay baseline ready");
         }
         baseline_done = true;
     }
@@ -477,55 +506,60 @@ mod tests {
         }
         assert!(valid("a-B_12.c:d") && valid(&"a".repeat(390)));
     }
+    fn notification(seq: u64) -> Notification {
+        Notification {
+            room_id: ROOM.parse().unwrap(),
+            head_seq: seq,
+            held: false,
+            archive_anchor_seq: 0,
+            joined_seq: 0,
+            latest: Some(store::Doorbell {
+                seq,
+                origin_peer_id: PeerId::new("T2").unwrap(),
+                target_peer_id: None,
+                delivery_mode: DeliveryMode::Auto,
+                hop_count: 0,
+                max_hops: 6,
+            }),
+        }
+    }
     #[test]
     fn startup_skips_history_but_new_channel_rings_first_message() {
         let me = PeerId::new("T1").unwrap();
-        let first = json!({
-            "event_kind":"user_input", "origin_peer_id":"T2", "seq":1,
-            "hop_count":0, "max_hops":6, "payload":{"data":{"delivery_mode":"auto"}}
-        });
         let mut startup = Cursor::discovered(1, false);
-        startup.observe(&me, &first);
+        startup.observe(&me, &notification(1), 6);
         assert!(startup.pending.is_none());
-
-        let mut new_dm = Cursor::discovered(1, true);
-        new_dm.observe(&me, &first);
-        let action = decide_action(
-            &options(&[]),
-            "local:dm:abc",
-            new_dm.pending.unwrap(),
-            idle_gate(),
-        );
+        let mut dm = Cursor::discovered(1, true);
+        dm.observe(&me, &notification(1), 6);
         assert!(
-            matches!(action, Action::Ring(line) if line.contains("channel=local:dm:abc seq=1 "))
+            matches!(decide_action(&options(&[]), "local:dm:abc",dm.pending.unwrap(),idle_gate()), Action::Ring(line) if line.contains("channel=local:dm:abc seq=1 "))
         );
     }
 
     #[test]
     fn per_channel_head_self_and_dedup() {
         let me = PeerId::new("T1").unwrap();
-        let event = |seq: u64, from: &str| json!({"event_kind":"user_input","origin_peer_id":from,"seq":seq,"hop_count":1,"max_hops":6,"payload":{"data":{"delivery_mode":"auto","payload":{"text":"evil | draft"}}}});
         let mut a = Cursor::at(40);
         let mut b = Cursor::at(40);
-        a.observe(&me, &event(40, "T2"));
-        a.observe(&me, &event(41, "T1"));
+        a.observe(&me, &notification(40), 6);
+        let mut own = notification(41);
+        own.latest.as_mut().unwrap().origin_peer_id = me.clone();
+        a.observe(&me, &own, 6);
         assert!(a.pending.is_none());
-        let next = event(42, "T2");
-        a.observe(&me, &next);
-        let bell = a.pending.take().unwrap();
-        assert_eq!(
-            decide_action(&options(&[]), ROOM, bell, idle_gate()),
-            decide_action(&options(&[]), ROOM, BELL, idle_gate())
-        );
-        a.observe(&me, &next);
+        a.observe(&me, &notification(42), 6);
+        let mut wrong = notification(43);
+        wrong.latest.as_mut().unwrap().target_peer_id = Some(PeerId::new("T3").unwrap());
+        a.observe(&me, &wrong, 6);
+        let mut exhausted = notification(44);
+        exhausted.latest.as_mut().unwrap().hop_count = 2;
+        a.observe(&me, &exhausted, 2);
+        assert_eq!(a.pending.take().unwrap().seq, 42);
+        a.observe(&me, &notification(42), 6);
         assert!(a.pending.is_none());
-        b.observe(&me, &next);
+        b.observe(&me, &notification(42), 6);
         assert_eq!(b.pending.unwrap().seq, 42);
-        let mut wrong = event(43, "T2");
-        wrong["payload"]["data"]["target_peer_id"] = json!("T3");
-        a.observe(&me, &wrong);
-        assert!(a.pending.is_none());
     }
+
     #[test]
     fn hold_manual_hops_and_cooldown() {
         let o = options(&[]);
@@ -616,13 +650,28 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn single_channel_requires_exact_membership() {
-        let rows = json!([{"room_id":"shared:general"},{"room_id":"local:dm:abc"}]);
-        let room = RoomId::parse(ROOM).unwrap();
-        assert_eq!(selected(&rows, Some(&room)).unwrap(), [room]);
-        assert!(selected(&rows, Some(&RoomId::parse("other:shared:general").unwrap())).is_err());
+    #[tokio::test(start_paused = true)]
+    async fn offline_retries_but_auth_fails_immediately() {
+        let mut calls = 0;
+        let start = tokio::time::Instant::now();
+        let result: Result<()> = retry(async || {
+            calls += 1;
+            Err(if calls <= 2 {
+                transport::Failure::Offline
+            } else {
+                transport::Failure::Auth
+            }
+            .into())
+        })
+        .await;
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<transport::Failure>(),
+            Some(transport::Failure::Auth)
+        ));
+        assert_eq!(calls, 3);
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
     }
+
     #[cfg(unix)]
     #[test]
     fn pane_id_is_not_a_command() {

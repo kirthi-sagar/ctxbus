@@ -59,7 +59,22 @@ async fn main() -> std::process::ExitCode {
         }
     }
 }
-async fn run(o: Options) -> Result<()> {
+async fn run(mut o: Options) -> Result<()> {
+    if o.operator {
+        if !matches!(
+            o.command,
+            Command::Start { .. } | Command::Watch { .. } | Command::Peers { .. }
+        ) {
+            return Err("--operator applies only to start, watch or peers".into());
+        }
+        o.as_peer = Some("T0".into());
+    }
+    let operator = o
+        .as_peer
+        .clone()
+        .or_else(|| std::env::var("CTXBUS_PEER").ok())
+        .as_deref()
+        == Some("T0");
     let ws = WorkspaceId::new(&o.workspace)?;
     if let Command::Connect {
         display,
@@ -86,6 +101,7 @@ async fn run(o: Options) -> Result<()> {
     } else {
         Home::new(ws, o.json)?
     };
+    let mut local_identity = None;
     if matches!(
         o.command,
         Command::Mcp
@@ -101,6 +117,7 @@ async fn run(o: Options) -> Result<()> {
         }
         // Reject retired identities before entering a local operator view.
         h.db()?.registered_peer(&id.peer, &id.public())?;
+        local_identity = Some(id);
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
@@ -136,6 +153,10 @@ async fn run(o: Options) -> Result<()> {
             invite,
             room,
         } => {
+            if bind.is_some() && !operator && !no_console {
+                return Err("dashboard --bind requires --operator or --as-peer T0".into());
+            }
+            let no_console = no_console || !operator;
             let bind = bind.unwrap_or_else(|| h.loopback(8787));
             let lan = lan.unwrap_or_else(|| h.loopback(8788));
             if daemon_child {
@@ -251,24 +272,46 @@ async fn run(o: Options) -> Result<()> {
                 h.register(room, mode.parse()?, disk_tier, display.fields(name, None))?,
             )
         }
-        Command::Send(s) => service::send(&h, h.selected(o.as_peer)?, s).await,
+        Command::Send(s) => {
+            let targeted = s.peer.is_some();
+            service::send(&h, h.selected(o.as_peer)?, s).await?;
+            if targeted && !h.json {
+                println!(
+                    "--peer targets a recipient in the shared room. Room readers can see it. Use ctxbus dm for privacy."
+                );
+            }
+            Ok(())
+        }
         Command::Peers {
             room,
             waiting,
             wide,
         } => {
             let room = scope(room)?.map(|r| r.canonical());
-            let mut view = h.board()?.view(0).await?;
-            if let Some(peers) = view["peers"].as_array_mut() {
+            let id = local_identity.ok_or("local identity required")?;
+            let mut directory = if id.peer == root() {
+                h.board()?.view(0).await?["peers"].take()
+            } else {
+                let mut db = h.db()?;
+                let p = db.registered_peer(&id.peer, &id.public())?;
+                if room.as_ref().is_some_and(|r| *r != p.room.canonical()) {
+                    return Err("select the enrolled room".into());
+                }
+                db.room_request(
+                    &CommitAuthority {
+                        peer_id: id.peer.clone(),
+                        ..auth(&db)?
+                    },
+                    store::RoomRequest::Directory,
+                )?
+            };
+            if let Some(peers) = directory.as_array_mut() {
                 peers.retain(|p| {
                     room.as_ref().is_none_or(|r| p["room"] == *r)
                         && (!waiting || p["state"] == "waiting_on_user")
                 })
             }
-            h.emit(
-                if wide { output::wide } else { output::peers },
-                view["peers"].take(),
-            )
+            h.emit(if wide { output::wide } else { output::peers }, directory)
         }
         Command::Changelog { room } => {
             let id = h.selected(o.as_peer)?;
@@ -362,9 +405,9 @@ async fn run(o: Options) -> Result<()> {
                 )
             }
         }
-        Command::Watch { once, room } if once || h.json => {
+        Command::Watch { once, room } if once || h.json || !operator => {
             use corebus::store::RoomRequest as R;
-            let id = h.selected(o.as_peer)?;
+            let id = local_identity.ok_or("local identity required")?;
             let mut db = h.db()?;
             let p = db.registered_peer(&id.peer, &id.public())?;
             let selected = scope(room)?.unwrap_or_else(|| p.room.clone());
@@ -394,7 +437,7 @@ async fn run(o: Options) -> Result<()> {
                 loop {
                     let page = db.events_after(&id.peer, &selected, after, 256)?;
                     for e in page.events {
-                        println!("{}", json!({"Event":e}));
+                        h.emit(output::update, json!({"Event":e}))?;
                     }
                     after = page.through_seq;
                     tokio::select! { _=tokio::signal::ctrl_c()=>break, _=tokio::time::sleep(std::time::Duration::from_secs(1))=>{} }

@@ -3,6 +3,8 @@ mod channels;
 pub use channels::{ChannelInfo, ChannelSession, FlowApproval};
 mod display;
 pub use display::{PeerDisplay, display_label, short_hostname};
+mod notifications;
+pub use notifications::{Doorbell, NOTIFICATION_PAGE, Notification};
 mod room;
 pub use room::RoomRequest;
 mod blackboard;

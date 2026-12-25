@@ -475,3 +475,82 @@ fn legacy_operator_label_and_retirement_preserve_chain() {
     let events = db.events_after(&root.peer_id, &room(), 0, 10).unwrap();
     assert_eq!(events.events[0].room_id.canonical(), "local:A:a");
 }
+
+#[test]
+fn notification_page_filters_hops_visibility_ack_and_late_members() {
+    let (_d, mut db, admin) = fixture();
+    let b = join(&mut db, &admin, "B", "A:a");
+    let late = join(&mut db, &admin, "Late", "A:a");
+    let notify = |room: &RoomId| Request::Notifications {
+        only: Some(room.clone()),
+        after: None,
+        max_hops: 2,
+    };
+    let first = submit(&mut db, &admin, &message()).unwrap().seq;
+    let mut exhausted = message();
+    exhausted.hop_count = 2;
+    submit(&mut db, &admin, &exhausted).unwrap();
+    let mut restricted = fact("private", "sensitive", 0);
+    restricted.visibility_tier = Some(AccessTier::Admin);
+    db.put_fact(&admin, restricted).unwrap();
+    let mut hidden = message();
+    hidden
+        .payload
+        .referenced_keys
+        .push(FactKey::new("private").unwrap());
+    submit(&mut db, &admin, &hidden).unwrap();
+    let rows = db.room_request(&b, notify(&room())).unwrap();
+    assert_eq!(rows[0]["latest"]["seq"], first);
+    db.advance_cursor(&b, &room(), first).unwrap();
+    assert!(db.room_request(&b, notify(&room())).unwrap()[0]["latest"].is_null());
+    let g = db
+        .create_group(&admin, "private", std::slice::from_ref(&b.peer_id))
+        .unwrap();
+    let mut prior = message();
+    prior.to_room = g.clone();
+    let floor = submit(&mut db, &admin, &prior).unwrap().seq;
+    db.add_group_member(&admin, &g, &late.peer_id).unwrap();
+    let rows = db.room_request(&late, notify(&g)).unwrap();
+    assert_eq!(rows[0]["joined_seq"], floor);
+    assert!(rows[0]["latest"].is_null());
+    let mut new = message();
+    new.to_room = g.clone();
+    let seq = submit(&mut db, &admin, &new).unwrap().seq;
+    assert_eq!(
+        db.room_request(&late, notify(&g)).unwrap()[0]["latest"]["seq"],
+        seq
+    );
+    db.revoke_room_access(&admin, &late.peer_id, &g).unwrap();
+    assert!(matches!(
+        db.room_request(&late, notify(&g)),
+        Err(Error::Denied)
+    ));
+}
+
+#[test]
+fn notification_batches_are_bounded_and_resume_after_canonical_room_id() {
+    let (_d, mut db, a) = fixture();
+    let b = join(&mut db, &a, "B", "A:a");
+    let n = store::NOTIFICATION_PAGE;
+    for _ in 0..n {
+        db.create_group(&a, "meeting", std::slice::from_ref(&b.peer_id))
+            .unwrap();
+    }
+    let page = |after| Request::Notifications {
+        only: None,
+        after,
+        max_hops: 6,
+    };
+    let first = db.room_request(&b, page(None)).unwrap();
+    assert_eq!(first.as_array().unwrap().len(), n);
+    let last: RoomId = serde_json::from_value(first[n - 1]["room_id"].clone()).unwrap();
+    let next = db.room_request(&b, page(Some(last.clone()))).unwrap();
+    assert_eq!(next.as_array().unwrap().len(), 1);
+    let final_room: RoomId = serde_json::from_value(next[0]["room_id"].clone()).unwrap();
+    assert!(final_room.canonical() > last.canonical());
+    db.bind_fence(std::sync::Arc::new(std::sync::RwLock::new(2)));
+    assert!(matches!(
+        db.room_request(&b, page(None)),
+        Err(Error::StaleEpoch)
+    ));
+}

@@ -834,7 +834,7 @@ fn nonlocal_hubs_choose_free_ports_and_uninstall_stops_both() {
     let _stop = Stop(&c);
     let mut ports = std::collections::BTreeSet::new();
     for ws in ["one", "two"] {
-        let v = c.json(&["--workspace", ws, "start"]);
+        let v = c.json(&["--workspace", ws, "start", "--operator"]);
         let dashboard = v["dashboard"]
             .as_str()
             .unwrap()

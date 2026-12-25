@@ -41,6 +41,33 @@ struct Network {
     retry: Option<Instant>,
     failures: u32,
 }
+// reqwest also reports TLS handshake failures as connect errors. Retry only
+// concrete network failures, never an unknown connect or certificate error.
+fn offline_request(e: &reqwest::Error) -> bool {
+    use std::{
+        error::Error,
+        io::{Error as IoError, ErrorKind::*},
+    };
+    let mut cause = e.source();
+    while let Some(err) = cause {
+        if let Some(io) = err.downcast_ref::<IoError>() {
+            return matches!(
+                io.kind(),
+                ConnectionRefused
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | NetworkUnreachable
+                    | HostUnreachable
+                    | NetworkDown
+                    | TimedOut
+                    | BrokenPipe
+            );
+        }
+        cause = err.source();
+    }
+    e.is_timeout()
+}
+
 impl Network {
     fn new(c: Credentials, id: &Identity) -> Result<Self> {
         let cfg = identity::tls(
@@ -105,7 +132,7 @@ impl Network {
             self.credentials.address.port()
         );
         let resp = self.http.post(url).body(bytes).send().await.map_err(|e| {
-            if e.is_timeout() {
+            if offline_request(&e) {
                 Failure::Offline
             } else {
                 Failure::Auth

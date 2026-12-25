@@ -49,9 +49,9 @@ ctxbus setup
 
 Choose **local** for one computer, **lan** to host on a reachable private IP, or **join** to enroll with an existing hub. Setup marks executable matches on PATH with `(installed)` and suggests them by default. Choose any supported coding CLIs separated by commas and enter the shared room, for example `shared:general`. Use the same room in different tools. Choosing a different CLI program does not require changing the room name. Confirm whether to configure MCP and install the skill.
 
-The default local workspace uses loopback ports 8787 for the dashboard and 8788 for the hub. Other workspaces use free loopback ports unless you set `--bind` or `--lan` explicitly.
+The default local workspace uses loopback ports 8787 for the optional dashboard and 8788 for the hub. Other workspaces use free loopback ports unless you set `--bind` or `--lan` explicitly.
 
-Setup starts a background hub without the web console. Use `ctxbus setup --foreground` to stay attached. Setup reuses an existing daemon in the same workspace. Use `ctxbus start` separately first if you want the dashboard. Restart your coding CLI to load the configuration.
+Setup starts a background hub without the web console. Use `ctxbus setup --foreground` to stay attached. Setup reuses an existing daemon in the same workspace. Use `ctxbus start --operator` separately first on main if you want the dashboard. Restart your coding CLI to load the configuration.
 
 In the same terminal run
 
@@ -196,6 +196,10 @@ export PATH="$PWD/target/release:$PATH"
 ctxbus start  # initializes the workspace on first use
 ```
 
+On **main**, plain `start` runs the hub without an administrative dashboard. Use `ctxbus start --operator` for the private dashboard and `ctxbus watch --operator` for the administrative TUI. Explicitly selecting T0 also enables these views. Stop an existing hub before changing dashboard mode. A regular local peer gets a read-only live stream with `watch` and the same room permissions with `watch --once`. Its `peers` directory covers the enrolled room. Published v0.4.1 uses the earlier dashboard and TUI defaults.
+
+`send --peer T2` directs delivery within a shared room. Other authorized room readers can see the message. Use `ctxbus dm T2 "message"` for a private conversation.
+
 By default `ctxbus start` returns after the hub binds its listeners. A second start reports the existing hub. Use `ctxbus start --foreground` with systemd, containers or a debugger. Stop with Ctrl-C when attached, or use these commands from another shell.
 
 ```sh
@@ -207,7 +211,7 @@ ctxbus --json stop
 
 The workspace directory holds the private `pid`, `run.key` and background `daemon.log`. A fresh background start replaces the log. Stop checks the workspace lock and asks that run to exit without signaling a PID. A stale PID file alone cannot stop a process.
 
-Open the private operator link printed at startup. Treat the output of `ctxbus --json start` as sensitive too. The randomly generated session token stays in the URL fragment until the page stores it for the tab. Protect that link and the terminal logs. The session expires after 12 hours. Restart the daemon for a fresh link. All assets are embedded. The default dashboard listens on 127.0.0.1 port 8787. Use `--no-console` for the headless daemon.
+When the dashboard is enabled, open the private operator link printed at startup. Treat the JSON startup output as sensitive too. The randomly generated session token stays in the URL fragment until the page stores it for the tab. Protect that link and the terminal logs. The session expires after 12 hours. Restart the daemon for a fresh link. All assets are embedded. The default dashboard listens on 127.0.0.1 port 8787. Use `--no-console` for the headless daemon.
 
 In another terminal with the same PATH and data root, run
 
@@ -229,9 +233,23 @@ ctxbus watch
 
 Use a distinct registration and CTXBUS_PEER in each terminal. The default identity is the last selected registration when the environment variable and `--as-peer` are absent. T0 is the bootstrap operator for the local data root. Keep the directory private. Operator commands use that authority. Each workspace has its own database and CA. Use `--workspace NAME` consistently. Manual sends import history in the same room. Set your coding CLI's stdio server command to `ctxbus mcp` for an Auto identity. See the [drop-in skill](crates/adapters/skills/ctxbus/SKILL.md).
 
-A successful send records admission. The bus does not run an arbitrary command from a message. The receiving CLI polls and publishes findings. Holds block ordinary claims and new outbound dispatches while retaining history and control access. They do not undo running effects. In watch, Tab selects the room, w filters waiting terminals, h toggles room hold, H toggles global hold, n cycles conflict versions, Enter keeps the selected sibling, and q exits. Stuck means a running task has had no update for two minutes or a terminal explicitly reported that state. Hardware rows are sorted by sequence, cores, CPU score, RAM and disk. Registration alone does not establish a fresh heartbeat.
+A successful send records admission. The bus does not run an arbitrary command from a message. The receiving CLI polls and publishes findings. Holds block ordinary claims and new outbound dispatches while retaining history and control access. They do not undo running effects. In the operator TUI, Tab selects the room, w filters waiting terminals, h toggles room hold, H toggles global hold, n cycles conflict versions, Enter keeps the selected sibling, and q exits. Stuck means a running task has had no update for two minutes or a terminal explicitly reported that state. Hardware rows are sorted by sequence, cores, CPU score, RAM and disk. Registration alone does not establish a fresh heartbeat.
 
-For a disposable isolation, conflict resolution and failover walkthrough, run `ctxbus demo`. Run `ctxbus mcp` under an MCP client that owns stdin and stdout.
+### Experimental relay on main
+
+Build the current branch on both hub and client. Published v0.4.1 lacks the notification query and relay. Preview with an Auto identity on any OS. Live keyboard input requires tmux on Unix (Linux or macOS). Windows supports preview only.
+
+```sh
+ctxbus --as-peer T1 relay --dry-run
+ctxbus --as-peer T1 relay --channel general --profile codex --pane %3 --dry-run
+ctxbus --as-peer T1 relay --channel general --profile codex --pane %3
+```
+
+Replace `%3` with the exact tmux pane ID. Without a pane, preview assumes an idle prompt. The relay checks routing metadata only. Preview sends no keys. The live relay types a fixed poll instruction and presses Enter. Prompt matching cannot identify the foreground application reliably. Use a dedicated pane, supervise it and stop the relay with Ctrl-C before switching applications. Inspect any unsent text after an interruption.
+
+The first poll skips existing history. New channels start at their authorized, unarchived history boundary. HOLD coalesces unread work into one wake on release while the relay stays running. Manual peers stay silent. Transient outages retry with delays up to 30 seconds. Authorization failures stop the relay. After restarting, check missed messages with `watch --once`. A per-message hop check cannot bound an entire exchange of fresh replies.
+
+For a disposable isolation, conflict resolution and failover walkthrough, run `ctxbus demo`. All three voters run in one process. Losing that process or host stops the whole demonstration. Run `ctxbus mcp` under an MCP client that owns stdin and stdout.
 
 ## Architecture
 
@@ -255,14 +273,14 @@ For v0.4.0, the workspace passed **263 tests** on instabox-gfg (4 AMD EPYC vCPUs
 
 - Embedded voters share a process. Cross-host Raft RPC is absent. Replicating sparse database images increases disk and memory use with history size.
 - Virtual disks can report Unknown. Override the tier only with reliable storage information.
-- There is no auto-wake relay for idle threads. Check for new messages with `ctxbus watch` or `ctxbus_poll`.
+- Published v0.4.1 has no auto-wake relay. Use `ctxbus watch --once` or `ctxbus_poll`. The development branch includes the experimental relay described above.
 - On the local VM, timestamp counter skew can trip OpenRaft debug assertions. Pin affected tests to one CPU with `taskset -c 0`.
 
 ## LAN and recovery
 
 Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token "$TOKEN" --room shared:general`. The joined profile uses the pinned server. Operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
 
-Standby and voter enrollment records the requested role. M3 replication still runs within one process, uses sparse database images and has no cross-host Raft RPC. Enrollment does not start replication. Run `ctxbus demo` to exercise local isolation, CAS and actual embedded three-voter failover on disposable data. Dashboard telemetry reflects the attached writer. A standalone server reports no standby or witness.
+Standby and voter enrollment records the requested role. M3 replication still runs within one process, uses sparse database images and has no cross-host Raft RPC. Enrollment does not start replication. The embedded voters cannot keep the service running through loss of the host or process. Run `ctxbus demo` to exercise local isolation, CAS and actual embedded three-voter failover on disposable data. Dashboard telemetry reflects the attached writer. A standalone server reports no standby or witness.
 
 Only after externally fencing the old primary, use `ctxbus promote --standby-db PATH --fenced-epoch N` with a separate synchronized store and matching local operator key. It verifies the chain and advances that file's epoch. It leaves service cutover and re-pairing to the operator. Run `ctxbus status` for the daemon RSS when running or the invoking process RSS otherwise. Doctor checks both network lanes when the daemon is active and reports null lanes while offline.
 

@@ -8,6 +8,10 @@ on:
         description: Existing v* tag to build
         required: true
         type: string
+      replace_assets:
+        description: Recovery only. Replace assets for an existing release.
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -30,6 +34,16 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
       - run: cargo build --release --locked --bin ctxbus
+      - name: Check executable version against tag
+        shell: bash
+        run: |
+          binary=target/release/ctxbus
+          if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
+          version=$("$binary" --version)
+          if [[ "${version%$'\r'}" != "ctxbus ${TAG#v}" ]]; then
+            echo "Version mismatch for $TAG. Built $version" >&2
+            exit 1
+          fi
       - name: Package native executable
         shell: bash
         run: |
@@ -63,12 +77,17 @@ jobs:
       - name: Attach archives and SHA-256 manifest
         working-directory: dist
         env:
+          RECOVERY: ${{ github.event_name == 'workflow_dispatch' && inputs.replace_assets }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           sha256sum *.tar.gz *.zip > SHA256SUMS
           sha256sum -c SHA256SUMS
           if gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ "$RECOVERY" != true ]]; then
+              echo "Release already exists. Use manual recovery only after reviewing existing assets." >&2
+              exit 1
+            fi
             gh release upload "$TAG" *.tar.gz *.zip SHA256SUMS --clobber
           else
             gh release create "$TAG" --verify-tag --title "ctxbus $TAG" --generate-notes *.tar.gz *.zip SHA256SUMS

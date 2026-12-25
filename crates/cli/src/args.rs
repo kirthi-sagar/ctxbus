@@ -16,6 +16,9 @@ pub struct Options {
     /// Signing terminal (defaults to CTXBUS_PEER or last registration).
     #[arg(long, global = true)]
     pub as_peer: Option<String>,
+    /// Explicit local T0 mode for start, watch or peers.
+    #[arg(long, global = true, conflicts_with = "as_peer")]
+    pub operator: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -81,7 +84,7 @@ pub enum Command {
     },
     /// Initialize this workspace and private CA.
     Init,
-    /// Run embedded IPC, QUIC/HTTPS and the operator dashboard.
+    /// Run the hub. Add --operator to enable the administrative dashboard.
     Start {
         /// Stay attached for service managers and debugging.
         #[arg(long)]
@@ -176,9 +179,9 @@ pub enum Command {
         #[arg(long)]
         room: Option<String>,
     },
-    /// Interactive terminal swimlanes.
+    /// Stream selected peer activity. Use --operator for administrative swimlanes.
     Watch {
-        /// Print one remote sample and exit.
+        /// Print one sample and exit.
         #[arg(long)]
         once: bool,
         #[arg(long)]
@@ -214,6 +217,7 @@ pub struct Send {
     #[arg(long)]
     pub to: String,
     #[arg(long)]
+    /// Target a recipient inside the shared room. This is not private. Use ctxbus dm for confidentiality.
     pub peer: Option<String>,
     #[arg(long,value_parser=["independent","follow_up","amend","cancel"])]
     pub relation: Option<String>,

@@ -342,7 +342,14 @@ fn smoke_home_fits_unix_socket_address() {
 #[test]
 fn background_start_duplicate_and_graceful_stop() {
     let h = Home::new();
-    let args = ["start", "--bind", "127.0.0.1:0", "--lan", "127.0.0.1:0"];
+    let args = [
+        "start",
+        "--operator",
+        "--bind",
+        "127.0.0.1:0",
+        "--lan",
+        "127.0.0.1:0",
+    ];
     struct Stop<'a>(&'a Home);
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
@@ -594,4 +601,237 @@ fn operator_shares_only_the_approved_fact() {
             && page.contains("approval_event_id")
             && !page.contains("internal discussion")
     );
+}
+
+struct Preview {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+impl Drop for Preview {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Preview {
+    fn start(h: &Home, extra: &[&str]) -> Self {
+        let mut child = h
+            .command()
+            .args([
+                "--as-peer",
+                "T1",
+                "relay",
+                "--dry-run",
+                "--debounce-ms",
+                "0",
+                "--cooldown-ms",
+                "0",
+            ])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines() {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        let preview = Self { child, lines };
+        assert_eq!(preview.next(), "Relay baseline ready");
+        preview
+    }
+    fn next(&self) -> String {
+        self.lines
+            .recv_timeout(Duration::from_secs(10))
+            .expect("relay exited or stopped reporting")
+    }
+}
+fn three_threads() -> Home {
+    let h = Home::new();
+    for label in ["Dev", "Review", "Ops"] {
+        h.ok(&["thread", "register", "--label", label]);
+    }
+    h
+}
+#[test]
+fn relay_after_archive_wakes_new_dm_without_tainting_other_sends() {
+    use ctxbus_core::{store::*, *};
+    let h = three_threads();
+    h.ok(&["--as-peer", "T2", "send", "--to", "general", "historical"]);
+    let preview = Preview::start(&h, &[]);
+    let mut db = Store::open(
+        &h.root().join("local/bus.db"),
+        StoreConfig {
+            workspace: WorkspaceId::default(),
+            now_ms: 1000,
+        },
+    )
+    .unwrap();
+    let mut a = CommitAuthority {
+        coordinator_epoch: db.epoch().unwrap(),
+        peer_id: PeerId::new("T0").unwrap(),
+        now_ms: 1000,
+    };
+    let head = db.head().unwrap();
+    assert!(head > 0);
+    db.archive(&a, head).unwrap();
+    h.ok(&["--as-peer", "T2", "dm", "T1", "private text sentinel"]);
+    let wake = preview.next();
+    assert!(
+        wake.contains("Ring(") && wake.contains("local:dm:") && !wake.contains("sentinel"),
+        "{wake}"
+    );
+    a.peer_id = PeerId::new("T1").unwrap();
+    let query = |only| RoomRequest::Notifications {
+        only,
+        after: None,
+        max_hops: 6,
+    };
+    let rows = db.room_request(&a, query(None)).unwrap();
+    assert!(!rows.to_string().contains("sentinel"));
+    let dm = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| !r["latest"].is_null())
+        .unwrap();
+    assert_eq!(dm["archive_anchor_seq"], head);
+    assert_eq!(dm["latest"]["origin_peer_id"], "T2");
+    assert_eq!(dm["latest"]["target_peer_id"], "T1");
+    assert_eq!(dm["latest"].as_object().unwrap().len(), 6);
+    let room: RoomId = serde_json::from_value(dm["room_id"].clone()).unwrap();
+    a.peer_id = PeerId::new("T3").unwrap();
+    assert!(matches!(
+        db.room_request(&a, query(Some(room.clone()))),
+        Err(Error::Denied)
+    ));
+    assert!(
+        !h.raw(&[
+            "--as-peer",
+            "T3",
+            "relay",
+            "--dry-run",
+            "--channel",
+            &room.canonical()
+        ])
+        .status
+        .success()
+    );
+    h.ok(&["--as-peer", "T1", "send", "--to", "general", "public"]);
+    h.ok(&["--as-peer", "T1", "dm", "T3", "separate"]);
+    h.ok(&[
+        "--as-peer",
+        "T2",
+        "send",
+        "--to",
+        "general",
+        "after rotation",
+    ]);
+    assert!(preview.next().contains("local:shared:general"));
+    // A real content read must still impose the private-channel constraint.
+    h.ok(&[
+        "--as-peer",
+        "T1",
+        "watch",
+        "--once",
+        "--room",
+        &room.canonical(),
+    ]);
+    assert!(
+        !h.raw(&["--as-peer", "T1", "send", "--to", "general", "blocked"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn relay_hold_coalesces_and_later_wrong_recipient_cannot_erase_pending() {
+    let h = three_threads();
+    let preview = Preview::start(&h, &["--channel", "general"]);
+    h.ok(&["hold", "on", "--room", "general"]);
+    h.ok(&["--as-peer", "T2", "send", "--to", "general", "one"]);
+    assert!(preview.next().contains("paused"));
+    let last = h.ok(&["--as-peer", "T2", "send", "--to", "general", "two"]);
+    h.ok(&[
+        "--as-peer",
+        "T2",
+        "send",
+        "--to",
+        "general",
+        "--peer",
+        "T3",
+        "unrelated",
+    ]);
+    assert!(preview.next().contains("paused"));
+    h.ok(&["hold", "off", "--room", "general"]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let line = preview.next();
+        assert!(Instant::now() < deadline, "{line}");
+        if !line.contains("paused") {
+            assert!(
+                line.contains(&format!("seq={} Ring(", last["seq"])),
+                "{line} {last}"
+            );
+            break;
+        }
+    }
+    assert!(matches!(
+        preview.lines.recv_timeout(Duration::from_millis(800)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+}
+
+#[test]
+fn local_peer_watch_and_directory_never_switch_to_operator() {
+    let h = three_threads();
+    h.ok(&["register", "--room", "outside", "--label", "unrelated"]);
+    let peers = h.ok(&["--as-peer", "T2", "peers"]);
+    assert_eq!(peers.as_array().unwrap().len(), 3);
+    assert!(!peers.to_string().contains("unrelated"));
+    assert!(
+        !h.raw(&["--as-peer", "T2", "peers", "--room", "outside"])
+            .status
+            .success()
+    );
+    for flags in [&[][..], &["--once"]] {
+        let out = h.raw(
+            &[
+                &["--as-peer", "T2", "watch", "--room", "outside"][..],
+                flags,
+            ]
+            .concat(),
+        );
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("denied"),
+            "{out:?}"
+        );
+    }
+    assert!(
+        !h.raw(&["--as-peer", "T2", "watch", "--operator"])
+            .status
+            .success()
+    );
+    assert!(
+        !h.raw(&["--as-peer", "T2", "start", "--bind", "127.0.0.1:0"])
+            .status
+            .success()
+    );
+    let sent = h.raw(&[
+        "--as-peer",
+        "T2",
+        "send",
+        "--to",
+        "general",
+        "--peer",
+        "T1",
+        "hello",
+    ]);
+    assert!(sent.status.success() && String::from_utf8_lossy(&sent.stdout).contains("ctxbus dm"));
 }

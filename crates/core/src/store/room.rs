@@ -12,6 +12,11 @@ pub enum RoomRequest {
         request: Box<RoomRequest>,
     },
     Channels,
+    Notifications {
+        only: Option<RoomId>,
+        after: Option<RoomId>,
+        max_hops: u8,
+    },
     OpenDm {
         peer: PeerId,
     },
@@ -92,6 +97,11 @@ impl Store {
         Ok(match request {
             InChannel { .. } => return Err(Error::Invalid("nested channel request")),
             Channels => object!(self.list_channels(id)?),
+            Notifications {
+                only,
+                after,
+                max_hops,
+            } => self.notifications(a, only, after, max_hops)?,
             OpenDm { peer } => object!({"channel":self.ensure_dm(a,&peer)?.canonical()}),
             CreateGroup { label, members } => {
                 if !members.iter().any(|m| m != id) {

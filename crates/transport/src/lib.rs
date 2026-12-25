@@ -299,6 +299,22 @@ mod tests {
                 ),
             )
         };
+        let notify = |only| R::Notifications {
+            only,
+            after: None,
+            max_hops: 6,
+        };
+        assert!(matches!(call(2, notify(None)).await, Reply::Denied));
+        assert!(matches!(
+            call(1, notify(Some("A:d".parse().unwrap()))).await,
+            Reply::Denied
+        ));
+        let Reply::Room(batch) = call(1, notify(None)).await else {
+            panic!("notifications")
+        };
+        assert_eq!(batch.as_array().unwrap().len(), 1);
+        assert!(batch[0]["latest"].is_null());
+        assert!(!batch.to_string().contains("operator-only"));
         assert!(matches!(call(2, R::Peers).await, Reply::Denied));
         let Reply::Room(peers) = call(1, R::Peers).await else {
             panic!("peers")
@@ -361,6 +377,7 @@ mod tests {
         );
         db.revoke_room_access(&admin, &id.peer, &room()).unwrap();
         assert!(matches!(call(1, R::Peers).await, Reply::Denied));
+        assert!(matches!(call(1, notify(None)).await, Reply::Denied));
     }
     #[tokio::test]
     async fn authenticated_dispatch_replay_and_snapshot() {
