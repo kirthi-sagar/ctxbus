@@ -120,6 +120,10 @@ struct Cursor {
     last: Option<Instant>,
 }
 impl Cursor {
+    fn discovered(head: u64, baseline_done: bool) -> Self {
+        Self::at(if baseline_done { 0 } else { head })
+    }
+
     fn at(head: u64) -> Self {
         Self {
             after: head,
@@ -299,6 +303,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
         return Err("relay requires Auto mode".into());
     }
     let mut cursors = BTreeMap::new();
+    let mut baseline_done = false;
     if o.dry_run {
         eprintln!(
             "Relay preview: no keys will be sent{}",
@@ -332,7 +337,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             let (head, held) = source.status(&room).await?;
             let cursor = cursors
                 .entry(room.clone())
-                .or_insert_with(|| Cursor::at(head));
+                .or_insert_with(|| Cursor::discovered(head, baseline_done));
             if held || !auto {
                 cursor.pending = None;
                 cursor.after = cursor.after.max(head);
@@ -411,6 +416,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 }
             }
         }
+        baseline_done = true;
     }
 }
 
@@ -471,6 +477,30 @@ mod tests {
         }
         assert!(valid("a-B_12.c:d") && valid(&"a".repeat(390)));
     }
+    #[test]
+    fn startup_skips_history_but_new_channel_rings_first_message() {
+        let me = PeerId::new("T1").unwrap();
+        let first = json!({
+            "event_kind":"user_input", "origin_peer_id":"T2", "seq":1,
+            "hop_count":0, "max_hops":6, "payload":{"data":{"delivery_mode":"auto"}}
+        });
+        let mut startup = Cursor::discovered(1, false);
+        startup.observe(&me, &first);
+        assert!(startup.pending.is_none());
+
+        let mut new_dm = Cursor::discovered(1, true);
+        new_dm.observe(&me, &first);
+        let action = decide_action(
+            &options(&[]),
+            "local:dm:abc",
+            new_dm.pending.unwrap(),
+            idle_gate(),
+        );
+        assert!(
+            matches!(action, Action::Ring(line) if line.contains("channel=local:dm:abc seq=1 "))
+        );
+    }
+
     #[test]
     fn per_channel_head_self_and_dedup() {
         let me = PeerId::new("T1").unwrap();
