@@ -180,7 +180,24 @@ fn install(dest: &Path, release: &Release, bytes: &[u8]) -> Result<()> {
     }
     file.sync_all()?;
     drop(file);
+    verify_stage(&stage.0, &release.tag)?;
     replace(&stage.0, dest)
+}
+fn verify_stage(path: &Path, tag: &str) -> Result<()> {
+    let expected = format!("ctxbus {}", tag.strip_prefix('v').ok_or("invalid version")?);
+    let output = Process::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!("cannot run staged {expected} ({e}). Check OS and runtime compatibility. Existing binary unchanged")
+        })?;
+    if !output.status.success()
+        || std::str::from_utf8(&output.stdout)?.trim_end_matches(['\r', '\n']) != expected
+    {
+        return Err(format!("staged executable failed --version (expected {expected}, status {}). Check runtime compatibility. Existing binary unchanged",output.status).into());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -547,7 +564,19 @@ mod tests {
         let archive = format!("{name}.{}", if cfg!(windows) { "zip" } else { "tar.gz" });
         let src = d.path().join(&name);
         fs::create_dir(&src).unwrap();
-        fs::write(src.join(bin), b"new").unwrap();
+        let fixture = d.path().join("fixture.rs");
+        fs::write(&fixture,r#"fn main(){assert_eq!(std::env::args().nth(1).unwrap(),"--version");println!("ctxbus 0.0.1");}"#).unwrap();
+        assert!(
+            Process::new("rustc")
+                .arg(&fixture)
+                .arg("-o")
+                .arg(src.join(bin))
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::remove_file(fixture).unwrap();
+        let executable = fs::read(src.join(bin)).unwrap();
         fs::write(src.join("README.md"), b"extra").unwrap();
         assert!(
             tar()
@@ -577,7 +606,7 @@ mod tests {
         .await
         .unwrap();
         assert!(result.updated);
-        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert_eq!(fs::read(&dest).unwrap(), executable);
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
         #[cfg(unix)]
         {
@@ -589,6 +618,41 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn failed_stage_or_incorrect_version_preserves_install() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ctxbus");
+        fs::write(&dest, "old").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o700)).unwrap();
+        let name = format!("ctxbus-v0.0.1-{LINUX}");
+        fs::create_dir(d.path().join(&name)).unwrap();
+        for script in ["echo ctxbus 0.0.1; exit 1", "echo ctxbus 0.0.2"] {
+            fs::write(
+                d.path().join(&name).join("ctxbus"),
+                format!("#!/bin/sh\n{script}\n"),
+            )
+            .unwrap();
+            assert!(
+                tar()
+                    .current_dir(d.path())
+                    .args(["-czf", "test.tar.gz", &name])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let bytes = fs::read(d.path().join("test.tar.gz")).unwrap();
+            let release = select(&manifest("v0.0.1", &bytes), LINUX, Some("v0.0.1")).unwrap();
+            assert!(
+                install(&dest, &release, &bytes)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("failed --version")
+            );
+            assert_eq!(fs::read(&dest).unwrap(), b"old");
+        }
+    }
     #[test]
     fn restart_hint_only_for_updated_workspace_with_live_lock() {
         let d = tempfile::tempdir().unwrap();

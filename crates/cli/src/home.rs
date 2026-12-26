@@ -141,12 +141,16 @@ impl Home {
     }
     pub fn init(&self) -> Result<()> {
         let _lock = self.lock("init.lock")?;
-        if self.path().exists() {
+        if self.path().try_exists()? {
+            self.ca()?;
             let db = self.db()?;
             db.registered_peer(&root(), &self.key(root(), false)?.public())?;
             return Ok(());
         }
-        let _ca = self.ca()?;
+        if self.dir.join("T0.key").try_exists()? {
+            return Err("Workspace database missing. Restore your database and CA from backup before starting.".into());
+        }
+        transport::Authority::initialize(&self.dir.join("ca"))?;
         let key = self.key(root(), true)?;
         let reg = PeerRegistration {
             id: root(),

@@ -201,6 +201,12 @@ fn table(v: &Value, wide: bool) {
     }
 }
 pub fn status(v: &Value) {
+    for room in rows(&v["budget_exhausted"]) {
+        println!(
+            "Warning: {} exchange budget exhausted. Automatic wakes paused until a human resets the exchange.",
+            text(room)
+        );
+    }
     if v.get("room").is_some() {
         println!(
             "{}  {}  epoch {}  seq {}  hold {}",
@@ -211,19 +217,30 @@ pub fn status(v: &Value) {
             on(&v["held"])
         );
     } else {
-        println!(
-            "{}  {}  epoch {}  seq {}",
-            text(&v["workspace"]),
-            text(&v["mode"]),
-            v["epoch"],
-            v["seq"]
-        );
-        println!(
-            "Daemon {}  WAL {} bytes  archive seq {}",
-            daemon(v),
-            v["wal_bytes"],
-            v["archive_seq"]
-        );
+        if v.get("mode").is_some() {
+            println!(
+                "{}  {}  epoch {}  seq {}",
+                text(&v["workspace"]),
+                text(&v["mode"]),
+                v["epoch"],
+                v["seq"]
+            );
+            println!(
+                "Daemon {}  WAL {} bytes  archive seq {}",
+                daemon(v),
+                v["wal_bytes"],
+                v["archive_seq"]
+            );
+        } else {
+            println!(
+                "{}  {}  epoch {}  seq {}  Daemon {}",
+                text(&v["workspace"]),
+                text(&v["peer_id"]),
+                v["epoch"],
+                v["seq"],
+                daemon(v)
+            );
+        }
         let process = if v["daemon_running"] == true {
             "Daemon"
         } else {

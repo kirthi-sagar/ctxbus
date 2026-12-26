@@ -4,7 +4,7 @@ M2 provides local IPC, LAN enrollment, TLS 1.3, authenticated request dispatch a
 
 ## Starting a host
 
-1. Open a private host directory with `Authority::open`. On Unix the directory must have mode 0700. On Windows supply a user-private directory with a restrictive inherited ACL. Protect the entire directory, including the issuance and revocation records. Keep backups of the CA key and certificate together.
+1. Create a new private CA directory with `Authority::initialize`. Reopen the intact pair with `Authority::open`. On Unix the directory must have mode 0700. On Windows supply a user-private directory with a restrictive inherited ACL. Protect the entire directory, including the issuance and revocation records. Keep backups of the CA key and certificate together.
 2. Run `local::serve` for the local socket or Windows pipe. Unix clients must have the same effective UID. Use a unique socket name. On Windows use the local pipe prefix `\\.\pipe\ctxbus-` and an alphanumeric or hyphenated suffix.
 3. Keep the handle from `Listeners::bind` alive. UDP and TCP share the selected port number. The server uses separate server-auth certificates for QUIC and HTTPS. Refresh the listeners before their 24-hour leaf certificates expire.
 4. Mint a token using `Hub::token` and encode it for a private channel. Never log the token. It contains the private root's public certificate, its SHA-256 fingerprint, the workspace, address and the single-use 256-bit enrollment secret. The host stores a digest of the secret. Anyone who can replace the whole token can replace its trust anchor.

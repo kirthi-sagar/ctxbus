@@ -9,7 +9,7 @@ fn id(s: &str) -> Arc<Identity> {
 }
 fn setup() -> (tempfile::TempDir, Arc<Hub>) {
     let (d, db, root) = fixture();
-    let ca = Authority::open(&d.path().join("ca")).unwrap();
+    let ca = Authority::initialize(&d.path().join("ca")).unwrap();
     let hub = Hub::new(db, ca, root.peer_id);
     (d, hub)
 }

@@ -209,7 +209,7 @@ impl Store {
                             .label
                     )
                 };
-                object!({"peer_id":id,"room_label":label,"workspace":room.workspace(),"room":room.canonical(),"epoch":a.coordinator_epoch,"seq":self.room_head(room)?,"held":operator::held(&self.db,&room.canonical())?,"archive_seq":self.archive_anchor()?.seq})
+                object!({"budget_exhausted":self.status_metadata(a,false)?["budget_exhausted"],"peer_id":id,"room_label":label,"workspace":room.workspace(),"room":room.canonical(),"epoch":a.coordinator_epoch,"seq":self.room_head(room)?,"held":operator::held(&self.db,&room.canonical())?,"archive_seq":self.archive_anchor()?.seq})
             }
             SetDisplay(display) => {
                 self.set_display(a, display)?;
@@ -226,6 +226,13 @@ impl Store {
                         meta(&self.db, &format!("state:{peer}")).unwrap_or_else(|_| "idle".into())
                     };
                     let mut entry = self.display_fields(peer.as_str(), &room.canonical(), wide)?;
+                    if wide
+                        && entry["room_label"].is_null()
+                        && let Some(label) =
+                            display::operator_label(peer.as_str(), &room.canonical())
+                    {
+                        entry["room_label"] = object!(label);
+                    }
                     entry["id"] = object!(peer);
                     entry["room"] = object!(room.canonical());
                     entry["state"] = object!(state);
@@ -251,7 +258,8 @@ impl Store {
             }
             Events { after, limit } => {
                 let page = self.events_after(id, room, after, limit.min(512))?;
-                object!({"through_seq":page.through_seq,"events":page.events})
+                let exhausted=self.db.query_row("SELECT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key=?1 AND CAST(meta_value AS INTEGER)>=6)",[format!("exchange:{}",room.canonical())],|r|r.get::<_,bool>(0))?;
+                object!({"through_seq":page.through_seq,"events":page.events,"budget_exhausted":exhausted})
             }
             Changes => object!(self.pending_in(id, room, a.now_ms)?),
             Publish {

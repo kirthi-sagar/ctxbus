@@ -740,7 +740,7 @@ mod tests {
         let id = Arc::new(Identity::generate(reg.id.clone()).unwrap());
         reg.public_key = id.public();
         db.register_peer(&admin, &reg).unwrap();
-        let ca = Authority::open(&dir.path().join("ca")).unwrap();
+        let ca = Authority::initialize(&dir.path().join("ca")).unwrap();
         let credentials = Credentials {
             root: ca.root_der(),
             address: "127.0.0.1:8788".parse().unwrap(),
@@ -784,7 +784,7 @@ mod tests {
     #[tokio::test]
     async fn same_identity_and_listener_across_three_days() {
         let (dir, mut db, admin) = fixture();
-        let ca = Arc::new(Authority::open(&dir.path().join("ca")).unwrap());
+        let ca = Arc::new(Authority::initialize(&dir.path().join("ca")).unwrap());
         let keys = identity::ListenerKey::new(ca.clone()).unwrap();
         let mut server = ca.tls().unwrap();
         server.cert_resolver = keys.clone();

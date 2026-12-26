@@ -150,12 +150,12 @@ fn commands_and_holds() {
         "git:123"
     );
     assert_eq!(h.ok(&["conflicts"]), json!([]));
-    h.ok(&["hold", "on", "--room", "A:a"]);
+    h.ok(&["--operator", "hold", "on", "--room", "A:a"]);
     assert_eq!(h.ok(&["status"])["held_rooms"], json!(["local:A:a"]));
-    h.ok(&["hold", "off", "--room", "A:a"]);
-    h.ok(&["hold", "on"]);
-    assert_eq!(h.ok(&["hold"])["global"], true);
-    h.ok(&["hold", "off"]);
+    h.ok(&["--operator", "hold", "off", "--room", "A:a"]);
+    h.ok(&["--operator", "hold", "on"]);
+    assert_eq!(h.ok(&["--operator", "hold"])["global"], true);
+    h.ok(&["--operator", "hold", "off"]);
     assert_eq!(h.ok(&["status"])["epoch"], 1);
     assert!(
         !h.raw(&["send", "--to", "other:A:a", "denied"])
@@ -240,14 +240,26 @@ fn cli_mcp_roundtrip() {
 fn token_lifetime_and_isolation() {
     let h = Home::new();
     for role in ["peer", "standby", "voter"] {
-        let out = h.raw(&["token", "create", "--role", role, "--ttl", "10m"]);
+        let out = h.raw(&[
+            "--operator",
+            "token",
+            "create",
+            "--role",
+            role,
+            "--ttl",
+            "10m",
+        ]);
         assert!(out.status.success());
         let token =
             ctxbus_transport::Token::parse(std::str::from_utf8(&out.stdout).unwrap().trim())
                 .unwrap();
         assert_eq!(token.workspace.as_str(), "local");
     }
-    assert!(!h.raw(&["token", "create", "--ttl", "11m"]).status.success());
+    assert!(
+        !h.raw(&["--operator", "token", "create", "--ttl", "11m"])
+            .status
+            .success()
+    );
     assert_eq!(
         h.ok(&[
             "register",
@@ -292,10 +304,10 @@ fn hold_fences_task_claim_and_dispatch_until_release() {
         lease: None,
     };
     let delivery = db.record_outbound_intent(&a, intent).unwrap();
-    h.ok(&["hold", "on"]);
+    h.ok(&["--operator", "hold", "on"]);
     assert!(matches!(db.claim_message(&a, id), Err(Error::Held)));
     assert!(matches!(db.begin_dispatch(&a, delivery), Err(Error::Held)));
-    h.ok(&["hold", "off"]);
+    h.ok(&["--operator", "hold", "off"]);
     db.claim_message(&a, id).unwrap();
     db.begin_dispatch(&a, delivery).unwrap();
 }
@@ -761,7 +773,7 @@ fn relay_after_archive_wakes_new_dm_without_tainting_other_sends() {
 fn relay_hold_coalesces_and_later_wrong_recipient_cannot_erase_pending() {
     let h = three_threads();
     let preview = Preview::start(&h, &["--channel", "general"]);
-    h.ok(&["hold", "on", "--room", "general"]);
+    h.ok(&["--operator", "hold", "on", "--room", "general"]);
     h.ok(&["--as-peer", "T2", "send", "--to", "general", "one"]);
     assert!(preview.next().contains("paused"));
     let last = h.ok(&["--as-peer", "T2", "send", "--to", "general", "two"]);
@@ -776,7 +788,7 @@ fn relay_hold_coalesces_and_later_wrong_recipient_cannot_erase_pending() {
         "unrelated",
     ]);
     assert!(preview.next().contains("paused"));
-    h.ok(&["hold", "off", "--room", "general"]);
+    h.ok(&["--operator", "hold", "off", "--room", "general"]);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let line = preview.next();
@@ -903,9 +915,123 @@ fn two_live_relay_previews_stop_at_the_exchange_budget() {
     // A brand new request ID without a parent cannot restart automation.
     h.ok(&["--as-peer", "T2", "send", "--to", "general", "unmarked"]);
     for preview in [&a, &b] {
+        assert!(preview.next().contains("budget_exhausted"));
         assert!(matches!(
             preview.lines.recv_timeout(Duration::from_millis(850)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ));
+    }
+}
+
+#[test]
+fn operator_selection_and_metadata_status_are_scoped() {
+    let h = three_threads();
+    for args in [
+        &["--as-peer", "T2", "hold", "off"][..],
+        &["--as-peer", "T2", "token", "create", "--ttl", "1m"],
+        &["hold", "on"],
+        &["token", "create", "--ttl", "1m"],
+    ] {
+        let r = h.raw(args);
+        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("--operator"));
+    }
+    let r = bounded_output(h.command().env("CTXBUS_PEER", "T2").args([
+        "--as-peer",
+        "T0",
+        "hold",
+        "off",
+    ]))
+    .unwrap();
+    assert!(!r.status.success());
+    h.ok(&["--as-peer", "T1", "dm", "T2", "private"]);
+    h.ok(&[
+        "--as-peer",
+        "T0",
+        "send",
+        "--to",
+        "system:operator",
+        "private",
+    ]);
+    for peer in ["T0", "T1", "T2"] {
+        let v = h.ok(&["--as-peer", peer, "status"]);
+        assert_eq!(v["peer_id"], peer);
+        assert_eq!(v.get("wal_bytes").is_some(), peer == "T0");
+    }
+    h.ok(&["--as-peer", "T2", "send", "--to", "general", "unrelated"]);
+}
+#[test]
+fn preview_recovers_missed_wake_and_from_head_skips() {
+    let h = three_threads();
+    drop(Preview::start(&h, &[]));
+    let msg = h.ok(&["--as-peer", "T2", "send", "--to", "general", "offline"]);
+    let p = Preview::start(&h, &[]);
+    assert!(p.next().contains(&format!("seq={} Ring(", msg["seq"])));
+    drop(p);
+    let p = Preview::start(&h, &[]);
+    assert!(matches!(
+        p.lines.recv_timeout(Duration::from_millis(650)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(p);
+    h.ok(&["--as-peer", "T2", "send", "--to", "general", "skip"]);
+    let p = Preview::start(&h, &["--from-head"]);
+    assert!(matches!(
+        p.lines.recv_timeout(Duration::from_millis(650)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(h.root().join("local/relay-preview-T1.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+}
+#[test]
+fn exhaustion_stays_visible_after_release() {
+    let h = three_threads();
+    h.ok(&["--operator", "hold", "on", "--room", "general"]);
+    let p = Preview::start(&h, &[]);
+    for _ in 0..6 {
+        h.ok(&["--as-peer", "T2", "send", "--to", "general", "work"]);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let line = p.next();
+        assert!(Instant::now() < deadline && !line.contains("Ring("));
+        if line.contains("budget_exhausted") {
+            assert!(line.contains("HOLD on"));
+            break;
+        }
+    }
+    h.ok(&["--operator", "hold", "off", "--room", "general"]);
+    let warning = p.next();
+    assert!(warning.contains("budget_exhausted") && warning.contains("HOLD off"));
+    assert_eq!(
+        h.ok(&["--as-peer", "T1", "status"])["budget_exhausted"],
+        json!(["local:shared:general"])
+    );
+}
+
+#[test]
+fn doctor_and_start_refuse_partial_ca() {
+    for file in ["ca.key", "ca.der"] {
+        let h = Home::new();
+        let path = h.root().join("local/ca").join(file);
+        fs::remove_file(&path).unwrap();
+        for args in [&["doctor"][..], &["start", "--foreground", "--no-console"]] {
+            let out = h.raw(args);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && error.contains("Restore matching"),
+                "{error}"
+            );
+            assert!(!path.exists());
+        }
     }
 }

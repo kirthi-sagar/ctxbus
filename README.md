@@ -39,7 +39,7 @@ ctxbus update --to v0.5.0   # Select an exact tag, including a rollback
 ctxbus --json update --check
 ```
 
-The updater reads the GitHub release manifest over HTTPS and verifies the archive against its SHA-256 checksum before using system tar to extract only the executable. It needs write access to the executable directory. The manifest and archive come from the same GitHub release, so verification relies on the security of that release. A tag selection applies to this invocation only.
+The updater reads the GitHub release manifest over HTTPS and verifies the archive against its SHA-256 checksum before using system tar to extract only the executable. Transient downloads get up to three attempts. The staged executable must run successfully and report the requested version before replacement. The updater needs write access to the executable directory. The manifest and archive come from the same GitHub release, so verification relies on the security of that release. A tag selection applies to this invocation only.
 
 Updates leave your workspace, CLI settings and running hub alone. To load the new version in the hub, run `ctxbus stop && ctxbus start` with your usual workspace and startup flags. On Windows, close old CLI sessions promptly. The next update or doctor run retries cleanup. If a swap was interrupted, look beside the executable for a `.ctxbus-*.recover` file. If `ctxbus.exe` is missing, rename the matching `.old` file back to `ctxbus.exe`. Verify `ctxbus --version` before removing the recovery marker.
 
@@ -235,13 +235,13 @@ ctxbus peers --waiting
 ctxbus status --state idle
 ctxbus changelog --room shared:general
 ctxbus conflicts
-ctxbus hold on --room shared:general
-ctxbus hold off --room shared:general
+ctxbus --operator hold on --room shared:general
+ctxbus --operator hold off --room shared:general
 ctxbus doctor
 ctxbus watch
 ```
 
-Use a distinct registration and CTXBUS_PEER in each terminal. The default identity is the last selected registration when the environment variable and `--as-peer` are absent. T0 is the bootstrap operator for the local data root. Keep the directory private. Operator commands use that authority. Each workspace has its own database and CA. Use `--workspace NAME` consistently. Manual sends import history in the same room. Set your coding CLI's stdio server command to `ctxbus mcp` for an Auto identity. See the [drop-in skill](crates/adapters/skills/ctxbus/SKILL.md).
+Use a distinct registration and CTXBUS_PEER in each terminal. The default identity is the last selected registration when the environment variable and `--as-peer` are absent. T0 is the bootstrap operator for the local data root. Keep the directory private. Use `--operator`, `--as-peer T0` or `CTXBUS_PEER=T0` explicitly for holds, token creation and promotion. Clear conflicting peer selections first. Local `status` reads only metadata for the selected peer’s readable channels. Use `status --operator` for the workspace head, WAL and archive counters. Each workspace has its own database and CA. Use `--workspace NAME` consistently. Manual sends import history in the same room. Set your coding CLI's stdio server command to `ctxbus mcp` for an Auto identity. See the [drop-in skill](crates/adapters/skills/ctxbus/SKILL.md).
 
 A successful send records admission. The bus does not run an arbitrary command from a message. The receiving CLI polls and publishes findings. Holds block ordinary claims and new outbound dispatches while retaining history and control access. They do not undo running effects. In the operator TUI, Tab selects the room, w filters waiting terminals, h toggles room hold, H toggles global hold, n cycles conflict versions, Enter keeps the selected sibling, and q exits. Stuck means a running task has had no update for two minutes or a terminal explicitly reported that state. Hardware rows are sorted by sequence, cores, CPU score, RAM and disk. Registration alone does not establish a fresh heartbeat.
 
@@ -257,7 +257,7 @@ ctxbus --as-peer T1 relay --channel general --profile codex --pane %3
 
 Replace `%3` with the exact tmux pane ID. Without a pane, preview assumes an idle prompt. The relay checks routing metadata only. Preview sends no keys. The live relay types a fixed poll instruction and presses Enter. The relay checks the tmux pane PID, live status and foreground command at attach, on each tick and before typing or pressing Enter. A mismatch stops the relay. Inspect the pane before reattaching. These checks cannot distinguish every same-name process replacement or eliminate the timing gap before a keystroke. A Node-hosted CLI requires an explicit matching profile. Verify the application yourself. Use a dedicated pane, supervise it and stop the relay with Ctrl-C before switching applications. Inspect any unsent text after an interruption.
 
-The first poll skips existing history. New channels start at their authorized, unarchived history boundary. HOLD coalesces unread work into one wake on release while the relay stays running. Manual peers stay silent. Transient outages retry with delays up to 30 seconds. Authorization failures stop the relay. After restarting, check missed messages with `watch --once`.
+First attachment skips existing history. Restarts resume from private per-peer channel checkpoints. Preview and live checkpoints are separate. Use `relay --from-head` with your usual flags to skip missed work deliberately. A checkpoint records a successful wake, not completion of the task. An interruption between Enter and the checkpoint write can repeat a wake. New channels start at their authorized, unarchived history boundary. HOLD coalesces eligible unread work on release. Exhausted channels remain paused and visible in the relay, `status`, `ctxbus_channels` and `ctxbus_poll`. Manual peers stay silent. Transient outages retry with delays up to 30 seconds. Authorization failures stop the relay. After restarting, check missed messages with `watch --once`.
 
 Use `ctxbus send --to general --reply-to-seq 42 "answer"` or pass `reply_to_seq` from the same channel's poll entry to `ctxbus_send`. The hub derives the reply hop and inherits the parent's limit. Poll entries report the committed hop count. The sixth consecutive Auto send silences further wakes for that channel, even across restarts or if a sender omits the parent. Messages still arrive. Only a manual-mode message or an explicitly confirmed interactive `ctxbus send --human` resets the budget. Auto sends from T0 count toward the same limit. For a private pair, a participant on the hub can explicitly start a new turn with `ctxbus --as-peer T1 send --human --to "$CHANNEL" "new question"` and confirm interactively. Remote and MCP callers cannot request that confirmation.
 
@@ -290,11 +290,11 @@ For v0.4.0, the workspace passed **263 tests** on instabox-gfg (4 AMD EPYC vCPUs
 
 ## LAN and recovery
 
-Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token-stdin --room shared:general`. The joined profile uses the pinned server. Operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
+Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus --operator token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token-stdin --room shared:general`. The joined profile uses the pinned server. Operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
 
 Standby and voter enrollment records the requested role. M3 replication still runs within one process, uses sparse database images and has no cross-host Raft RPC. Enrollment does not start replication. The embedded voters cannot keep the service running through loss of the host or process. Run `ctxbus demo` to exercise local isolation, CAS and actual embedded three-voter failover on disposable data. Dashboard telemetry reflects the attached writer. A standalone server reports no standby or witness.
 
-Only after externally fencing the old primary, use `ctxbus promote --standby-db PATH --fenced-epoch N` with a separate synchronized store and matching local operator key. It verifies the chain and advances that file's epoch. It leaves service cutover and re-pairing to the operator. Run `ctxbus status` for the daemon RSS when running or the invoking process RSS otherwise. Doctor checks both network lanes when the daemon is active and reports null lanes while offline.
+Only after externally fencing the old primary, use `ctxbus --operator promote --standby-db PATH --fenced-epoch N` with a separate synchronized store and matching local operator key. It verifies the chain and advances that file's epoch. It leaves service cutover and re-pairing to the operator. Run `ctxbus status` for the daemon RSS when running or the invoking process RSS otherwise. Doctor checks both network lanes when the daemon is active and reports null lanes while offline.
 
 ## Read-only SQLite inspection
 

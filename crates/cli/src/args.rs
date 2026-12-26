@@ -16,7 +16,7 @@ pub struct Options {
     /// Signing terminal (defaults to CTXBUS_PEER or last registration).
     #[arg(long, global = true)]
     pub as_peer: Option<String>,
-    /// Explicit local T0 mode for start, watch or peers.
+    /// Explicit T0 authority for start, watch, peers, status, hold, token and promote.
     #[arg(long, global = true, conflicts_with = "as_peer")]
     pub operator: bool,
     #[command(subcommand)]
@@ -105,7 +105,7 @@ pub enum Command {
         #[arg(long, default_value = "shared:general")]
         room: String,
     },
-    /// Mint an enrollment credential.
+    /// Mint an enrollment credential (requires --operator or explicit T0).
     Token {
         #[command(subcommand)]
         command: TokenAction,
@@ -126,7 +126,7 @@ pub enum Command {
         #[arg(long,value_parser=["nvme","ssd","hdd"])]
         disk_tier: Option<String>,
     },
-    /// Promote a synchronized standby only after external fencing.
+    /// Promote a synchronized standby only after external fencing (requires --operator or explicit T0).
     Promote {
         #[arg(long)]
         fenced_epoch: u64,
@@ -176,7 +176,7 @@ pub enum Command {
         #[arg(long,num_args=1..,value_delimiter=',',requires="resolve")]
         expect: Vec<String>,
     },
-    /// Inspect or change a workspace or room hold.
+    /// Inspect or change a workspace or room hold (requires --operator or explicit T0).
     Hold {
         #[arg(value_parser=["on","off"])]
         switch: Option<String>,
@@ -307,6 +307,9 @@ pub struct Relay {
     pub cooldown_ms: u64,
     #[arg(long, default_value_t = 2500)]
     pub debounce_ms: u64,
+    /// Skip missed work and reset the selected relay checkpoint to the current head.
+    #[arg(long)]
+    pub from_head: bool,
     /// Print metadata-only decisions. Without a pane, preview assuming an idle prompt.
     #[arg(long)]
     pub dry_run: bool,

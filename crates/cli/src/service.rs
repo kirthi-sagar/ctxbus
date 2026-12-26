@@ -428,36 +428,28 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
     receipt["correlation_id"] = json!(e.correlation_id);
     h.emit(output::send, receipt)
 }
-pub async fn status(h: &Home, peer: Option<String>, state: Option<String>) -> Result<()> {
+pub fn status(h: &Home, peer: Option<String>, state: Option<String>, operator: bool) -> Result<()> {
+    let id = h.selected(peer)?;
+    let mut db = h.db()?;
+    db.registered_peer(&id.peer, &id.public())?;
+    let a = CommitAuthority {
+        peer_id: id.peer.clone(),
+        ..auth(&db)?
+    };
     if let Some(state) = state {
-        let id = h.selected(peer)?;
-        let mut db = h.db()?;
-        db.registered_peer(&id.peer, &id.public())?;
-        db.peer_signal(
-            &CommitAuthority {
-                peer_id: id.peer.clone(),
-                ..auth(&db)?
-            },
-            &state,
-        )?;
+        db.peer_signal(&a, &state)?;
     }
-    let v = h.board()?.view(0).await?;
+    let mut v = db.status_metadata(&a, operator)?;
     let daemon = running(h);
     let pid = if daemon {
         fs::read_to_string(h.dir.join("pid"))?.trim().parse()?
     } else {
         std::process::id()
     };
-    let held = v["rooms"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|v| v["held"] == true)
-        .map(|v| &v["id"])
-        .collect::<Vec<_>>();
-    h.emit(output::status,
-        json!({"workspace":h.ws,"mode":v["mode"],"epoch":v["epoch"],"seq":v["seq"],"wal_bytes":v["wal_bytes"],"archive_seq":v["archive_seq"],"process_rss_kib":rss(pid),"pid":pid,"daemon_running":daemon,"global_hold":v["global_hold"],"held_rooms":held,"conflicts":v["conflicts"]}),
-    )
+    v["daemon_running"] = json!(daemon);
+    v["pid"] = json!(pid);
+    v["process_rss_kib"] = json!(rss(pid));
+    h.emit(output::status, v)
 }
 fn leaf_status(name: &str, expires: i64, at: i64) -> Value {
     let remaining = expires - at;

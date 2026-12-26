@@ -4,7 +4,7 @@ Assume a hostile LAN, malformed messages, stale writers, copied credentials and 
 
 ## Enrollment and sessions
 
-A newly generated cluster CA lasts 3,652 days. Existing roots keep their original expiry. Monitor it with `ctxbus doctor`. Back up the root certificate, private key, issuance records and revocation records together. Restrict Unix keys to mode 0600 and directories to 0700. On Windows protect the directory with a user-only ACL.
+A newly generated cluster CA lasts 3,652 days. Existing roots keep their original expiry. Monitor it with `ctxbus doctor`. Back up the root certificate, private key, issuance records and revocation records together. If the CA pair is incomplete or mismatched, restore the original pair before restarting. Startup and doctor refuse to regenerate missing credentials. Restrict Unix keys to mode 0600 and directories to 0700. On Windows protect the directory with a user-only ACL.
 
 A short-lived join token carries the workspace, address, root certificate, SHA-256 pin and a random 256-bit enrollment secret. The host checks a stored digest and consumes the secret once. Verify the pin before presenting the secret. Deliver the entire token over an authenticated private channel. Replacing the whole token replaces its root of trust. Avoid shell history, process argument exposure and logs. After an ambiguous join, reconcile the issued identity before issuing another token.
 
@@ -28,7 +28,7 @@ Relay budgets limit wakes, not admission. Reply metadata uses the signed retry k
 
 Keep the console on loopback where possible. Protect the printed operator link like a password. Remote use requires TLS and a provisioned client certificate. POST actions require a valid session and CSRF value. Restrict access to terminal logs and browser storage.
 
-Use HOLD ALL with `ctxbus hold on` or limit it with `--room shared:general`. It blocks ordinary claims and new dispatches. Running work and completed external effects can persist. Inspect the outbox, reconcile uncertain deliveries using their original references, rotate compromised credentials and verify the chain before releasing with `ctxbus hold off`.
+Use HOLD ALL with `ctxbus --operator hold on` or limit it with `--room shared:general`. It blocks ordinary claims and new dispatches. Running work and completed external effects can persist. Inspect the outbox, reconcile uncertain deliveries using their original references, rotate compromised credentials and verify the chain before releasing with `ctxbus --operator hold off`.
 
 The witness retains recoverable logs and checkpoints. Protect it like a data node even though it cannot serve notebook requests. The embedded group shares a process failure domain. For a two-node promotion, physically or administratively fence the old active first. A matching epoch argument alone cannot enforce that fence.
 

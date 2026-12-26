@@ -102,3 +102,23 @@ impl Store {
         })
     }
 }
+
+#[test]
+fn published_migration_bytes_are_pinned() {
+    assert_eq!(
+        crate::canonical::digest(SCHEMA),
+        "87c621112e35621c228709ecdfc4f197198c65f947b8450bf904638b3b8ef3ed"
+    );
+    assert_eq!(
+        crate::canonical::digest(DISPLAY),
+        "5078cf2b3650deb97b8c1202291cc9810f9e2eaf2e2ab7fa10bb7f785f8a9587"
+    );
+    assert_eq!(
+        crate::canonical::digest(CHANNELS),
+        "80093ff9a7ddd7a5b4a95b9d44124e0969f7918187483862a86920e692baa5b4"
+    );
+    assert_eq!(
+        crate::canonical::digest(REMOTE),
+        "499eea374835e1c05b9e74f061653758e291cd83b939722205263e9e2dffd2de"
+    );
+}

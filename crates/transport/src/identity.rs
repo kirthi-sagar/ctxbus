@@ -113,7 +113,24 @@ pub struct Authority {
     pub(crate) dir: PathBuf,
 }
 impl Authority {
+    pub fn initialize(dir: &Path) -> Result<Self> {
+        if dir.try_exists()? {
+            return Self::open(dir);
+        }
+        Self::load(dir, true)
+    }
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::load(dir, false)
+    }
+    fn load(dir: &Path, create: bool) -> Result<Self> {
+        let restore = || {
+            Failure::Io(std::io::Error::other(
+                "missing or inconsistent CA credentials. Restore matching ca.key and ca.der from backup",
+            ))
+        };
+        if !create && !dir.is_dir() {
+            return Err(restore());
+        }
         local::private_dir(dir)?;
         let path = dir.join("ca.key");
         let mut params = CertificateParams::default();
@@ -124,7 +141,19 @@ impl Authority {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, "ctxbus cluster CA");
-        let key = if path.exists() {
+        let cert = dir.join("ca.der");
+        let (key, root) = if create {
+            let key = KeyPair::generate()?;
+            let der = params.self_signed(&key)?.der().to_vec();
+            write_new(&path, &key.serialize_der())?;
+            write_new(&cert, &der)?;
+            (key, der)
+        } else {
+            for file in [&path, &cert] {
+                if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return Err(restore());
+                }
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -132,19 +161,19 @@ impl Authority {
                     return Err(Failure::Auth);
                 }
             }
-            KeyPair::try_from(fs::read(&path)?.as_slice())?
-        } else {
-            let key = KeyPair::generate()?;
-            write_new(&path, &key.serialize_der())?;
-            key
-        };
-        let cert = dir.join("ca.der");
-        let root = if cert.exists() {
-            fs::read(cert)?
-        } else {
-            let der = params.self_signed(&key)?.der().to_vec();
-            write_new(&cert, &der)?;
-            der
+            let bytes = fs::read(path)?;
+            let root = fs::read(cert)?;
+            rustls::sign::CertifiedKey::from_der(
+                vec![CertificateDer::from(root.clone())],
+                PrivatePkcs8KeyDer::from(bytes.clone()).into(),
+                &ring_provider(),
+            )
+            .and_then(|pair| pair.keys_match())
+            .map_err(|_| restore())?;
+            (
+                KeyPair::try_from(bytes.as_slice()).map_err(|_| restore())?,
+                root,
+            )
         };
         Ok(Self {
             root,
@@ -473,10 +502,28 @@ impl rustls::server::ResolvesServerCert for ListenerKey {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn incomplete_or_mismatched_ca_never_regenerates() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["ca.key", "ca.der"] {
+            let path = d.path().join(name);
+            assert!(Authority::open(&path).is_err() && !path.exists());
+            Authority::initialize(&path).unwrap();
+            fs::remove_file(path.join(name)).unwrap();
+            assert!(Authority::open(&path).is_err());
+            assert!(Authority::initialize(&path).is_err());
+            assert!(!path.join(name).exists());
+        }
+        let path = d.path().join("a");
+        Authority::initialize(&path).unwrap();
+        let other = Authority::initialize(&d.path().join("b")).unwrap();
+        fs::write(path.join("ca.der"), other.root_der()).unwrap();
+        assert!(Authority::open(&path).is_err());
+    }
+    #[test]
     fn root_expires_in_ten_years_and_reopens_unchanged() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("ca");
-        let ca = Authority::open(&path).unwrap();
+        let ca = Authority::initialize(&path).unwrap();
         let year = ca.expiration().unwrap()[..4].parse::<i32>().unwrap();
         let delta = year - time::OffsetDateTime::now_utc().year();
         assert!((9..=10).contains(&delta));
@@ -486,8 +533,8 @@ mod tests {
     #[tokio::test]
     async fn mutual_tls_and_untrusted_root() {
         let d = tempfile::tempdir().unwrap();
-        let ca = Authority::open(&d.path().join("ca")).unwrap();
-        let other = Authority::open(&d.path().join("other")).unwrap();
+        let ca = Authority::initialize(&d.path().join("ca")).unwrap();
+        let other = Authority::initialize(&d.path().join("other")).unwrap();
         let id = Identity::generate(PeerId::new("peer").unwrap()).unwrap();
         let leaf = ca.issue(id.public()).unwrap();
         let reopened = Authority::open(&d.path().join("ca")).unwrap();

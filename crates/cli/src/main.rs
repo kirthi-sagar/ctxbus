@@ -60,15 +60,34 @@ async fn main() -> std::process::ExitCode {
     }
 }
 async fn run(mut o: Options) -> Result<()> {
+    let env_peer = std::env::var_os("CTXBUS_PEER");
+    if let Some(peer) = &o.as_peer
+        && env_peer
+            .as_ref()
+            .is_some_and(|id| id != peer.as_str() && (peer == "T0" || id == "T0"))
+    {
+        return Err("conflicting T0 selection between --as-peer and CTXBUS_PEER".into());
+    }
+    let administrative = matches!(
+        o.command,
+        Command::Hold { .. } | Command::Token { .. } | Command::Promote { .. }
+    );
     if o.operator {
         if o.as_peer.is_some() || std::env::var_os("CTXBUS_PEER").is_some_and(|p| p != "T0") {
             return Err("--operator conflicts with --as-peer or a non-T0 CTXBUS_PEER".into());
         }
-        if !matches!(
-            o.command,
-            Command::Start { .. } | Command::Watch { .. } | Command::Peers { .. }
-        ) {
-            return Err("--operator applies only to start, watch or peers".into());
+        if !administrative
+            && !matches!(
+                o.command,
+                Command::Status { .. }
+                    | Command::Start { .. }
+                    | Command::Watch { .. }
+                    | Command::Peers { .. }
+            )
+        {
+            return Err(
+                "--operator applies to start, watch, peers, status, hold, token or promote".into(),
+            );
         }
         o.as_peer = Some("T0".into());
     }
@@ -78,6 +97,9 @@ async fn run(mut o: Options) -> Result<()> {
         .or_else(|| std::env::var("CTXBUS_PEER").ok())
         .as_deref()
         == Some("T0");
+    if administrative && !operator {
+        return Err("administrative command requires --operator or explicit T0 selection".into());
+    }
     let ws = WorkspaceId::new(&o.workspace)?;
     if let Command::Connect {
         display,
@@ -104,6 +126,10 @@ async fn run(mut o: Options) -> Result<()> {
     } else {
         Home::new(ws, o.json)?
     };
+    if matches!(o.command, Command::Hold { .. } | Command::Token { .. }) {
+        h.db()?
+            .registered_peer(&root(), &h.key(root(), false)?.public())?;
+    }
     let mut local_identity = None;
     if matches!(
         o.command,
@@ -301,7 +327,7 @@ async fn run(mut o: Options) -> Result<()> {
         } => {
             let room = scope(room)?.map(|r| r.canonical());
             let id = local_identity.ok_or("local identity required")?;
-            let mut directory = if id.peer == root() {
+            let mut directory = if operator {
                 h.board()?.view(0).await?["peers"].take()
             } else {
                 let mut db = h.db()?;
@@ -464,7 +490,7 @@ async fn run(mut o: Options) -> Result<()> {
             ctxbus_adapters::mcp::Server::new(terminal)?.stdio().await?;
             Ok(())
         }
-        Command::Status { state } => service::status(&h, o.as_peer, state).await,
+        Command::Status { state } => service::status(&h, o.as_peer, state, operator),
         Command::Doctor => {
             #[cfg(windows)]
             if let Err(e) = update::maintain() {

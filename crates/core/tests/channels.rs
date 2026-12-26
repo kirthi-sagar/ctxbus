@@ -503,8 +503,13 @@ fn notification_page_filters_hops_visibility_ack_and_late_members() {
         .push(FactKey::new("private").unwrap());
     submit(&mut db, &admin, &hidden).unwrap();
     let rows = db.room_request(&b, notify(&room())).unwrap();
+    assert_eq!(rows[0]["state"], "ready");
     assert_eq!(rows[0]["latest"]["seq"], first);
     db.advance_cursor(&b, &room(), first).unwrap();
+    assert_eq!(
+        db.room_request(&b, notify(&room())).unwrap()[0]["state"],
+        "no_unread"
+    );
     assert!(db.room_request(&b, notify(&room())).unwrap()[0]["latest"].is_null());
     let g = db
         .create_group(&admin, "private", std::slice::from_ref(&b.peer_id))
@@ -524,6 +529,23 @@ fn notification_page_filters_hops_visibility_ack_and_late_members() {
         seq
     );
     db.revoke_room_access(&admin, &late.peer_id, &g).unwrap();
+    let page: Vec<ctxbus_core::store::Notification> = serde_json::from_value(
+        db.room_request(
+            &late,
+            Request::Notifications {
+                only: None,
+                after: None,
+                max_hops: 2,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    use ctxbus_core::store::NotificationState;
+    assert_eq!(
+        NotificationState::for_channel(page.iter().find(|r| r.room_id == g)),
+        NotificationState::Denied
+    );
     assert!(matches!(
         db.room_request(&late, notify(&g)),
         Err(Error::Denied)
@@ -624,6 +646,10 @@ fn alternating_auto_relays_stop_even_with_fresh_ids_and_omitted_parents() {
     for peer in [&b, &c] {
         assert!(db.room_request(peer, notify()).unwrap()[0]["latest"].is_null());
     }
+    assert_eq!(
+        db.room_request(&b, notify()).unwrap()[0]["state"],
+        "budget_exhausted"
+    );
     let mut extra = message();
     extra.origin_peer_id = b.peer_id.clone();
     extra.access_tier = AccessTier::Member;
@@ -675,4 +701,25 @@ fn human_turn_rearms_an_exhausted_pair_only_at_the_current_head() {
         db.room_request(&b, notify()).unwrap()[0]["latest"]["seq"],
         ids[6].1
     );
+}
+
+#[test]
+fn status_counters_do_not_read_private_content_or_taint() {
+    let (d, mut db, admin) = fixture();
+    let b = join(&mut db, &admin, "B", "A:a");
+    let dm = db.ensure_dm(&admin, &b.peer_id).unwrap();
+    let mut private = message();
+    private.to_room = dm;
+    submit(&mut db, &admin, &private).unwrap();
+    db.status_metadata(&admin, true).unwrap();
+    db.status_metadata(&b, false).unwrap();
+    assert!(matches!(db.status_metadata(&b, true), Err(Error::Denied)));
+    assert_eq!(
+        raw(&d)
+            .query_row("SELECT count(*) FROM session_taint", [], |row| row
+                .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+    submit(&mut db, &admin, &message()).unwrap();
 }

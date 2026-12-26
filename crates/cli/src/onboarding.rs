@@ -1,11 +1,15 @@
 use super::*;
 use std::io::{self, Write};
 const SKILL: &str = include_str!("../../adapters/skills/ctxbus/SKILL.md");
-// Exact original v0.4.0 installation, including Windows checkout line endings.
+// Compare stock releases independently of checkout line endings.
 pub(super) fn managed_skill(text: &str) -> bool {
-    text == SKILL
-        || canonical::digest(text.replace("\r\n", "\n"))
-            == "978361b7df54a70f8bb4100b563260ee3e1022b7bb4f28b8e071906d1a7e8e83"
+    let normalized = text.replace("\r\n", "\n");
+    normalized == SKILL.replace("\r\n", "\n")
+        || matches!(
+            canonical::digest(normalized).as_str(),
+            "978361b7df54a70f8bb4100b563260ee3e1022b7bb4f28b8e071906d1a7e8e83"
+                | "ecaaa4258a270571d0b7b00f167a56f0988d8ebc0d88d7a583594151cc8aa3bd"
+        )
 }
 fn user() -> Result<PathBuf> {
     std::env::var_os("HOME")

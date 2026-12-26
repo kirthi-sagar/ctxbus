@@ -177,7 +177,7 @@ async fn network() {
     let (d, db, a, id) = setup();
     let hub = Hub::new(
         db,
-        Authority::open(&d.path().join("ca")).unwrap(),
+        Authority::initialize(&d.path().join("ca")).unwrap(),
         a.peer_id,
     );
     let path = d.path().join("run/ctx.sock");

@@ -25,7 +25,7 @@ async fn cross_process() {
     db.register_peer(&root, &reg).unwrap();
     let hub = Hub::new(
         db,
-        Authority::open(&dir.path().join("ca")).unwrap(),
+        Authority::initialize(&dir.path().join("ca")).unwrap(),
         root.peer_id,
     );
     let runtime = dir.path().join("run");

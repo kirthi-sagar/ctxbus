@@ -14,7 +14,7 @@ async fn one_correlation_across_uds_mcp_and_https() {
     let (dir, db, root, id) = setup();
     let hub = Hub::new(
         db,
-        Authority::open(&dir.path().join("ca")).unwrap(),
+        Authority::initialize(&dir.path().join("ca")).unwrap(),
         root.peer_id.clone(),
     );
     let mut listeners = Listeners::bind(hub.clone(), "127.0.0.1:0".parse().unwrap())

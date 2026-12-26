@@ -303,6 +303,28 @@ async fn exercise(inline: bool) {
         assert!(!error.to_string().contains("private"));
         assert!(!error.to_string().contains(dm.as_str().unwrap()));
     }
+    for i in 0..5 {
+        c.tool(
+            "send",
+            json!({"channel":dm,"text":format!("automatic {i}")}),
+        )
+        .await;
+    }
+    let warning = c.tool("poll", json!({"channel":dm})).await;
+    assert!(
+        warning["warning"]
+            .as_str()
+            .unwrap()
+            .contains("budget_exhausted")
+    );
+    let list = c.tool("channels", json!({})).await;
+    assert!(
+        list["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["channel"] == *dm && r["budget_exhausted"] == true)
+    );
     drop(c);
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())

@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
-use store::{NOTIFICATION_PAGE, Notification, RoomRequest as R};
+use store::{NOTIFICATION_PAGE, Notification, NotificationState, RoomRequest as R};
 use transport::Identity;
 
 trait TerminalDriver {
@@ -165,6 +165,7 @@ struct Cursor {
     after: u64,
     pending: Option<Bell>,
     last: Option<Instant>,
+    exhausted: Option<bool>,
 }
 impl Cursor {
     fn discovered(head: u64, baseline_done: bool) -> Self {
@@ -181,6 +182,10 @@ impl Cursor {
         let floor = row.archive_anchor_seq.max(row.joined_seq);
         self.after = self.after.max(floor);
         self.pending = self.pending.filter(|b| b.seq > floor);
+        if row.state == NotificationState::BudgetExhausted {
+            // An empty latest during exhaustion is not an acknowledgement.
+            return;
+        }
         if let Some(e) = &row.latest {
             if e.seq > self.after
                 && e.seq <= row.head_seq
@@ -335,7 +340,9 @@ impl Source {
     }
     async fn ready(&mut self, room: &RoomId, b: Bell, max_hops: u8) -> Result<bool> {
         let rows = self.batch(Some(room), max_hops).await?;
-        Ok(!rows[0].held && rows[0].latest.as_ref().is_some_and(|e| e.seq == b.seq))
+        Ok(rows[0].state == NotificationState::Ready
+            && !rows[0].held
+            && rows[0].latest.as_ref().is_some_and(|e| e.seq == b.seq))
     }
 }
 
@@ -359,6 +366,84 @@ pub async fn run(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     }
 }
 
+// A checkpoint records completed doorbells, never merely observed heads.
+// Preview and live progress are independent. Serialize only file updates across
+// simultaneous channel-specific relays, without holding locks during network I/O.
+struct Progress {
+    path: PathBuf,
+    lock: fs::File,
+}
+impl Progress {
+    fn open(h: &Home, peer: &PeerId, preview: bool) -> Result<Self> {
+        let kind = if preview { "preview" } else { "live" };
+        let path = h.dir.join(format!("relay-{kind}-{peer}.json"));
+        let guard = path.with_extension("lock");
+        for file in [&path, &guard] {
+            if let Ok(meta) = file.symlink_metadata()
+                && !meta.is_file()
+            {
+                return Err("invalid relay checkpoint path".into());
+            }
+        }
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(guard)?;
+        Ok(Self { path, lock })
+    }
+    fn update<T>(&self, change: impl FnOnce(&mut BTreeMap<String, u64>) -> T) -> Result<T> {
+        self.lock.lock()?;
+        let result = (|| -> Result<T> {
+            let mut saved = match fs::read(&self.path) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(e) => return Err(e.into()),
+            };
+            let value = change(&mut saved);
+            private_write(&self.path, &serde_json::to_vec(&saved)?)?;
+            Ok(value)
+        })();
+        self.lock.unlock()?;
+        result
+    }
+    fn attach(
+        &self,
+        rows: &[Notification],
+        all: bool,
+        from_head: bool,
+    ) -> Result<BTreeMap<RoomId, Cursor>> {
+        self.update(|saved| {
+            // A channel created while an all-channel relay was offline has
+            // no entry yet. Its server-enforced history floor still applies.
+            let resume = saved.contains_key("*");
+            if all {
+                saved.insert("*".into(), 0);
+            }
+            rows.iter()
+                .map(|row| {
+                    let seq = saved.entry(row.room_id.canonical()).or_insert(if resume {
+                        0
+                    } else {
+                        row.head_seq
+                    });
+                    if from_head {
+                        *seq = row.head_seq;
+                    }
+                    (row.room_id.clone(), Cursor::at(*seq))
+                })
+                .collect()
+        })
+    }
+    fn rang(&self, channel: &str, seq: u64) -> Result<()> {
+        self.update(|saved| {
+            let value = saved.entry(channel.to_owned()).or_default();
+            *value = (*value).max(seq);
+        })
+    }
+}
+
 async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     let driver = driver(&o)?;
     if idle(&o).is_empty() || idle(&o).chars().any(char::is_control) {
@@ -378,6 +463,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     } else {
         (Source::Local(Box::new(h.db()?), id), 250)
     };
+    let progress = Progress::open(h, source.peer(), o.dry_run)?;
     let mut warned = false;
     let mut cursors = BTreeMap::new();
     let mut baseline_done = false;
@@ -398,8 +484,21 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     loop {
         interval.tick().await;
         let rows = retry(async || source.batch(only.as_ref(), o.max_hops).await).await?;
-        let rooms: std::collections::BTreeSet<_> = rows.iter().map(|r| &r.room_id).collect();
-        cursors.retain(|r, _| rooms.contains(r));
+        let rooms: BTreeMap<_, _> = rows.iter().map(|r| (&r.room_id, r)).collect();
+        if !baseline_done {
+            cursors = progress.attach(&rows, only.is_none(), o.from_head)?;
+            if o.dry_run {
+                println!("Relay baseline ready");
+            }
+        }
+        cursors.retain(|r, _| {
+            if NotificationState::for_channel(rooms.get(r).copied()) != NotificationState::Denied {
+                true
+            } else {
+                eprintln!("{} notification access denied or removed", r.canonical());
+                false
+            }
+        });
         let mut rang = false;
         let tail = match &driver {
             Some(d) => {
@@ -423,6 +522,25 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 .entry(room.clone())
                 .or_insert_with(|| Cursor::discovered(row.head_seq, baseline_done));
             cursor.observe(source.peer(), &row, o.max_hops);
+            if row.state == NotificationState::Denied {
+                return Err("relay notification access denied".into());
+            }
+            if row.state == NotificationState::BudgetExhausted {
+                if cursor.exhausted != Some(row.held) {
+                    cursor.exhausted = Some(row.held);
+                    let warning = format!(
+                        "{channel} budget_exhausted: automatic wakes paused until a human resets the exchange (HOLD {})",
+                        if row.held { "on" } else { "off" }
+                    );
+                    if o.dry_run {
+                        println!("{warning}");
+                    } else {
+                        eprintln!("{warning}");
+                    }
+                }
+                continue;
+            }
+            cursor.exhausted = None;
             if row.held {
                 if o.dry_run && cursor.pending.is_some() {
                     println!("{channel} paused (HOLD)");
@@ -445,7 +563,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                     elapsed_ms: cursor.last.map_or(u128::MAX, |t| t.elapsed().as_millis()),
                 },
             );
-            if o.dry_run {
+            if o.dry_run && !matches!(action, Action::Ring(_)) {
                 println!("{channel} seq={} {action:?}", b.seq);
             }
             match action {
@@ -485,15 +603,16 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                         d.inject(None)?;
                         injection.confirmed = true;
                     }
+                    progress.rang(&channel, b.seq)?;
+                    if o.dry_run {
+                        println!("{channel} seq={} Ring({line:?})", b.seq);
+                    }
                     cursor.pending = None;
                     cursor.last = Some(Instant::now());
                     rang = true;
                     changed = Instant::now();
                 }
             }
-        }
-        if !baseline_done && o.dry_run {
-            println!("Relay baseline ready");
         }
         baseline_done = true;
     }
@@ -596,6 +715,7 @@ mod tests {
             room_id: ROOM.parse().unwrap(),
             head_seq: seq,
             held: false,
+            state: NotificationState::Ready,
             archive_anchor_seq: 0,
             joined_seq: 0,
             latest: Some(store::Doorbell {

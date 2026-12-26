@@ -220,7 +220,7 @@ mod tests {
             .unwrap();
         let hub = Hub::new(
             db,
-            Authority::open(&dir.path().join("ca")).unwrap(),
+            Authority::initialize(&dir.path().join("ca")).unwrap(),
             admin.peer_id,
         );
         let call = |op| hub.clone().dispatch(Remote::Local, frame(&id, op));
@@ -251,7 +251,7 @@ mod tests {
         db.put_fact(&admin, private).unwrap();
         let hub = Hub::new(
             db,
-            Authority::open(&dir.path().join("ca")).unwrap(),
+            Authority::initialize(&dir.path().join("ca")).unwrap(),
             admin.peer_id.clone(),
         );
         let token = hub
@@ -390,7 +390,7 @@ mod tests {
     #[tokio::test]
     async fn lost_enrollment_reply_recovers_once_with_original_key_and_device() {
         let (dir, db, admin) = fixture();
-        let ca = Authority::open(&dir.path().join("ca")).unwrap();
+        let ca = Authority::initialize(&dir.path().join("ca")).unwrap();
         let hub = Hub::new(db, ca, admin.peer_id);
         let t = hub
             .token(
@@ -476,7 +476,7 @@ mod tests {
         db.archive(&root, 1).unwrap();
         let hub = Hub::new(
             db,
-            Authority::open(&dir.path().join("ca")).unwrap(),
+            Authority::initialize(&dir.path().join("ca")).unwrap(),
             root.peer_id,
         );
         let token = hub
@@ -552,7 +552,7 @@ mod client_tests {
     #[tokio::test]
     async fn pinned_clients_build_without_udp_and_reject_wrong_fingerprint() {
         let dir = tempfile::tempdir().unwrap();
-        let ca = Authority::open(&dir.path().join("ca")).unwrap();
+        let ca = Authority::initialize(&dir.path().join("ca")).unwrap();
         let peer = Arc::new(Identity::generate(PeerId::new("remote").unwrap()).unwrap());
         let leaf = ca.issue(peer.public()).unwrap();
         let addr = "127.0.0.1:10000".parse().unwrap();

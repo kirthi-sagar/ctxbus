@@ -70,6 +70,11 @@ fn connect_all_targets_preserves_existing_content_and_reuses_identity() {
         };
         fs::write(&cfg, content).unwrap();
         let args = ["connect", target, "--room", "A:b"];
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        let stock = include_str!("fixtures/skill-0.4.1.md").replace("\r\n", "\n");
+        fs::write(&skill, format!("{stock}edited")).unwrap();
+        cli.fails(&args);
+        fs::write(&skill, stock.replace('\n', "\r\n")).unwrap();
         let first = cli.json(&args);
         assert_eq!(cli.json(&args), first);
         let text = fs::read_to_string(&cfg).unwrap();
@@ -481,8 +486,8 @@ fn first_run_guidance_and_human_output() {
         (&["changelog"], &["check logs", "review"]),
         (&["status"], &["epoch", "seq", "Daemon"]),
         (&["conflicts"], &["No unresolved conflicts"]),
-        (&["hold", "on"], &["Hold on"]),
-        (&["hold", "off"], &["Hold off"]),
+        (&["--operator", "hold", "on"], &["Hold on"]),
+        (&["--operator", "hold", "off"], &["Hold off"]),
     ] {
         let text = c.ok(args);
         assert!(

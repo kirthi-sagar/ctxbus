@@ -225,3 +225,61 @@ impl Store {
         role.as_deref().unwrap_or("peer").parse()
     }
 }
+
+impl Store {
+    /// Scoped operational counters only. Never fetch notebook values or event payloads.
+    pub fn status_metadata(&self, a: &CommitAuthority, operator: bool) -> Result<Value> {
+        let tx = self.db.unchecked_transaction()?;
+        let p = principal(&tx, &a.peer_id)?;
+        if counter(&tx, "coordinator_epoch")? != a.coordinator_epoch {
+            return Err(Error::StaleEpoch);
+        }
+        if operator {
+            admin(&p)?;
+        }
+        if !policy(&tx, &p, &p.room)?.capabilities.read {
+            return Err(Error::Denied);
+        }
+        let mut held_rooms = Vec::new();
+        let mut exhausted = Vec::new();
+        let mut conflicts = 0u64;
+        let mut seq = 0u64;
+        {
+            let mut query=tx.prepare("SELECT a.room_id,r.head_seq,
+             EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||a.room_id) AND meta_value='1'),
+             EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='exchange:'||a.room_id AND CAST(meta_value AS INTEGER)>=6),
+             (SELECT COUNT(*) FROM shared_blackboard b WHERE b.workspace_id=a.workspace_id AND b.room_id=a.room_id
+              AND b.status='conflicted' AND b.updated_by_seq>a.joined_seq AND b.visibility_tier>=max(a.access_tier,?3))
+             FROM room_acl a JOIN rooms r USING(workspace_id,room_id)
+             WHERE a.workspace_id=?1 AND a.peer_id=?2 AND a.revoked_at_ms IS NULL AND json_extract(a.capabilities_json,'$.read')
+             ORDER BY a.room_id")?;
+            let mut rows = query.query(params![
+                self.workspace.as_str(),
+                a.peer_id.as_str(),
+                p.tier as u8
+            ])?;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(0)?;
+                seq = seq.max(row.get(1)?);
+                if row.get(2)? {
+                    held_rooms.push(name.clone());
+                }
+                if row.get(3)? {
+                    exhausted.push(name);
+                }
+                conflicts += row.get::<_, u64>(4)?;
+            }
+        }
+        let mut v = object!({"workspace":self.workspace,"peer_id":p.peer_id,"epoch":a.coordinator_epoch,"seq":seq,"held_rooms":held_rooms,"budget_exhausted":exhausted,"conflicts":conflicts,"global_hold":held(&tx,"*")?});
+        if operator {
+            v["seq"] = object!(counter(&tx, "head_seq")?);
+            v["mode"] = object!(meta(&tx, "node_role")?);
+            v["archive_seq"] = object!(counter(&tx, "archive_anchor_seq")?);
+        }
+        self.finish_read(tx)?;
+        if operator {
+            v["wal_bytes"] = object!(self.wal_stats()?.wal_bytes);
+        }
+        Ok(v)
+    }
+}
