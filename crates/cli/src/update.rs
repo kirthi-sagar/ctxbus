@@ -416,11 +416,10 @@ mod tests {
     #[test]
     fn interrupted_swap_preserves_backup_and_sweep_is_selective() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("ctxbus.exe");
-        let old = dir
-            .path()
-            .join(format!(".ctxbus-{}.old", MessageId::fresh()));
-        let other = dir.path().join(".ctxbus-not-backup.old");
+        let root = dir.path().canonicalize().unwrap();
+        let exe = root.join("ctxbus.exe");
+        let old = root.join(format!(".ctxbus-{}.old", MessageId::fresh()));
+        let other = root.join(".ctxbus-not-backup.old");
         let marker = old.with_extension("recover");
         for file in [&old, &other, &marker] {
             fs::write(file, b"backup").unwrap();
