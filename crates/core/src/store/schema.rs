@@ -11,6 +11,11 @@ pub struct StoreConfig {
     pub now_ms: i64,
 }
 impl Store {
+    pub const SCHEMA_VERSION: i64 = 5;
+    pub fn file_version(path: &Path) -> Result<i64> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
+    }
     pub fn open(path: &Path, config: StoreConfig) -> Result<Self> {
         SecretScrubber.safe_identifier(config.workspace.as_str())?;
         let mut db = Connection::open(path)?;

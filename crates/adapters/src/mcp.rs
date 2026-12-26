@@ -74,7 +74,9 @@ fn output<T: Serialize>(v: BusResult<T>) -> Output {
             }
             _ => "invalid or unavailable operation".into(),
         },
-        Failure::Transport(e @ ctxbus_transport::Failure::Uncertain(_)) => e.to_string(),
+        Failure::Transport(
+            e @ (ctxbus_transport::Failure::Uncertain(_) | ctxbus_transport::Failure::Expired),
+        ) => e.to_string(),
         _ => "service unavailable".into(),
     })
 }

@@ -58,7 +58,7 @@ pub(super) fn read(path: &Path) -> Result<Option<String>> {
         Err(e) => Err(e.into()),
     }
 }
-fn install(path: &Path, old: Option<&str>, data: &str) -> Result<()> {
+pub(super) fn install(path: &Path, old: Option<&str>, data: &str) -> Result<()> {
     if old == Some(data) {
         return Ok(());
     }
@@ -171,7 +171,17 @@ pub async fn connect(
         return Err("existing ctxbus skill differs, refusing to overwrite".into());
     }
     let binding = h.dir.join(format!("connect-{target}"));
-    let bound = read(&binding)?;
+    // The path binds the intent to the workspace and CLI. The only data
+    // needed to rebuild the managed entry is the reserved peer ID.
+    let journal = binding.with_extension("txn");
+    let pending = read(&journal)?;
+    let installed = read(&binding)?;
+    if let (Some(a), Some(b)) = (&pending, &installed)
+        && a != b
+    {
+        return Err("interrupted connect disagrees with current binding".into());
+    }
+    let bound = installed.clone().or_else(|| pending.clone());
     let selected = choice
         .or_else(|| std::env::var("CTXBUS_PEER").ok())
         .or_else(|| bound.clone())
@@ -195,7 +205,7 @@ pub async fn connect(
     };
     let room = match name {
         Some(r) => h.room(r)?,
-        None if remote.is_none() && !dry && h.path().is_file() => {
+        None if selected.is_some() && remote.is_none() && !dry && h.path().is_file() => {
             let (id, room, _) = selected_room(h, bound.clone().or(selected))?;
             if id == root() {
                 h.room("shared:general")?
@@ -208,12 +218,15 @@ pub async fn connect(
             .map(|(_, r, _)| r.clone())
             .unwrap_or(h.room("shared:general")?),
     };
-    let joined = remote.is_some();
+
     let mut peer = if let Some((id, r, _)) = remote {
         for other in TOOLS {
+            let path = h.dir.join(format!("connect-{other}"));
             if other != target
-                && read(&h.dir.join(format!("connect-{other}")))?
-                    .is_some_and(|s| s.trim() == id.as_str())
+                && [read(&path)?, read(&path.with_extension("txn"))?]
+                    .iter()
+                    .flatten()
+                    .any(|s| s.trim() == id.as_str())
             {
                 return Err(format!("{id} already belongs to {other}. Each assistant needs its own enrollment token and PeerId. Run thread register --cli {target} --token-stdin then connect with --as-peer.").into());
             }
@@ -243,32 +256,33 @@ pub async fn connect(
     if !dry {
         if let Some(id) = &peer {
             let previous = h.sender(id)?;
-            info = h
-                .update_display(id, display.fields(target, Some(&previous)))
-                .await?;
+            info = if pending.is_some() {
+                previous
+            } else {
+                h.update_display(id, display.fields(target, Some(&previous)))
+                    .await?
+            };
         } else {
             h.init()?;
-            info = h.register(
+            info = h.enroll(
                 room.clone(),
                 DeliveryMode::Auto,
                 None,
                 display.fields(target, None),
+                false,
             )?;
             peer = Some(serde_json::from_value(info["peer_id"].clone())?);
         }
         let id = peer.as_ref().ok_or("registration failed")?;
         let body = merged(target, old.as_deref(), h, id)?;
-        // Reserve before publishing external config so an interruption cannot
-        // leave a reusable remote identity with no record of its first assistant.
-        if joined {
-            install(&binding, bound.as_deref(), id.as_str())?;
+        if pending.is_none() {
+            private_write(&journal, id.as_str().as_bytes())?;
         }
         install(&skill, previous.as_deref(), SKILL)?;
         install(&config, old.as_deref(), &body)?;
-        if !joined {
-            install(&binding, bound.as_deref(), id.as_str())?;
-        }
+        install(&binding, installed.as_deref(), id.as_str())?;
         private_write(&h.dir.join("current"), id.as_str().as_bytes())?;
+        fs::remove_file(journal)?;
     }
     let mut result = json!({"dry_run":dry,"cli":target,"room":room.canonical(),"peer_id":peer,"config":config,"skill":skill});
     for key in [
@@ -443,7 +457,7 @@ fn hub_address(lan: bool) -> Result<SocketAddr> {
         eprintln!("Enter a reachable IP address and port, for example 192.168.1.20:8788.");
     }
 }
-const TOOLS: [&str; 4] = ["codex", "claude", "gemini", "opencode"];
+pub(super) const TOOLS: [&str; 4] = ["codex", "claude", "gemini", "opencode"];
 
 fn installed(dir: &Path, tool: &str) -> bool {
     #[cfg(windows)]

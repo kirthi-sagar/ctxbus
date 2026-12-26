@@ -39,7 +39,10 @@ pub async fn run(
         }
         _ => {}
     }
-    if matches!(cmd, Command::Mcp) {
+    if let Command::Mcp { session } = cmd {
+        if session.is_some() {
+            return Err("Execution sessions require local hub access. Use a fresh joined thread for a separate remote context.".into());
+        }
         ctxbus_adapters::mcp::Server::remote(s, id, room)
             .await?
             .stdio()

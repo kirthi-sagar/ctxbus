@@ -306,6 +306,24 @@ pub fn status(v: &Value) {
     }
 }
 pub fn doctor(v: &Value) {
+    let versions = v.get("versions").unwrap_or(v);
+    if versions["mismatch"] == true {
+        println!(
+            "WARNING daemon version or schema mismatch (or unknown). Stop the hub, back up the workspace and restart."
+        );
+    }
+    if versions["cli"].is_string() {
+        println!(
+            "CLI {} (schema {})  daemon {} (schema {})",
+            text(&versions["cli"]),
+            versions["cli_schema"],
+            text(&versions["daemon"]),
+            text(&versions["daemon_schema"])
+        );
+    }
+    if v.get("versions").is_none() && versions["mismatch"] == true {
+        return;
+    }
     for leaf in rows(&v["leaves"]) {
         let warning = if leaf["renewal"] == "ok" {
             ""

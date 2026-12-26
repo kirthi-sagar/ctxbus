@@ -15,7 +15,9 @@ struct Live {
     leaf: Option<Vec<u8>>,
     key: [u8; 32],
 }
+type DashboardRotation = Box<dyn Fn() -> Result<String> + Send + Sync>;
 pub struct Hub {
+    dashboard: std::sync::OnceLock<DashboardRotation>,
     db: Mutex<Store>,
     ca: Arc<Authority>,
     operator: PeerId,
@@ -30,12 +32,21 @@ pub(crate) enum Remote {
 impl Hub {
     pub fn new(db: Store, ca: Authority, operator: PeerId) -> Arc<Self> {
         Arc::new(Self {
+            dashboard: Default::default(),
             db: Mutex::new(db),
             ca: Arc::new(ca),
             operator,
             seen: Mutex::default(),
             live: Mutex::default(),
         })
+    }
+    pub fn dashboard_rotation(
+        &self,
+        rotate: impl Fn() -> Result<String> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.dashboard
+            .set(Box::new(rotate))
+            .map_err(|_| Failure::Protocol)
     }
     pub fn revoke(&self, cert: &[u8]) -> Result<()> {
         let _lock = self.db.lock().map_err(|_| Failure::Offline)?;
@@ -193,6 +204,18 @@ impl Hub {
             return Err(Failure::Auth);
         }
         match b.op {
+            Op::RotateDashboard { epoch: expected } => {
+                if !matches!(remote, Remote::Local)
+                    || b.peer != self.operator
+                    || b.peer.as_str() != "T0"
+                    || expected != epoch
+                    || peer.tier != AccessTier::Admin
+                {
+                    return Err(Failure::Auth);
+                }
+                let rotate = self.dashboard.get().ok_or(Failure::Protocol)?;
+                Ok(Reply::Dashboard(rotate()?))
+            }
             Op::Room {
                 epoch: expected,
                 request,

@@ -107,7 +107,11 @@ fn workspaces(h: &Home) -> Result<Vec<Home>> {
 
 // Round-trip through connect's encoder. A similarly named custom server
 // or a hand-edited block is not proof of ownership.
-fn without_server(target: &str, old: &str) -> Result<Option<String>> {
+pub(super) fn without_server(
+    target: &str,
+    old: &str,
+    expected: Option<(&Home, &PeerId)>,
+) -> Result<Option<String>> {
     let section = if target == "opencode" {
         "mcp"
     } else {
@@ -148,6 +152,9 @@ fn without_server(target: &str, old: &str) -> Result<Option<String>> {
     let (Some(ws), Some(id)) = (args[1].as_str(), args[3].as_str()) else {
         return Ok(None);
     };
+    if expected.is_some_and(|(home, peer)| home.ws.as_str() != ws || peer.as_str() != id) {
+        return Ok(None);
+    }
     let h = Home::paths(WorkspaceId::new(ws)?, false)?;
     let generated = onboarding::merged(target, None, &h, &PeerId::new(id)?)?;
     if target == "codex" {
@@ -202,7 +209,7 @@ pub async fn run(h: &Home, dry: bool, purge: bool) -> Result<()> {
             }
         }
         if let Some(old) = read(&config)? {
-            if let Some(new) = without_server(target, &old)? {
+            if let Some(new) = without_server(target, &old, None)? {
                 actions.push(format!("Remove ctxbus MCP entry from {}", config.display()));
                 edits.push(Edit {
                     path: config,

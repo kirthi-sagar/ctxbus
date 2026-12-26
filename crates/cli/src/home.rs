@@ -94,6 +94,18 @@ impl Home {
         self.open()
     }
     fn open(&self) -> Result<Store> {
+        // Serialize offline migrations against daemon startup. Even an old
+        // daemon without runtime metadata owns this lock.
+        let upgrading =
+            !self.path().is_file() || Store::file_version(&self.path())? < Store::SCHEMA_VERSION;
+        let _offline = if upgrading {
+            daemon::available(self)?
+        } else {
+            None
+        };
+        if upgrading && _offline.is_none() {
+            return Err("Running hub uses an older schema. Stop the hub, back up the workspace, then restart with the new binary.".into());
+        }
         Ok(Store::open(
             &self.path(),
             StoreConfig {
@@ -110,10 +122,13 @@ impl Home {
         Ok(Arc::new(transport::Identity::load_or_create(&path, id)?))
     }
     pub fn selected(&self, choice: Option<String>) -> Result<Arc<transport::Identity>> {
-        let name = choice
-            .or_else(|| std::env::var("CTXBUS_PEER").ok())
-            .or_else(|| fs::read_to_string(self.dir.join("current")).ok())
-            .unwrap_or("T0".into());
+        let explicit = choice.or_else(|| std::env::var("CTXBUS_PEER").ok());
+        let name=match explicit {
+            Some(s)=>s,
+            None=>onboarding::read(&self.dir.join("current"))?
+                .filter(|s|s.trim()!="T0")
+                .ok_or("No selected terminal. Run ctxbus setup or ctxbus connect <cli>, select --as-peer ID, or explicitly select T0 for operator access.")?,
+        };
         self.key(PeerId::new(name.trim())?, false)
     }
     pub fn hardware(&self, disk: Option<String>) -> Result<HardwareProfile> {

@@ -834,7 +834,8 @@ fn uninstall_refuses_link_before_any_change() {
 fn thread_lifecycle_and_display_lookup() {
     let c = Client::new();
     c.ok(&["init"]);
-    let operator = &c.json(&["peers"])[0];
+    c.fails(&["peers"]);
+    let operator = &c.json(&["--as-peer", "T0", "peers"])[0];
     assert_eq!(operator["room"], "local:system:operator");
     assert_eq!(operator["room_label"], "operator");
     assert_eq!(
@@ -1313,4 +1314,36 @@ fn remote_setup_refuses_shared_assistants_before_consuming_an_invite() {
     }
     c.fails(&["thread", "register"]);
     assert!(!dir.join("bus.db").exists());
+}
+
+#[test]
+fn resume_connect_and_leave_only_the_managed_peer() {
+    let c = Client::new();
+    let home = c.home().join("bus/local");
+    let cfg = c.home().join(".claude.json");
+    let original = json!({"mcpServers":{"other":{"command":"other"}}});
+    fs::write(&cfg, original.to_string()).unwrap();
+    let first = c.json(&["connect", "claude"]);
+    let binding = home.join("connect-claude");
+    for stage in 0..3 {
+        let txn = binding.with_extension("txn");
+        fs::copy(&binding, &txn).unwrap();
+        if stage < 2 {
+            fs::remove_file(&binding).unwrap();
+        }
+        if stage == 0 {
+            fs::write(&cfg, original.to_string()).unwrap();
+        }
+        fs::remove_file(home.join("current")).unwrap();
+        assert_eq!(c.json(&["connect", "claude"])["peer_id"], first["peer_id"]);
+        assert!(!txn.exists());
+    }
+    c.ok(&["thread", "leave"]);
+    assert!(!binding.exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(cfg).unwrap()).unwrap(),
+        original
+    );
+    c.fails(&["channels"]);
+    c.ok(&["--as-peer", "T0", "channels"]);
 }

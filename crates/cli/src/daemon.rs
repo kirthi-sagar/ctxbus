@@ -14,7 +14,7 @@ fn remove(path: &Path) -> std::io::Result<()> {
     }
 }
 fn cleanup(h: &Home) -> Result<()> {
-    for name in ["pid", "run.key", "stop.request"] {
+    for name in ["pid", "run.key", "stop.request", "runtime.json"] {
         remove(&h.dir.join(name))?;
     }
     Ok(())
@@ -52,7 +52,7 @@ impl Drop for Run<'_> {
     }
 }
 
-fn available(h: &Home) -> Result<Option<fs::File>> {
+pub(super) fn available(h: &Home) -> Result<Option<fs::File>> {
     let f = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -216,6 +216,28 @@ pub async fn start(
     Err(format!("hub startup failed ({}): {tail}", log.display()).into())
 }
 
+pub(super) fn record(h: &Home, lan: SocketAddr, bind: Option<SocketAddr>) -> Result<()> {
+    let meta = json!({"pid":std::process::id(),"workspace":h.ws,"version":env!("CARGO_PKG_VERSION"),"schema":Store::file_version(&h.path())?,"lan":lan,"bind":bind});
+    private_write(&h.dir.join("runtime.json"), &serde_json::to_vec(&meta)?)
+}
+
+pub(super) fn runtime(h: &Home) -> Option<Value> {
+    let pid = fs::read_to_string(h.dir.join("pid"))
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    let v = canonical::parse(&fs::read(h.dir.join("runtime.json")).ok()?).ok()?;
+    (v["workspace"] == h.ws.as_str() && v["pid"] == pid).then_some(v)
+}
+
+pub(super) fn versions(h: &Home, online: bool) -> Value {
+    let cli = env!("CARGO_PKG_VERSION");
+    let v = online.then(|| runtime(h)).flatten().unwrap_or_default();
+    json!({"cli":cli,"daemon":v["version"],"daemon_schema":v["schema"],"cli_schema":Store::SCHEMA_VERSION,
+        "mismatch":online&&(v["version"]!=cli||v["schema"]!=Store::SCHEMA_VERSION)})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,7 +263,7 @@ mod tests {
             .await
             .unwrap();
         result.unwrap();
-        for name in ["pid", "run.key", "stop.request"] {
+        for name in ["pid", "run.key", "stop.request", "runtime.json"] {
             assert!(!h.dir.join(name).exists());
         }
     }

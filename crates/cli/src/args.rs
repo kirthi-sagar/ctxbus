@@ -16,7 +16,7 @@ pub struct Options {
     /// Signing terminal (defaults to CTXBUS_PEER or last registration).
     #[arg(long, global = true)]
     pub as_peer: Option<String>,
-    /// Explicit T0 authority for start, watch, peers, status, hold, token, peer revoke and promote.
+    /// Explicit T0 authority for start, watch, peers, status, hold, token, peer revoke, console, session and promote.
     #[arg(long, global = true, conflicts_with = "as_peer")]
     pub operator: bool,
     #[command(subcommand)]
@@ -207,7 +207,22 @@ pub enum Command {
         room: Option<String>,
     },
     /// Serve the ctxbus MCP tools over stdio.
-    Mcp,
+    Mcp {
+        /// Resume an operator-provisioned execution on the local hub.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Rotate the running dashboard credential (local operator only).
+    Console {
+        #[arg(value_parser=["rotate"])]
+        action: String,
+    },
+    /// Provision a genuinely new local MCP execution (operator only).
+    Session {
+        #[arg(value_parser=["create"])]
+        action: String,
+        peer_id: String,
+    },
     /// Workspace health, resource usage and control state.
     Status {
         #[arg(long,value_parser=["idle","running","waiting_on_user","stuck"])]

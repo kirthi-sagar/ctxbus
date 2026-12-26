@@ -80,6 +80,37 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
         if id.peer == root() {
             return Err("cannot retire T0, the workspace operator".into());
         }
+        // Reconstruct the exact managed entry before retirement. Never
+        // remove another workspace's server or an operator-customized block.
+        let mut disconnect = Vec::new();
+        for target in onboarding::TOOLS {
+            let binding = h.dir.join(format!("connect-{target}"));
+            let journal = binding.with_extension("txn");
+            let mut paths = Vec::new();
+            for path in [binding, journal] {
+                uninstall::check(&path)?;
+                if onboarding::read(&path)?.as_deref() == Some(id.peer.as_str()) {
+                    paths.push(path);
+                }
+            }
+            if paths.is_empty() {
+                continue;
+            }
+            let (path, _) = onboarding::paths(target)?;
+            uninstall::check(&path)?;
+            let edit = if let Some(old) = onboarding::read(&path)? {
+                let new = uninstall::without_server(target, &old, Some((h, &id.peer)))?;
+                if new.is_none() {
+                    eprintln!(
+                        "Leaving unmatched {target} configuration unchanged. Check its MCP entry."
+                    );
+                }
+                new.map(|body| (path, old, body))
+            } else {
+                None
+            };
+            disconnect.push((paths, edit));
+        }
         if let Some((mut session, _)) = remote::open(h, &id)? {
             let (epoch, _) = session.profile().await?;
             session.retire(epoch).await.map_err(|_|format!("Retirement not acknowledged for {}. Credentials retained. Ask the hub operator to verify revocation.",id.peer))?;
@@ -98,16 +129,20 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
             a.peer_id = id.peer.clone();
             db.retire_member(&a)?;
         }
-        // Local numbered keys stay reserved. Remote IDs are random.
-        for name in [
-            "current",
-            "connect-codex",
-            "connect-claude",
-            "connect-gemini",
-            "connect-opencode",
-        ] {
-            let path = h.dir.join(name);
-            if fs::read_to_string(&path).is_ok_and(|s| s.trim() == id.peer.as_str()) {
+        let current = h.dir.join("current");
+        if onboarding::read(&current)?.as_deref() == Some(id.peer.as_str()) {
+            fs::remove_file(current)?;
+        }
+        for (paths, edit) in disconnect {
+            if let Some((path, old, body)) = edit {
+                onboarding::install(&path, Some(&old), &body).map_err(|e| {
+                    format!(
+                        "Peer retired. Check remaining MCP configuration at {}: {e}",
+                        path.display()
+                    )
+                })?;
+            }
+            for path in paths {
                 fs::remove_file(path)?;
             }
         }

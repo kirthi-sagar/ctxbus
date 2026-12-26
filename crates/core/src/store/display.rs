@@ -93,6 +93,28 @@ impl Store {
             if !policy(tx, p, &p.room)?.capabilities.read {
                 return Err(Error::Denied);
             }
+            // A reconnect may repeat its exact existing metadata. This path
+            // performs no update. Every actual change still passes the flow guard.
+            let unchanged: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM peers JOIN rooms USING(workspace_id,room_id)
+                 WHERE peer_id=?1 AND room_id=?2 AND workspace_id=?3
+                 AND device_name IS ?4 AND terminal_app IS ?5 AND cli_name IS ?6
+                 AND label IS ?7 AND (?8 IS NULL OR room_label IS ?8))",
+                params![
+                    p.peer_id.as_str(),
+                    p.room.canonical(),
+                    p.room.workspace().as_str(),
+                    display.device_name,
+                    display.terminal_app,
+                    display.cli_name,
+                    display.label,
+                    display.room_label
+                ],
+                |r| r.get(0),
+            )?;
+            if unchanged {
+                return Ok(());
+            }
             session.guard(tx, a, &p.room, None)?;
             // A session label also appears in each counterparty's DM list.
             if display.label.is_some() {

@@ -31,6 +31,7 @@ pub async fn serve(
     invite: Option<RoomId>,
     child: bool,
 ) -> Result<()> {
+    h.init()?;
     // Retain the lock through Tokio teardown. Stop observes the OS closing
     // this handle on process exit, after sockets and worker tasks are gone.
     static DAEMON: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
@@ -48,7 +49,6 @@ pub async fn serve(
         #[cfg(windows)]
         tokio::signal::ctrl_c().await
     };
-    h.init()?;
     let board = h.board()?;
     let hub = Hub::new(h.db()?, h.ca()?, root());
     let lanes = transport::Listeners::bind(hub.clone(), lan).await?;
@@ -79,6 +79,8 @@ pub async fn serve(
             format!("https://ctxbus.internal:{}", addr.port())
         };
         dashboard_url = Some(format!("{url}/#{}", s.token()));
+        let credentials = s.clone();
+        hub.dashboard_rotation(move || Ok(format!("{url}/#{}", credentials.rotate()?)))?;
         Some((listener, s.router(), Arc::new(h.ca()?)))
     };
     let dashboard = async move {
@@ -105,6 +107,7 @@ pub async fn serve(
     };
     let maintenance = board.0.maintenance_loop(Default::default());
     let run = daemon::Run::new(h)?;
+    daemon::record(h, lan, (!no_console).then_some(bind))?;
     let control = async {
         let info = json!({"workspace":h.ws,"pid":std::process::id(),"address":addr,"dashboard":dashboard_url,"running":true});
         if child {
@@ -509,6 +512,14 @@ pub async fn doctor(h: &Home) -> Result<()> {
     if !leaves.is_empty() && !h.path().exists() {
         return h.emit(output::doctor, json!({"leaves":leaves,"remote_only":true}));
     }
+    let online = running(h);
+    let versions = daemon::versions(h, online);
+    if online && h.path().is_file() && Store::file_version(&h.path())? < Store::SCHEMA_VERSION {
+        h.emit(output::doctor, versions)?;
+        return Err(
+            "Old schema on live hub. Stop the hub, back up the workspace, then restart.".into(),
+        );
+    }
     let db = h.db()?;
     db.integrity_check()?;
     let verified = db.verify_chain()?;
@@ -517,7 +528,6 @@ pub async fn doctor(h: &Home) -> Result<()> {
     let expires = ca.expiration()?;
     let id = h.key(root(), false)?;
     let p = db.registered_peer(&id.peer, &id.public())?;
-    let online = running(h);
     let mut lanes = Value::Null;
     let mut reachable = true;
     if online {
@@ -544,7 +554,7 @@ pub async fn doctor(h: &Home) -> Result<()> {
     let mut report = json!(hardware);
     report["cpu_description"] = json!(cpu::report(hardware.vcpus));
     h.emit(output::doctor,
-        json!({"leaves":leaves,"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":report,"daemon_running":online,"lanes":lanes}),
+        json!({"versions":versions,"leaves":leaves,"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":report,"daemon_running":online,"lanes":lanes}),
     )?;
     if !reachable {
         return Err("transport health check failed".into());

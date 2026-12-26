@@ -178,11 +178,19 @@ ctxbus send --to shared:general --intent review "Please review the changes"
 
 **Before using this main-branch build, stop the hub and back up the entire workspace. Migration 0005 adds the work lease table and indexes and is forward-only. Older binaries cannot reopen an upgraded database. Restore the backup to roll back.** Update both the hub and every client before using work claims or paginated recovery. The workspace version still reads 0.5.0.
 
-**Upgrading from v0.4.1 or earlier? Back up the workspace before opening it with v0.5.0. Migration 0004 is forward-only.** Upgrade the hub first. Updated clients send stable mutation IDs for group creation, fact publication and conflict resolution. If the result is uncertain, inspect channels or current fact state before issuing a new command.
+**Upgrading from v0.4.1 or earlier? Back up the workspace before opening it with v0.5.0. Migration 0004 is forward-only.** Upgrade the hub first. Updated clients send stable mutation IDs for group creation, fact publication and conflict resolution. Managed remote profiles keep a pending ID on disk for each of these operations. If the result is uncertain, retry with the same peer and identical arguments, including member order, channel and version. The hub checks access again and can return the original receipt. Changing the arguments starts a different operation. Inspect current state before doing that.
 
-Joined clients renew 24-hour certificates with eight hours left during use. Keep a client such as `ctxbus mcp` or `ctxbus watch` active for idle renewal. The running hub refreshes both listeners automatically. `ctxbus doctor` reports leaf lifetimes. An offline client that misses the renewal window and expires needs operator-assisted re-enrollment.
+Joined clients renew 24-hour certificates with eight hours left during use. Keep a client such as `ctxbus mcp` or `ctxbus watch` active for idle renewal. The running hub refreshes both listeners automatically. `ctxbus doctor` reports leaf lifetimes. A temporary renewal outage produces a warning while the leaf is valid. After expiry, ask the operator for a fresh invite, re-enroll with `ctxbus join <addr> --token-stdin` and retire the old identity.
 
-Joined peers use the authenticated hub for all thirteen MCP tools, sends, peer lists, changes, conflict inspection and CAS resolution, watch and status. Remote watch prints a room snapshot and recent history, then streams new events until Ctrl-C. The remote status and peer views omit operator diagnostics. MCP room tools default to the enrolled room. Sends, subscriptions and receipts require the corresponding permissions. Use `--workspace NAME` throughout for a non-default workspace. Remote enrollment does not create a replica.
+On this branch, `ctxbus doctor` compares the running daemon version and schema with the CLI. A live daemon lock blocks forward migrations. Stop the hub and back up the workspace first. Update hints use the recorded workspace and bind options when available. Check the original flags manually for older hubs.
+
+Joined peers use the authenticated hub for MCP tools, sends, peer lists, changes, conflict inspection and CAS resolution, watch and status. Remote watch prints a room snapshot and recent history, then streams new events until Ctrl-C. The remote status and peer views omit operator diagnostics. MCP room tools default to the enrolled room. Sends, subscriptions and receipts require the corresponding permissions. Use `--workspace NAME` throughout for a non-default workspace. Remote enrollment does not create a replica.
+
+### Execution contexts
+
+By default, the same peer resumes its existing information-flow restrictions across restarts. For an empty new assistant context on the hub, the human operator can run `ctxbus --operator session create T1`. Launch the returned `ctxbus --as-peer T1 mcp --session UUID` command with its workspace flag. Reuse that exact command when resuming the conversation. Never change sessions to work around a blocked transfer. For a separate remote context, enroll a distinct thread with a fresh invite.
+
+If connect is interrupted, repeat the same connect command. It resumes the recorded peer binding. `thread leave` removes the matching managed MCP entry and binding. Select another peer explicitly if the default was retired. A missing default never selects the operator.
 
 ### Private channels and shared decisions
 
@@ -232,7 +240,7 @@ ctxbus --json stop
 
 The workspace directory holds the private `pid`, `run.key` and background `daemon.log`. A fresh background start replaces the log. Stop checks the workspace lock and asks that run to exit without signaling a PID. A stale PID file alone cannot stop a process.
 
-When the dashboard is enabled, open the private operator link printed at startup. Treat the JSON startup output as sensitive too. The randomly generated session token stays in the URL fragment until the page stores it for the tab. Protect that link and the terminal logs. The session expires after 12 hours. Restart the daemon for a fresh link. All assets are embedded. The default dashboard listens on 127.0.0.1 port 8787. Use `--no-console` for the headless daemon.
+When the dashboard is enabled, open the private operator link printed at startup. Treat the JSON startup output as sensitive too. The randomly generated session token stays in the URL fragment until the page stores it for the tab. Protect that link and the terminal logs. The session expires after 12 hours. Run `ctxbus --operator console rotate` on the hub to issue a fresh private link without restarting. This immediately invalidates the previous link and CSRF credential. All assets are embedded. The default dashboard listens on 127.0.0.1 port 8787. Use `--no-console` for the headless daemon.
 
 In another terminal with the same PATH and data root, run
 

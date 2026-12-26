@@ -32,9 +32,15 @@ pub type Result<T> = std::result::Result<T, Failure>;
 pub enum Failure {
     #[error("authentication or authorization failed")]
     Auth,
+    #[error(
+        "Client certificate expired. Ask the hub operator for a fresh invite, re-enroll with ctxbus join --token-stdin and retire the expired identity."
+    )]
+    Expired,
     #[error("transport unavailable")]
     Offline,
-    #[error("mutation outcome uncertain ({0}). Check the channel or state before retrying")]
+    #[error(
+        "mutation outcome uncertain ({0}). Retry an identical managed group, publish or resolve with the same peer to reuse its pending ID. Reconcile other operations before retrying"
+    )]
     Uncertain(String),
     #[error("response item too large. Inspect committed state before retrying")]
     TooLarge,
@@ -108,6 +114,9 @@ pub struct HeartbeatAck {
 }
 #[derive(Serialize, Deserialize)]
 enum Op {
+    RotateDashboard {
+        epoch: u64,
+    },
     RoomMore {
         epoch: u64,
         request: Box<store::RoomRequest>,
@@ -198,6 +207,7 @@ impl Update {
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Dashboard(String),
     Portion {
         data: String,
         digest: String,
@@ -271,6 +281,45 @@ mod tests {
             panic!("enrollment failed")
         };
         (id, cert, t, device)
+    }
+
+    #[tokio::test]
+    async fn rotation_requires_local_operator_and_current_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = fixtures::reopen(&dir);
+        let mut reg = fixtures::peer("T0", "A:a", AccessTier::Admin);
+        let root = Identity::generate(reg.id.clone()).unwrap();
+        reg.public_key = root.public();
+        db.bootstrap_admin(&reg).unwrap();
+        let path = dir.path().join("ca");
+        let hub = Hub::new(db, Authority::initialize(&path).unwrap(), reg.id);
+        let ca = Authority::open(&path).unwrap();
+        hub.dashboard_rotation(|| Ok("new-link".into())).unwrap();
+        let (member, _, _, _) = enrolled(&hub, "member").await;
+        let rotate = |lane, who: &Identity, epoch| {
+            hub.clone()
+                .dispatch(lane, frame(who, Op::RotateDashboard { epoch }))
+        };
+        assert!(matches!(
+            rotate(Remote::Local, &member, 1).await,
+            Reply::Denied
+        ));
+        assert!(matches!(
+            rotate(Remote::Local, &root, 2).await,
+            Reply::Denied
+        ));
+        assert!(matches!(
+            rotate(
+                Remote::Network(Some(ca.issue(root.public()).unwrap())),
+                &root,
+                1
+            )
+            .await,
+            Reply::Denied
+        ));
+        assert!(
+            matches!(rotate(Remote::Local,&root,1).await,Reply::Dashboard(link) if link=="new-link")
+        );
     }
 
     #[tokio::test]

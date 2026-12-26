@@ -11,11 +11,12 @@ use axum::{
     routing::{get, post},
 };
 use ctxbus_transport::{csp_hash, random_token};
+use std::sync::{Arc, RwLock};
 use std::{
     convert::Infallible,
     time::{Duration, Instant},
 };
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 const CSS: &str = include_str!("assets/style.css");
 const JS: &str = include_str!("assets/dashboard.js");
 const HTML: &str = include_str!("assets/index.html");
@@ -23,21 +24,40 @@ const HTML: &str = include_str!("assets/index.html");
 #[derive(Clone)]
 pub struct Session {
     board: Board,
+    access: Arc<RwLock<Access>>,
+}
+struct Access {
     token: String,
     csrf: String,
     created: Instant,
 }
-impl Session {
-    pub fn new(board: Board) -> ctxbus_transport::Result<Self> {
+impl Access {
+    fn fresh() -> ctxbus_transport::Result<Self> {
         Ok(Self {
-            board,
             token: random_token()?,
             csrf: random_token()?,
             created: Instant::now(),
         })
     }
-    pub fn token(&self) -> &str {
-        &self.token
+}
+impl Session {
+    pub fn new(board: Board) -> ctxbus_transport::Result<Self> {
+        Ok(Self {
+            board,
+            access: Arc::new(RwLock::new(Access::fresh()?)),
+        })
+    }
+    pub fn token(&self) -> String {
+        self.access.read().expect("dashboard lock").token.clone()
+    }
+    pub fn rotate(&self) -> ctxbus_transport::Result<String> {
+        let next = Access::fresh()?;
+        let token = next.token.clone();
+        *self
+            .access
+            .write()
+            .map_err(|_| ctxbus_transport::Failure::Auth)? = next;
+        Ok(token)
     }
     pub fn router(self) -> Router {
         Router::new()
@@ -47,22 +67,50 @@ impl Session {
             .route("/action", post(action))
             .with_state(self)
     }
-    fn check(&self, h: &HeaderMap, mutation: bool) -> Result<(), StatusCode> {
-        if self.created.elapsed() >= Duration::from_secs(12 * 3600)
-            || h.get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                != Some(self.token.as_str())
+    fn check(&self, h: &HeaderMap, mutation: bool) -> Result<String, StatusCode> {
+        self.check_at(h, mutation, Instant::now())
+    }
+    fn check_at(&self, h: &HeaderMap, mutation: bool, now: Instant) -> Result<String, StatusCode> {
+        let session = self
+            .access
+            .read()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if h.get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            != Some(session.token.as_str())
         {
             return Err(StatusCode::UNAUTHORIZED);
         }
+        if now.saturating_duration_since(session.created) >= Duration::from_secs(12 * 3600) {
+            return Err(StatusCode::GONE);
+        }
+        if let Some(origin) = h.get(header::ORIGIN) {
+            let host = h
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .ok_or(StatusCode::FORBIDDEN)?;
+            let scheme = if host
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| a.ip().is_loopback())
+                || host.starts_with("localhost:")
+            {
+                "http"
+            } else {
+                "https"
+            };
+            if origin != format!("{scheme}://{host}").as_str() {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
         if h.get("sec-fetch-site").is_some_and(|s| s != "same-origin")
             || mutation
-                && h.get("x-ctxbus-csrf").and_then(|v| v.to_str().ok()) != Some(self.csrf.as_str())
+                && h.get("x-ctxbus-csrf").and_then(|v| v.to_str().ok())
+                    != Some(session.csrf.as_str())
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        Ok(())
+        Ok(session.csrf.clone())
     }
 }
 fn csp() -> String {
@@ -90,10 +138,10 @@ async fn session(
     State(s): State<Session>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
-    s.check(&headers, false)?;
+    let csrf = s.check(&headers, false)?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"csrf":s.csrf})),
+        Json(json!({"csrf":csrf})),
     ))
 }
 async fn action(
@@ -135,10 +183,12 @@ async fn events(
         .transpose()?
         .unwrap_or(q.after_seq);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(2);
+    let guard = s.clone();
+    let headers = h.clone();
     tokio::spawn(async move {
         let mut alerts = Alerts::default();
         let clock = Instant::now();
-        while !tx.is_closed() && s.created.elapsed() < Duration::from_secs(12 * 3600) {
+        while !tx.is_closed() && s.check(&h, false).is_ok() {
             let Ok(mut view) = s.board.view(cursor).await else {
                 break;
             };
@@ -163,9 +213,11 @@ async fn events(
             }
         }
     });
-    Ok(Sse::new(ReceiverStream::new(rx))
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Ok(
+        Sse::new(ReceiverStream::new(rx).take_while(move |_| guard.check(&headers, false).is_ok()))
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    )
 }
 
 #[cfg(test)]

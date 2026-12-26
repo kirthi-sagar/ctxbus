@@ -104,6 +104,35 @@ pub(super) fn joined(db: &Connection, id: &PeerId, room: &RoomId) -> Result<Seq>
 }
 
 impl Store {
+    /// Operator provisioning only. No RoomRequest can mint, switch or delete a context.
+    pub fn issue_execution(&mut self, a: &CommitAuthority, peer: &PeerId) -> Result<String> {
+        self.write(a, |tx, p| {
+            admin(p)?;
+            if p.peer_id.as_str() != "T0" {
+                return Err(Error::Denied);
+            }
+            principal(tx, peer)?;
+            let id = ChannelSession::fresh().0.to_string();
+            set_meta(tx, &format!("execution:{id}"), peer.as_str(), a.now_ms)?;
+            Ok(id)
+        })
+    }
+
+    /// Called once on a dedicated local MCP connection, before starting its writer.
+    pub fn resume_execution(&mut self, peer: &PeerId, id: &str) -> Result<()> {
+        let session = Uuid::parse_str(id).map_err(|_| Error::Denied)?;
+        if !self.session.0.is_nil()
+            || session.is_nil()
+            || meta(&self.db, &format!("execution:{session}")).map_err(|_| Error::Denied)?
+                != peer.as_str()
+        {
+            return Err(Error::Denied);
+        }
+        principal(&self.db, peer)?;
+        self.bind_session(ChannelSession(session));
+        Ok(())
+    }
+
     pub fn bind_session(&mut self, session: ChannelSession) {
         self.session = session;
     }

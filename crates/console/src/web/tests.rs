@@ -98,7 +98,10 @@ fn headers(s: &Session) -> HeaderMap {
         header::AUTHORIZATION,
         format!("Bearer {}", s.token()).parse().unwrap(),
     );
-    h.insert("x-ctxbus-csrf", s.csrf.parse().unwrap());
+    h.insert(
+        "x-ctxbus-csrf",
+        s.access.read().unwrap().csrf.parse().unwrap(),
+    );
     h
 }
 #[tokio::test]
@@ -313,8 +316,8 @@ async fn dashboard_http_contract() {
             .starts_with("HTTP/1.1 403")
     );
     let session = http(&s, "POST", "/session", "", &auth).await;
-    assert!(session.contains(&s.csrf));
-    let authorized = format!("{auth}x-ctxbus-csrf: {}\r\n", s.csrf);
+    assert!(session.contains(&s.access.read().unwrap().csrf));
+    let authorized = format!("{auth}x-ctxbus-csrf: {}\r\n", s.access.read().unwrap().csrf);
     assert!(
         http(&s, "POST", "/action", body, &authorized)
             .await
@@ -361,4 +364,27 @@ async fn picker_metadata_only_includes_readable_channels() {
         assert_eq!(room["room_label"], label);
         assert_eq!(room["member_count"], count);
     }
+}
+
+#[tokio::test]
+async fn dashboard_rotation_expires_old_links_and_csrf() {
+    let (_dir, s, _) = setup();
+    let old = headers(&s);
+    let listener = s.clone();
+    let expired = Instant::now() + Duration::from_secs(43201);
+    assert_eq!(
+        listener.check_at(&old, false, expired),
+        Err(StatusCode::GONE)
+    );
+    let rotated = s.rotate().unwrap();
+    assert_eq!(listener.token(), rotated);
+    assert_eq!(listener.check(&old, false), Err(StatusCode::UNAUTHORIZED));
+    let mut fresh = headers(&s);
+    assert!(listener.check(&fresh, true).is_ok());
+    fresh.insert("x-ctxbus-csrf", old["x-ctxbus-csrf"].clone());
+    assert_eq!(listener.check(&fresh, true), Err(StatusCode::FORBIDDEN));
+    fresh.insert("origin", "http://wrong.local".parse().unwrap());
+    fresh.insert("host", "127.0.0.1:8787".parse().unwrap());
+    assert_eq!(listener.check(&fresh, false), Err(StatusCode::FORBIDDEN));
+    assert!(JS.contains("ctxbus --operator console rotate"));
 }

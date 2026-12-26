@@ -4,6 +4,10 @@ Assume a hostile LAN, malformed messages, stale writers, copied credentials and 
 
 ## Enrollment and sessions
 
+A content read attaches restrictions to the peer and execution ID in SQLite. Reopening the store, reconnecting or relaunching with the same ID retains them. The default context remains persistent. Only a trusted local operator should issue a peer-bound UUID with `ctxbus --operator session create PEER` for a new local MCP process with empty context. Resume with the same `mcp --session UUID` argument. Never transfer prior messages, scratchpads or memory to a fresh execution. No MCP tool or remote request can mint or reset this ID. Local filesystem and operator access are trusted. Use a new enrolled peer for a separate joined assistant.
+
+Managed remote mutation journals contain a random request ID indexed by a digest of the peer and request. Keep the workspace private. Preserve pending records after a lost reply, even if a later lane rejects access. Retry identical parameters and reconcile the committed state before changing the request. A transient renewal failure permits use only of a still-valid leaf. Revocation and expiry still block access.
+
 A newly generated cluster CA lasts 3,652 days. Existing roots keep their original expiry. Monitor it with `ctxbus doctor`. Back up the root certificate, private key, issuance records and revocation records together. If the CA pair is incomplete or mismatched, restore the original pair before restarting. Startup and doctor refuse to regenerate missing credentials. Restrict Unix keys to mode 0600 and directories to 0700. On Windows protect the directory with a user-only ACL.
 
 A short-lived join token carries the workspace, address, root certificate, SHA-256 pin and a random 256-bit enrollment secret. The host checks a stored digest and consumes the secret once. Verify the pin before presenting the secret. Deliver the entire token over an authenticated private channel. Replacing the whole token replaces its root of trust. Avoid shell history, process argument exposure and logs. After an ambiguous join, reconcile the issued identity before issuing another token.
@@ -28,7 +32,7 @@ Local and remote `send --human` require interactive confirmation. The signed rem
 
 ## Operations
 
-Keep the console on loopback where possible. Protect the printed operator link like a password. Remote use requires TLS and a provisioned client certificate. POST actions require a valid session and CSRF value. Restrict access to terminal logs and browser storage.
+Keep the console on loopback where possible. Protect the printed operator link like a password. Remote use requires TLS and a provisioned client certificate. POST actions require a valid session and CSRF value. Restrict access to terminal logs and browser storage. The dashboard expires after 12 hours. On the hub, `ctxbus --operator console rotate` uses signed local IPC to invalidate the previous token and CSRF value and print a new private link. Runtime version and listener metadata exclude credentials.
 
 Use HOLD ALL with `ctxbus --operator hold on` or limit it with `--room shared:general`. It blocks ordinary claims and new dispatches. Running work and completed external effects can persist. Inspect the outbox, reconcile uncertain deliveries using their original references, rotate compromised credentials and verify the chain before releasing with `ctxbus --operator hold off`.
 

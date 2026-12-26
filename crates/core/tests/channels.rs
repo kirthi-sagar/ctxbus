@@ -817,3 +817,43 @@ fn operator_revocation_is_fenced_idempotent_and_preserves_history() {
     assert!(db.list_channels(&member.peer_id).is_err());
     assert_eq!(db.verify_chain().unwrap().hash, head.hash);
 }
+
+#[test]
+fn operator_provisions_separate_executions_without_resetting_taint() {
+    let (d, mut db, a) = fixture();
+    let b = join(&mut db, &a, "B", "A:a");
+    let dm = db.ensure_dm(&a, &b.peer_id).unwrap();
+    write(&mut db, &a, &dm, "private").unwrap();
+    assert!(db.issue_execution(&b, &b.peer_id).is_err());
+    let first = db.issue_execution(&a, &b.peer_id).unwrap();
+    let fresh = db.issue_execution(&a, &b.peer_id).unwrap();
+    assert!(db.resume_execution(&a.peer_id, &first).is_err());
+    db.resume_execution(&b.peer_id, &first).unwrap();
+    db.snapshot(&b.peer_id, &dm).unwrap();
+    db.set_display(&b, PeerDisplay::default()).unwrap();
+    assert!(matches!(
+        db.set_display(
+            &b,
+            PeerDisplay {
+                device_name: Some("private".into()),
+                ..Default::default()
+            }
+        ),
+        Err(Error::FlowDenied { .. })
+    ));
+    assert!(db.resume_execution(&b.peer_id, &fresh).is_err());
+    drop(db);
+    let mut db = reopen(&d);
+    db.resume_execution(&b.peer_id, &first).unwrap();
+    assert!(matches!(
+        write(&mut db, &b, &room(), "blocked"),
+        Err(Error::FlowDenied { .. })
+    ));
+    let mut other = reopen(&d);
+    other.resume_execution(&b.peer_id, &fresh).unwrap();
+    write(&mut other, &b, &room(), "clean").unwrap();
+    assert!(matches!(
+        write(&mut db, &b, &room(), "still-blocked"),
+        Err(Error::FlowDenied { .. })
+    ));
+}

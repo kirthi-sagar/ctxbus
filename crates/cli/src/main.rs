@@ -70,7 +70,12 @@ async fn run(mut o: Options) -> Result<()> {
     }
     let administrative = matches!(
         o.command,
-        Command::Peer(_) | Command::Hold { .. } | Command::Token { .. } | Command::Promote { .. }
+        Command::Console { .. }
+            | Command::Session { .. }
+            | Command::Peer(_)
+            | Command::Hold { .. }
+            | Command::Token { .. }
+            | Command::Promote { .. }
     );
     if o.operator {
         if o.as_peer.is_some() || std::env::var_os("CTXBUS_PEER").is_some_and(|p| p != "T0") {
@@ -86,7 +91,7 @@ async fn run(mut o: Options) -> Result<()> {
             )
         {
             return Err(
-                "--operator applies to start, watch, peers, status, hold, token, peer revoke or promote".into(),
+                "--operator applies to start, watch, peers, status, hold, token, peer revoke, console, session or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());
@@ -128,7 +133,11 @@ async fn run(mut o: Options) -> Result<()> {
     };
     if matches!(
         o.command,
-        Command::Peer(_) | Command::Hold { .. } | Command::Token { .. }
+        Command::Console { .. }
+            | Command::Session { .. }
+            | Command::Peer(_)
+            | Command::Hold { .. }
+            | Command::Token { .. }
     ) {
         h.db()?
             .registered_peer(&root(), &h.key(root(), false)?.public())?;
@@ -136,7 +145,7 @@ async fn run(mut o: Options) -> Result<()> {
     let mut local_identity = None;
     if matches!(
         o.command,
-        Command::Mcp
+        Command::Mcp { .. }
             | Command::Watch { .. }
             | Command::Status { .. }
             | Command::Changelog { .. }
@@ -518,9 +527,52 @@ async fn run(mut o: Options) -> Result<()> {
             Ok(())
         }
         Command::Watch { room, .. } => ctxbus_console::tui::watch(h.board()?, scope(room)?).await,
-        Command::Mcp => {
+        Command::Console { .. } => {
+            if daemon::available(&h)?.is_some() {
+                return Err("No running hub. Use ctxbus --operator start.".into());
+            }
+            let mut local =
+                transport::Transport::default().local(h.socket(), h.key(root(), false)?);
+            let url = local
+                .rotate_dashboard(h.db()?.epoch()?)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Dashboard rotation failed ({e}). Check the hub has its console enabled."
+                    )
+                })?;
+            h.emit(
+                |v| {
+                    println!(
+                        "Private operator link {}",
+                        v["dashboard"].as_str().unwrap_or_default()
+                    )
+                },
+                json!({"dashboard":url}),
+            )
+        }
+        Command::Session { peer_id, .. } => {
+            let mut db = h.db()?;
+            let a = auth(&db)?;
+            let peer = PeerId::new(&peer_id)?;
+            let id = db.issue_execution(&a, &peer)?;
+            let cmd = format!(
+                "ctxbus --workspace={} --as-peer={} mcp --session {}",
+                h.ws, peer, id
+            );
+            h.emit(
+                |v| println!("{}", v["mcp_command"].as_str().unwrap_or_default()),
+                json!({"session":id,"peer_id":peer,"mcp_command":cmd}),
+            )
+        }
+        Command::Mcp { session } => {
+            let identity = h.selected(o.as_peer)?;
+            let mut db = h.db()?;
+            if let Some(id) = session {
+                db.resume_execution(&identity.peer, &id)?;
+            }
             let terminal =
-                ctxbus_adapters::Terminal::attach(h.board()?.0, h.selected(o.as_peer)?).await?;
+                ctxbus_adapters::Terminal::attach(Writer::start(db, root())?, identity).await?;
             ctxbus_adapters::mcp::Server::new(terminal)?.stdio().await?;
             Ok(())
         }

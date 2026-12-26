@@ -177,7 +177,14 @@ fn commands_and_holds() {
 #[test]
 fn doctor_detects_changed_history_and_corrupt_file() {
     let h = Home::new();
-    h.ok(&["send", "--to", "system:operator", "audit-marker"]);
+    h.ok(&[
+        "--as-peer",
+        "T0",
+        "send",
+        "--to",
+        "system:operator",
+        "audit-marker",
+    ]);
     let path = h.root().join("local/bus.db");
     let mut bytes = fs::read(&path).unwrap();
     let needle = b"audit-marker";
@@ -204,7 +211,7 @@ fn cli_mcp_roundtrip() {
     assert!(h.raw(&["mcp", "--help"]).status.success());
     let mut child = h
         .command()
-        .arg("mcp")
+        .args(["--as-peer", "T0", "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -234,7 +241,7 @@ fn cli_mcp_roundtrip() {
     );
     drop(input);
     assert!(child.wait().unwrap().success());
-    assert_eq!(h.ok(&["status"])["seq"], 1);
+    assert_eq!(h.ok(&["--as-peer", "T0", "status"])["seq"], 1);
 }
 #[test]
 fn token_lifetime_and_isolation() {
@@ -272,13 +279,19 @@ fn token_lifetime_and_isolation() {
         ])["room"],
         "other:A:d"
     );
-    assert_eq!(h.ok(&["peers"]).as_array().unwrap().len(), 1);
+    assert_eq!(
+        h.ok(&["--as-peer", "T0", "peers"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 #[test]
 fn hold_fences_task_claim_and_dispatch_until_release() {
     use ctxbus_core::{store::*, *};
     let h = Home::new();
-    let out = h.ok(&["send", "--to", "system:operator", "task"]);
+    let out = h.ok(&["--as-peer", "T0", "send", "--to", "system:operator", "task"]);
     let id = serde_json::from_value(out["message_id"].clone()).unwrap();
     let mut db = Store::open(
         &h.root().join("local/bus.db"),
@@ -383,10 +396,18 @@ fn background_start_duplicate_and_graceful_stop() {
         .unwrap();
     assert_eq!(started["pid"], pid);
     assert_eq!(h.ok(&args)["already_running"], true);
-    assert_eq!(h.ok(&["status"])["pid"], pid);
+    assert_eq!(h.ok(&["--operator", "status"])["pid"], pid);
     assert_eq!(h.ok(&["--workspace", "other", "stop"])["stopped"], false);
     let link = started["dashboard"].as_str().unwrap();
     let token = link.split_once("/#").unwrap().1;
+    let rotated = h.ok(&["--operator", "console", "rotate"]);
+    assert_ne!(rotated["dashboard"].as_str().unwrap(), link);
+    assert_eq!(h.ok(&["--operator", "status"])["pid"], pid);
+    assert!(
+        !fs::read_to_string(path.join("runtime.json"))
+            .unwrap()
+            .contains(token)
+    );
     assert!(
         !fs::read_to_string(path.join("daemon.log"))
             .unwrap()
@@ -1117,4 +1138,45 @@ fn cli_claim_renew_cancel_and_report_failure() {
     h.ok(&["--as-peer", "T1", "work", "cancel", &n]);
     assert_eq!(transition("renew")["state"], "cancellation_requested");
     assert_eq!(transition("fail")["state"], "failed");
+}
+
+#[test]
+fn old_live_hub_prevents_migration_and_reports_version() {
+    let h = Home::new();
+    h.ok(&["init"]);
+    let home = h.root().join("local");
+    let guard = fs::File::create(home.join("daemon.lock")).unwrap();
+    guard.lock().unwrap();
+    let path = home.join("bus.db");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[60..64].copy_from_slice(&4u32.to_be_bytes());
+    fs::write(&path, &bytes).unwrap();
+    fs::write(home.join("pid"), "42").unwrap();
+    fs::write(
+        home.join("runtime.json"),
+        r#"{"pid":42,"workspace":"local","version":"0.4.1","schema":4}"#,
+    )
+    .unwrap();
+    for command in ["init", "doctor"] {
+        let out = h.raw(&[command]);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("back up"),
+            "{out:?}"
+        );
+        if command == "doctor" {
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                text.contains("0.4.1") && text.contains("mismatch"),
+                "{text}"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    assert!(!h.raw(&["console", "rotate"]).status.success());
+    assert!(
+        !h.raw(&["--as-peer", "T2", "console", "rotate", "--operator"])
+            .status
+            .success()
+    );
 }

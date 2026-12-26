@@ -385,14 +385,24 @@ fn restart_hint(h: &Home, updated: bool) -> Option<String> {
         && fs::File::open(h.dir.join("daemon.lock"))
             .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)));
     running.then(|| {
-        if h.ws == WorkspaceId::default() {
-            "ctxbus stop && ctxbus start".into()
+        let base = if h.ws == WorkspaceId::default() {
+            "ctxbus".to_string()
         } else {
-            format!(
-                "ctxbus --workspace {} stop && ctxbus --workspace {} start",
-                h.ws, h.ws
-            )
+            format!("ctxbus --workspace {}", h.ws)
+        };
+        let mut command = format!("{base} stop && {base} start");
+        if let Some(v) = daemon::runtime(h)
+            && let Ok(lan) = serde_json::from_value::<SocketAddr>(v["lan"].clone())
+            && let Ok(bind) = serde_json::from_value::<Option<SocketAddr>>(v["bind"].clone())
+        {
+            command.push_str(&format!(" --lan {lan}"));
+            if let Some(bind) = bind {
+                command.push_str(&format!(" --operator --bind {bind}"));
+            } else {
+                command.push_str(" --no-console");
+            }
         }
+        command
     })
 }
 
@@ -668,6 +678,16 @@ mod tests {
         assert_eq!(
             restart_hint(&h, true).as_deref(),
             Some("ctxbus stop && ctxbus start")
+        );
+        fs::write(h.dir.join("pid"), "42").unwrap();
+        fs::write(
+            h.dir.join("runtime.json"),
+            r#"{"pid":42,"workspace":"local","lan":"10.1.2.3:1234","bind":"127.0.0.1:2345"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            restart_hint(&h, true).unwrap(),
+            "ctxbus stop && ctxbus start --lan 10.1.2.3:1234 --operator --bind 127.0.0.1:2345"
         );
         drop(guard);
         assert!(restart_hint(&h, true).is_none());

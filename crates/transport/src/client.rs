@@ -36,6 +36,8 @@ pub struct Session {
 }
 struct Network {
     #[cfg(test)]
+    fallback_denied: Option<bool>,
+    #[cfg(test)]
     drop_quic_reply: Option<(Arc<Hub>, Option<serde_json::Value>)>,
     credentials: Credentials,
     http: reqwest::Client,
@@ -93,6 +95,8 @@ impl Network {
 
         Ok(Self {
             #[cfg(test)]
+            fallback_denied: None,
+            #[cfg(test)]
             drop_quic_reply: None,
             credentials: c,
             http,
@@ -142,6 +146,14 @@ impl Network {
         decode(&data)
     }
     async fn https(&self, bytes: Vec<u8>) -> Result<Reply> {
+        #[cfg(test)]
+        if let Some(deny) = self.fallback_denied {
+            return if deny {
+                Ok(Reply::Denied)
+            } else {
+                Err(Failure::Offline)
+            };
+        }
         #[cfg(test)]
         if let Some((hub, _)) = &self.drop_quic_reply {
             return Ok(hub
@@ -416,8 +428,25 @@ impl Session {
         if leaf_expiry_ms(&current.certificate)? - at > RENEW_WINDOW_MS {
             return Ok(());
         }
-        let Reply::Leaf(cert) = issue(self).await? else {
-            return Err(Failure::Protocol);
+        let remaining = leaf_expiry_ms(&current.certificate)? - at;
+        if remaining <= 0 {
+            return Err(Failure::Expired);
+        }
+        let start = Instant::now();
+        let cert = match issue(self).await {
+            Ok(Reply::Leaf(cert)) => cert,
+            Ok(_) => return Err(Failure::Protocol),
+            Err(e @ (Failure::Offline | Failure::Io(_))) => {
+                let left = remaining - start.elapsed().as_millis() as i64;
+                if left <= 0 {
+                    return Err(Failure::Expired);
+                }
+                eprintln!(
+                    "Warning: temporary certificate renewal failure ({e}). Continuing with existing leaf for up to {left} ms."
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         };
         self.install(cert)?;
         if let Some(path) = &self.profile_path {
@@ -457,6 +486,15 @@ impl Session {
         n.failures = old.failures;
         self.network = Some(n);
         Ok(())
+    }
+    pub async fn rotate_dashboard(&mut self, epoch: u64) -> Result<String> {
+        if self.local.is_none() {
+            return Err(Failure::Auth);
+        }
+        match self.call(Op::RotateDashboard { epoch }).await? {
+            Reply::Dashboard(url) => Ok(url),
+            _ => Err(Failure::Protocol),
+        }
     }
     pub async fn rotate(&mut self) -> Result<()> {
         let Reply::Leaf(cert) = self.call(Op::Rotate).await? else {
@@ -533,12 +571,24 @@ impl Session {
                         body.nonce = MessageId::fresh();
                         body.at = now();
                         fallback = true;
-                        n.https(sign(&body)?).await.map_err(ambiguous)?
+                        n.https(sign(&body)?).await.map_err(|e| match &mutation {
+                            Some(id) => Failure::Uncertain(id.clone()),
+                            None => e,
+                        })?
                     }
                     Ok(Err(e)) => return Err(ambiguous(e)),
                 }
             }
         };
+        if fallback
+            && let Some(id) = &mutation
+            && matches!(
+                result,
+                Reply::Denied | Reply::Held | Reply::FlowDenied { .. } | Reply::TooLarge
+            )
+        {
+            return Err(Failure::Uncertain(id.clone()));
+        }
         match result {
             Reply::Held => Err(Failure::Store(ctxbus_core::Error::Held)),
             Reply::TooLarge => Err(Failure::TooLarge),
@@ -752,7 +802,54 @@ impl Session {
         epoch: u64,
         request: store::RoomRequest,
     ) -> Result<serde_json::Value> {
-        let request = key_mutation(request);
+        let mut id = MessageId::fresh();
+        let Some(profile) = self
+            .profile_path
+            .as_ref()
+            .filter(|_| needs_receipt(&request))
+        else {
+            return self.room_exchange(epoch, key_mutation(request, id)).await;
+        };
+        // Serialize managed mutations per profile, independently of renewal.
+        // Persist only an opaque ID under a digest of the logical operation.
+        let digest = canonical::digest(encode(&(&self.id.peer, &request))?);
+        let path = profile.with_extension(format!("pending-{digest}"));
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(profile.with_extension("mutation-lock"))?;
+        lock.try_lock().map_err(std::io::Error::from)?;
+        let replay = path.try_exists()?;
+        if replay {
+            id = decode(&std::fs::read(&path)?)?;
+        } else {
+            identity::replace_private(&path, &encode(&id)?)?;
+            #[cfg(unix)]
+            std::fs::File::open(path.parent().ok_or(Failure::Protocol)?)?.sync_all()?;
+        }
+        let result = self.room_exchange(epoch, key_mutation(request, id)).await;
+        if replay && result.is_err() {
+            return Err(Failure::Uncertain(id.to_string()));
+        }
+        if !matches!(
+            result,
+            Err(Failure::Uncertain(_)
+                | Failure::Io(_)
+                | Failure::Offline
+                | Failure::Json(_)
+                | Failure::TooLarge)
+        ) {
+            std::fs::remove_file(path).map_err(|_| Failure::Uncertain(id.to_string()))?;
+        }
+        result
+    }
+    async fn room_exchange(
+        &mut self,
+        epoch: u64,
+        request: store::RoomRequest,
+    ) -> Result<serde_json::Value> {
         let mut op = Op::Room {
             epoch,
             request: Box::new(request.clone()),
@@ -794,16 +891,24 @@ impl Session {
     }
 }
 
-fn key_mutation(request: store::RoomRequest) -> store::RoomRequest {
+fn needs_receipt(request: &store::RoomRequest) -> bool {
+    use store::RoomRequest::*;
+    match request {
+        CreateGroup { .. } | Publish { .. } | Resolve { .. } => true,
+        InChannel { request, .. } => needs_receipt(request),
+        _ => false,
+    }
+}
+fn key_mutation(request: store::RoomRequest, id: MessageId) -> store::RoomRequest {
     use store::RoomRequest::*;
     match request {
         CreateGroup { .. } | Publish { .. } | Resolve { .. } => Once {
-            request_id: MessageId::fresh(),
+            request_id: id,
             request: Box::new(request),
         },
         InChannel { channel, request } => InChannel {
             channel,
-            request: Box::new(key_mutation(*request)),
+            request: Box::new(key_mutation(*request, id)),
         },
         other => other,
     }
@@ -968,6 +1073,81 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn pending_group_survives_client_restart_and_fallback_denial() {
+        let (dir, mut db, admin) = fixture();
+        let other = join(&mut db, &admin, "other", "A:a");
+        let mut reg = fixtures::peer("owner", "A:a", AccessTier::Member);
+        let id = Arc::new(Identity::generate(reg.id.clone()).unwrap());
+        reg.public_key = id.public();
+        db.register_peer(&admin, &reg).unwrap();
+        let ca = Authority::initialize(&dir.path().join("ca")).unwrap();
+        let credentials = Credentials {
+            root: ca.root_der(),
+            address: "127.0.0.1:8788".parse().unwrap(),
+            certificate: ca.issue(id.public()).unwrap(),
+        };
+        let hub = Hub::new(db, ca, admin.peer_id);
+        for deny in [true, false] {
+            let req = store::RoomRequest::CreateGroup {
+                label: format!("test{deny}"),
+                members: vec![other.peer_id.clone()],
+            };
+            let mut original = None;
+            for retry in [false, true] {
+                let mut s = Transport::default()
+                    .connect(credentials.clone(), id.clone())
+                    .unwrap();
+                s.profile_path = Some(dir.path().join("owner.remote"));
+                let n = s.network.as_mut().unwrap();
+                n.drop_quic_reply = Some((hub.clone(), None));
+                n.fallback_denied = (!retry).then_some(deny);
+                let result = s.room_request(1, req.clone()).await;
+                if retry {
+                    assert_eq!(Some(result.unwrap()), original);
+                } else {
+                    assert!(matches!(result, Err(Failure::Uncertain(_))));
+                    original = s.network.unwrap().drop_quic_reply.unwrap().1;
+                }
+            }
+        }
+        assert_eq!(
+            fixtures::reopen(&dir)
+                .list_channels(&other.peer_id)
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn renewal_grace_only_for_temporary_errors_before_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Authority::initialize(&dir.path().join("ca")).unwrap();
+        let id = Arc::new(Identity::generate(PeerId::new("worker").unwrap()).unwrap());
+        let credentials = Credentials {
+            root: ca.root_der(),
+            address: "127.0.0.1:8788".parse().unwrap(),
+            certificate: ca.issue(id.public()).unwrap(),
+        };
+        let mut s = Transport::default().connect(credentials, id).unwrap();
+        let expiry = leaf_expiry_ms(&s.credentials().unwrap().certificate).unwrap();
+        s.renew_at(expiry - 60000, async |_| Err(Failure::Offline))
+            .await
+            .unwrap();
+        assert!(matches!(
+            s.renew_at(expiry - 60000, async |_| Err(Failure::Auth))
+                .await,
+            Err(Failure::Auth)
+        ));
+        assert!(
+            s.renew_at(expiry, async |_| panic!())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("fresh invite")
+        );
+    }
     #[derive(Debug)]
     struct Clock(i64);
     impl rustls::time_provider::TimeProvider for Clock {

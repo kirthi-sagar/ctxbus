@@ -1,4 +1,5 @@
 "use strict";
+window.addEventListener("hashchange",()=>{if(location.hash)location.reload()});
 const $=id=>document.getElementById(id);
 const token=location.hash.slice(1)||sessionStorage.getItem("session");
 history.replaceState(null,"",location.pathname);
@@ -6,8 +7,16 @@ let csrf, state, cursor=0, log=[];
 const headers={Authorization:"Bearer "+token};
 function node(tag,text){const el=document.createElement(tag);el.textContent=text;return el}
 function rows(id,values){$(id).replaceChildren(...(values.length?values:[node("small","None")]))}
+function unauthorized(res){
+ if(res.status!==401&&res.status!==410)return false;
+ sessionStorage.removeItem("session");
+ $("connection").textContent=res.status===410?"Session expired":"Invalid or rotated session";
+ $("error").textContent="On the hub run ctxbus --operator console rotate and open the new private link.";
+ return true;
+}
 async function mutate(payload){
  const res=await fetch("/action",{method:"POST",headers:{...headers,"content-type":"application/json","x-ctxbus-csrf":csrf},body:JSON.stringify(payload)});
+ if(unauthorized(res))return;
  $("error").textContent=res.ok?"":res.status===409?"Conflict changed. Review the refreshed versions.":"Request rejected ("+res.status+")";
 }
 function draw(){
@@ -81,11 +90,13 @@ $("global").onclick=()=>state&&mutate({action:"hold",on:!state.global_hold});
 $("hold").onclick=()=>{const r=state?.rooms.find(r=>r.id===$("room").value);if(r)mutate({action:"hold",room:r.id,on:!r.room_hold})};
 async function live(){
  const start=await fetch("/session",{method:"POST",headers});
+ if(unauthorized(start))return;
  if(!start.ok)throw Error("Open the operator link from ctxbus start.");
  csrf=(await start.json()).csrf;sessionStorage.setItem("session",token);
  for(;;){
  try{
  const res=await fetch("/events?after_seq="+cursor,{headers});
+ if(unauthorized(res))return;
  if(!res.ok)throw Error("Disconnected");
  let buffer="";
  for await(const text of res.body.pipeThrough(new TextDecoderStream())){
