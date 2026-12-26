@@ -1,5 +1,6 @@
 use super::*;
 use std::time::Duration;
+const WORK: &str = include_str!("../../migrations/0005_work.sql");
 const REMOTE: &str = include_str!("../../migrations/0004_remote.sql");
 const CHANNELS: &str = include_str!("../../migrations/0003_channels.sql");
 const DISPLAY: &str = include_str!("../../migrations/0002_display.sql");
@@ -51,7 +52,7 @@ impl Store {
                 set_meta(&tx, "cluster_id", Uuid::now_v7(), config.now_ms)?;
                 tx.execute_batch("PRAGMA user_version=1")?;
             }
-            1..=4 => {
+            1..=5 => {
                 let stored: String = tx.query_row(
                     "SELECT checksum FROM schema_migrations WHERE version=1",
                     [],
@@ -66,7 +67,7 @@ impl Store {
             }
             _ => return Err(Error::Schema),
         }
-        for (number, sql) in [(2, DISPLAY), (3, CHANNELS), (4, REMOTE)] {
+        for (number, sql) in [(2, DISPLAY), (3, CHANNELS), (4, REMOTE), (5, WORK)] {
             let digest = canonical::digest(sql);
             if version < number {
                 tx.execute_batch(sql)?;
@@ -105,6 +106,10 @@ impl Store {
 
 #[test]
 fn published_migration_bytes_are_pinned() {
+    assert_eq!(
+        canonical::digest(WORK),
+        "b2ef4dd5d02fdacc82132637f3dfa3a927234235a13c85c2120865aa174b15e8"
+    );
     assert_eq!(
         crate::canonical::digest(SCHEMA),
         "87c621112e35621c228709ecdfc4f197198c65f947b8450bf904638b3b8ef3ed"

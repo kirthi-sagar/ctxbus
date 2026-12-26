@@ -159,9 +159,11 @@ async fn run(mut o: Options) -> Result<()> {
         Command::Peer(args::Peer::Revoke { peer_id }) => {
             channels::revoke(&h, PeerId::new(&peer_id)?).await
         }
-        Command::Channels | Command::Dm { .. } | Command::Group(_) | Command::Outcome(_) => {
-            channels::run(&h, h.selected(o.as_peer)?, o.command).await
-        }
+        Command::Work { .. }
+        | Command::Channels
+        | Command::Dm { .. }
+        | Command::Group(_)
+        | Command::Outcome(_) => channels::run(&h, h.selected(o.as_peer)?, o.command).await,
         Command::Update { check, to } => update::run(&h, check, to.as_deref()).await,
         Command::Setup {
             display,
@@ -478,9 +480,9 @@ async fn run(mut o: Options) -> Result<()> {
                 json!([])
             };
             let view = json!({
-                "snapshot":db.room_request(&a,scoped(R::Snapshot{conflicts:false}))?,
+                "snapshot":remote::collect_pages(async |r|Ok(db.room_request(&a,scoped(r))?),Some(false)).await?,
                 "status":db.room_request(&a,scoped(R::Status{state:None}))?,
-                "peers":peers,"recent":db.room_request(&a,scoped(R::Recent))?
+                "peers":peers,"recent":remote::collect_pages(async |r|Ok(db.room_request(&a,scoped(r))?),None).await?
             });
             let mut after = view["recent"]["through_seq"]
                 .as_u64()
@@ -488,11 +490,28 @@ async fn run(mut o: Options) -> Result<()> {
             h.emit(output::watch, view)?;
             if !once {
                 loop {
-                    let page = db.events_after(&id.peer, &selected, after, 256)?;
-                    for e in page.events {
+                    let mut page = db.room_request(&a, scoped(R::Events { after, limit: 32 }))?;
+                    if let Some(anchor) = page["gap_through_seq"].as_u64() {
+                        let mut snap = remote::collect_pages(
+                            async |r| Ok(db.room_request(&a, scoped(r))?),
+                            Some(false),
+                        )
+                        .await?;
+                        snap["gap_through_seq"] = json!(anchor);
+                        snap["snapshot_seq"] = snap["seq"].clone();
+                        snap["seq"] = json!(anchor);
+                        h.emit(output::update, json!({"Snapshot":snap}))?;
+                    }
+                    for e in page["events"].as_array_mut().ok_or("invalid page")? {
                         h.emit(output::update, json!({"Event":e}))?;
                     }
-                    after = page.through_seq;
+                    for item in page["oversized"].as_array().ok_or("invalid page")? {
+                        h.emit(output::update, json!({"Oversized":item}))?;
+                    }
+                    after = page["through_seq"].as_u64().ok_or("invalid cursor")?;
+                    if !page["next_after_seq"].is_null() {
+                        continue;
+                    }
                     tokio::select! { _=tokio::signal::ctrl_c()=>break, _=tokio::time::sleep(std::time::Duration::from_secs(1))=>{} }
                 }
             }

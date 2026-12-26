@@ -36,6 +36,8 @@ pub enum Failure {
     Offline,
     #[error("mutation outcome uncertain ({0}). Check the channel or state before retrying")]
     Uncertain(String),
+    #[error("response item too large. Inspect committed state before retrying")]
+    TooLarge,
     #[error("invalid protocol frame")]
     Protocol,
     #[error("storage: {0}")]
@@ -106,6 +108,12 @@ pub struct HeartbeatAck {
 }
 #[derive(Serialize, Deserialize)]
 enum Op {
+    RoomMore {
+        epoch: u64,
+        request: Box<store::RoomRequest>,
+        offset: usize,
+        digest: String,
+    },
     Room {
         epoch: u64,
         request: Box<store::RoomRequest>,
@@ -167,6 +175,16 @@ pub enum Update {
         room: RoomId,
         seq: Seq,
         facts: Vec<conflict::BlackboardEntry>,
+        gap_through_seq: Seq,
+        snapshot_seq: Seq,
+        policy_version: u64,
+        epoch: u64,
+        next_after_key: Option<String>,
+        oversized: Vec<serde_json::Value>,
+    },
+    Oversized {
+        seq: Seq,
+        bytes: usize,
     },
     Cursor(Seq),
 }
@@ -174,12 +192,19 @@ impl Update {
     pub fn seq(&self) -> Seq {
         match self {
             Self::Event(e) => e.seq,
-            Self::Snapshot { seq, .. } | Self::Cursor(seq) => *seq,
+            Self::Oversized { seq, .. } | Self::Snapshot { seq, .. } | Self::Cursor(seq) => *seq,
         }
     }
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Portion {
+        data: String,
+        digest: String,
+        next_offset: Option<usize>,
+    },
+    TooLarge,
+    Held,
     Room(serde_json::Value),
     Profile {
         epoch: u64,

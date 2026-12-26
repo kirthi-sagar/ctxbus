@@ -90,10 +90,12 @@ pub fn connect(v: &Value) {
     );
 }
 pub fn send(v: &Value) {
-    let action = if v["duplicate"] == true {
-        "Already sent"
+    let action = if v["state"] == "cancellation_requested" {
+        "Cancellation requested (stop unconfirmed)"
+    } else if v["duplicate"] == true {
+        "Already accepted"
     } else {
-        "Sent"
+        "Accepted"
     };
     println!("{action} {}  seq {}", text(&v["message_id"]), v["seq"]);
 }
@@ -200,7 +202,41 @@ fn table(v: &Value, wide: bool) {
         );
     }
 }
+pub fn work(v: &Value) {
+    if let Some(items) = v["items"].as_array() {
+        if items.is_empty() {
+            println!("No work items.");
+        }
+        for item in items {
+            work(item);
+        }
+        if let Some(seq) = v["next_after_seq"].as_u64() {
+            println!("More work available. Resume with work list {seq} in this channel.");
+        }
+        return;
+    }
+    println!(
+        "Work {}  {}  owner {}  generation {}  lease until (UTC ms) {}",
+        v["seq"],
+        text(&v["state"]),
+        text(&v["lease_owner_peer_id"]),
+        v["generation"],
+        v["lease_until_ms"]
+    );
+    if v["state"] == "cancellation_requested" {
+        println!("Stop unconfirmed. Check the worker before retrying.");
+    }
+    if let Some(token) = v["lease_token"].as_str() {
+        println!("Private lease token  {token}");
+    }
+}
 pub fn status(v: &Value) {
+    for seq in rows(&v["cancellation_requested"]["sequences"]) {
+        println!("Work {seq} cancellation_requested (stop unconfirmed)");
+    }
+    if v["cancellation_requested"]["more"] == true {
+        println!("Additional cancellations pending. Check work list.");
+    }
     for room in rows(&v["budget_exhausted"]) {
         let b = &v["budgets"][room.as_str().unwrap_or_default()];
         println!(
@@ -411,7 +447,12 @@ fn event(e: &Value) {
             summary.push_str(&format!("  {k}: {}", text(value)));
         }
     }
-    println!("#{}  {}  {}", e["seq"], text(kind), summary);
+    let state = match kind.as_str() {
+        Some("cancel_request") => "cancellation_requested (stop unconfirmed)  ",
+        Some("user_input" | "reply") => "delivered  ",
+        _ => "",
+    };
+    println!("#{}  {state}{}  {}", e["seq"], text(kind), summary);
 }
 pub fn changelog(v: &Value) {
     if rows(&v["changes"]).is_empty() && rows(&v["pending"]).is_empty() {
@@ -431,6 +472,16 @@ pub fn changelog(v: &Value) {
     }
 }
 pub fn watch(v: &Value) {
+    for page in [&v["snapshot"], &v["recent"]] {
+        if !page["next_after_key"].is_null() || !page["next_after_seq"].is_null() {
+            println!(
+                "Partial page. Continue with ctxbus_snapshot or ctxbus_poll using the JSON cursor."
+            );
+        }
+        for item in rows(&page["oversized"]) {
+            eprintln!("Oversized item omitted: {item}");
+        }
+    }
     status(&v["status"]);
     if !rows(&v["peers"]).is_empty() {
         peers(&v["peers"]);
@@ -450,11 +501,20 @@ pub fn watch(v: &Value) {
     }
 }
 pub fn update(v: &Value) {
+    if let Some(e) = v.get("Oversized") {
+        eprintln!("Oversized event omitted at seq {}", e["seq"]);
+    }
     if let Some(e) = v.get("Event") {
         event(e);
     }
     if let Some(s) = v.get("Snapshot") {
-        println!("Snapshot  seq {}", s["seq"]);
+        println!(
+            "History gap through {}. Fact snapshot at {}. Resuming retained events.",
+            s["gap_through_seq"], s["snapshot_seq"]
+        );
+        for item in rows(&s["oversized"]) {
+            eprintln!("Oversized fact omitted: {item}");
+        }
         for f in rows(&s["facts"]) {
             fact(f);
         }

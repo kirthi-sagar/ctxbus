@@ -445,6 +445,13 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
             );
         }
     }
+    receipt["state"] = json!(
+        if matches!(relation, Some(MessageRelation::Cancel { .. })) {
+            "cancellation_requested"
+        } else {
+            "accepted"
+        }
+    );
     receipt["message_id"] = json!(message_id);
     receipt["correlation_id"] = json!(e.correlation_id);
     h.emit(output::send, receipt)

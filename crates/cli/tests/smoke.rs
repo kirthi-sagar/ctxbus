@@ -1085,3 +1085,36 @@ fn revoke_requires_operator_and_no_target_key() {
     h.ok(&["--operator", "peer", "revoke", "T2"]);
     assert!(!peers());
 }
+
+#[test]
+fn cli_claim_renew_cancel_and_report_failure() {
+    let h = three_threads();
+    let sent = h.ok(&["--as-peer", "T1", "send", "--to", "general", "check this"]);
+    assert_eq!(sent["state"], "accepted");
+    let n = sent["seq"].to_string();
+    h.ok(&["--as-peer", "T1", "work", "mark", &n]);
+    let lease = h.ok(&["--as-peer", "T2", "work", "claim", &n]);
+    assert!(
+        !h.raw(&["--as-peer", "T2", "work", "claim", &n])
+            .status
+            .success()
+    );
+    let transition = |action: &str| {
+        let out = h
+            .command()
+            .env("CTXBUS_LEASE_TOKEN", lease["lease_token"].as_str().unwrap())
+            .args(["--json", "--as-peer", "T2", "work", action, &n])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(transition("renew")["state"], "running");
+    h.ok(&["--as-peer", "T1", "work", "cancel", &n]);
+    assert_eq!(transition("renew")["state"], "cancellation_requested");
+    assert_eq!(transition("fail")["state"], "failed");
+}

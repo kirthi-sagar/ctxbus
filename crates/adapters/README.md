@@ -6,7 +6,7 @@ tool protocol for an enrolled coding CLI.
 ## MCP over stdio in v0.5.0
 
 Run `ctxbus mcp` under the enrolled client. Both local and joined sessions
-advertise the same thirteen tools. The server name is `ctxbus` and its version
+advertise the same fourteen tools. The server name is `ctxbus` and its version
 comes from the workspace package version. Stdout carries JSON-RPC only.
 
 - [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)

@@ -90,12 +90,13 @@ pub async fn run(
                     .await?,
                 )
             } else {
-                h.emit(
-                    output::conflicts,
-                    s.room_request(epoch, R::Snapshot { conflicts: true })
-                        .await?["facts"]
-                        .take(),
-                )
+                let mut v =
+                    collect_pages(async |r| Ok(s.room_request(epoch, r).await?), Some(true))
+                        .await?;
+                if v["oversized"].as_array().is_some_and(|a| !a.is_empty()) {
+                    eprintln!("Oversized conflicts omitted: {}", v["oversized"]);
+                }
+                h.emit(output::conflicts, v["facts"].take())
             }
         }
         Command::Changelog { .. } => {
@@ -106,6 +107,9 @@ pub async fn run(
                 let page = s
                     .room_request(epoch, R::Events { after, limit: 32 })
                     .await?;
+                if page["oversized"].as_array().is_some_and(|a| !a.is_empty()) {
+                    eprintln!("Oversized changes omitted: {}", page["oversized"]);
+                }
                 let next = page["through_seq"].as_u64().ok_or("invalid cursor")?;
                 if next <= after {
                     break;
@@ -147,21 +151,17 @@ pub async fn run(
                 request: Box::new(request),
             };
             let view = json!({
-                "snapshot":s.room_request(epoch,scoped(R::Snapshot{conflicts:false})).await?,
+                "snapshot":collect_pages(async |r|Ok(s.room_request(epoch,scoped(r)).await?),Some(false)).await?,
                 "status":s.room_request(epoch,scoped(R::Status{state:None})).await?,
-                "peers":[],"recent":s.room_request(epoch,scoped(R::Recent)).await?
+                "peers":[],"recent":collect_pages(async |r|Ok(s.room_request(epoch,scoped(r)).await?),None).await?
             });
             h.emit(output::watch, view)
         }
         Command::Watch { once, .. } => {
-            let snap = s
-                .room_request(epoch, R::Snapshot { conflicts: false })
-                .await?;
-            let recent = s.room_request(epoch, R::Recent).await?;
-            let mut after = recent["through_seq"]
-                .as_u64()
-                .ok_or("invalid cursor")?
-                .max(snap["seq"].as_u64().ok_or("invalid cursor")?);
+            let snap =
+                collect_pages(async |r| Ok(s.room_request(epoch, r).await?), Some(false)).await?;
+            let recent = collect_pages(async |r| Ok(s.room_request(epoch, r).await?), None).await?;
+            let mut after = recent["through_seq"].as_u64().ok_or("invalid cursor")?;
             h.emit(output::watch,
                 json!({"snapshot":snap,"recent":recent,"peers":s.room_request(epoch,R::Directory).await?,"status":status}),
             )?;
@@ -187,4 +187,62 @@ pub async fn run(
         }
         _ => Err("unsupported remote operation".into()),
     }
+}
+
+// Both local and joined watches follow the same cursors. A snapshot revision
+// is never a substitute for the last message actually read.
+pub(super) async fn collect_pages(
+    mut read: impl AsyncFnMut(R) -> Result<Value>,
+    conflicts: Option<bool>,
+) -> Result<Value> {
+    let mut result = read(match conflicts {
+        Some(conflicts) => R::Snapshot { conflicts },
+        None => R::Recent,
+    })
+    .await?;
+    let field = if conflicts.is_some() {
+        "facts"
+    } else {
+        "events"
+    };
+    loop {
+        let mut page = if let Some(conflicts) = conflicts {
+            let Some(key) = result["next_after_key"].as_str() else {
+                break;
+            };
+            let v = read(R::SnapshotPage {
+                conflicts,
+                after_key: Some(key.into()),
+            })
+            .await?;
+            if v["seq"] != result["seq"]
+                || v["policy_version"] != result["policy_version"]
+                || v["next_after_key"].as_str().is_some_and(|k| k <= key)
+            {
+                return Err("snapshot changed during pagination, retry".into());
+            }
+            result["next_after_key"] = v["next_after_key"].clone();
+            v
+        } else {
+            let Some(after) = result["next_after_seq"].as_u64() else {
+                break;
+            };
+            let v = read(R::Events { after, limit: 32 }).await?;
+            if v["through_seq"].as_u64().is_none_or(|n| n <= after)
+                || v["snapshot_required"] == true
+            {
+                return Err("history changed during pagination, retry".into());
+            }
+            result["through_seq"] = v["through_seq"].clone();
+            result["next_after_seq"] = v["next_after_seq"].clone();
+            v
+        };
+        for key in [field, "oversized"] {
+            result[key]
+                .as_array_mut()
+                .ok_or("invalid page")?
+                .append(page[key].as_array_mut().ok_or("invalid page")?);
+        }
+    }
+    Ok(result)
 }

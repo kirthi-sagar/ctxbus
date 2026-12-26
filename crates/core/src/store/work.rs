@@ -1,0 +1,253 @@
+//! An explicit lease on an admitted message. The hub never executes its text.
+use super::*;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkAction {
+    Mark,
+    List,
+    Claim,
+    Renew,
+    Complete,
+    Fail,
+    Cancel,
+}
+
+const LEASE_MS: i64 = 60_000;
+struct Item {
+    seq: Seq,
+    origin: String,
+    recipient: Option<String>,
+    state: String,
+    owner: Option<String>,
+    generation: u64,
+    hash: Option<String>,
+    until: Option<i64>,
+    epoch: Option<u64>,
+}
+impl Item {
+    fn active(&self, a: &CommitAuthority) -> bool {
+        self.epoch == Some(a.coordinator_epoch) && self.until.is_some_and(|t| t > a.now_ms)
+    }
+    fn state(&self, a: &CommitAuthority) -> &str {
+        if matches!(self.state.as_str(), "claimed" | "running") && !self.active(a) {
+            "expired"
+        } else {
+            &self.state
+        }
+    }
+    fn view(&self, a: &CommitAuthority) -> Value {
+        object!({"seq":self.seq,"state":self.state(a),"lease_owner_peer_id":self.owner,"generation":self.generation,"lease_until_ms":self.until,"target_peer_id":self.recipient,"origin_peer_id":self.origin,"epoch":self.epoch})
+    }
+}
+impl Store {
+    pub(super) fn work(
+        &mut self,
+        a: &CommitAuthority,
+        room: &RoomId,
+        action: WorkAction,
+        seq: Option<Seq>,
+        token: Option<String>,
+    ) -> Result<Value> {
+        let session = self.session;
+        self.write(a, |tx, p| {
+            transition(tx, p, a, room, session, WorkOp { action, seq, token })
+        })
+    }
+}
+
+struct WorkOp {
+    action: WorkAction,
+    seq: Option<Seq>,
+    token: Option<String>,
+}
+fn transition(
+    tx: &Transaction<'_>,
+    p: &Principal,
+    a: &CommitAuthority,
+    room: &RoomId,
+    session: ChannelSession,
+    op: WorkOp,
+) -> Result<Value> {
+    use WorkAction::*;
+    let WorkOp { action, seq, token } = op;
+    let access = policy(tx, p, room)?;
+    if p.mode != DeliveryMode::Auto || !access.capabilities.read || !access.capabilities.send {
+        return Err(Error::Denied);
+    }
+    let ws = room.workspace().as_str();
+    let name = room.canonical();
+    let id = p.peer_id.as_str();
+    let floor = channels::joined(tx, &p.peer_id, room)?;
+    let n = seq.unwrap_or_default();
+    if action != List && n <= floor {
+        return Err(Error::Denied);
+    }
+    if action == Mark {
+        session.guard(tx, a, room, None)?;
+        let inserted=tx.execute("INSERT OR IGNORE INTO work_items(seq,workspace_id,room_id,origin,recipient,visibility,state)
+                SELECT seq,workspace_id,room_id,origin_peer_id,json_extract(payload_json,'$.data.target_peer_id'),visibility_tier,'accepted'
+                FROM context_events WHERE workspace_id=?1 AND room_id=?2 AND seq=?3 AND origin_peer_id=?4 AND visibility_tier>=?5 AND event_kind='user_input' AND taint_level!='untrusted_external' AND json_extract(payload_json,'$.data.delivery_mode')='auto'",params![ws,name,n,id,access.tier as u8])?;
+        // The coordinator and an external assistant must never acquire the
+        // same request independently. Transfer the queue slot in this write.
+        if inserted != 1
+            || tx.execute(
+                "UPDATE inbox_messages SET state='superseded',updated_at_ms=?1,coordinator_epoch=?2
+             WHERE message_id=(SELECT message_id FROM context_events WHERE seq=?3)
+             AND created_seq=?3 AND workspace_id=?4 AND target_room_id=?5
+             AND auto_reply_allowed=1 AND state='queued'",
+                params![a.now_ms, a.coordinator_epoch, n, ws, name],
+            )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    let mut stmt=tx.prepare("SELECT seq,origin,recipient,state,owner,generation,token_hash,until_ms,epoch FROM work_items
+            WHERE workspace_id=?1 AND room_id=?2 AND seq>?3 AND visibility>=?4 AND (recipient IS NULL OR recipient=?5 OR origin=?5)
+            AND (?6 OR seq=?7) ORDER BY seq LIMIT 65")?;
+    let mut items = stmt
+        .query_map(
+            params![
+                ws,
+                name,
+                if action == List { floor.max(n) } else { floor },
+                access.tier as u8,
+                id,
+                action == List,
+                n
+            ],
+            |r| {
+                Ok(Item {
+                    seq: r.get(0)?,
+                    origin: r.get(1)?,
+                    recipient: r.get(2)?,
+                    state: r.get(3)?,
+                    owner: r.get(4)?,
+                    generation: r.get(5)?,
+                    hash: r.get(6)?,
+                    until: r.get(7)?,
+                    epoch: r.get(8)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    if action == List {
+        let next = (items.len() > 64).then(|| items[63].seq);
+        let held = operator::held(tx, &name)?;
+        let rows = items
+            .iter()
+            .take(64)
+            .map(|w| {
+                let mut item = w.view(a);
+                item["claimable"] = object!(
+                    !held
+                        && matches!(w.state(a), "accepted" | "expired")
+                        && w.recipient.as_deref().is_none_or(|target| target == id)
+                );
+                item
+            })
+            .collect::<Vec<_>>();
+        return Ok(object!({"items":rows,"held":held,"next_after_seq":next}));
+    }
+    let mut w = items.pop().ok_or(Error::Denied)?;
+    let mut secret = None;
+    match action {
+        Mark => return Ok(w.view(a)),
+        Claim => {
+            if operator::held(tx, &name)? {
+                return Err(Error::Held);
+            }
+            if w.recipient.as_deref().is_some_and(|target| target != id) {
+                return Err(Error::Denied);
+            }
+            if !matches!(w.state(a), "accepted" | "expired") {
+                return Err(Error::Conflict);
+            }
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes).map_err(|_| Error::Invalid("OS randomness"))?;
+            let key = canonical::hex(&bytes);
+            w.hash = Some(canonical::digest(&key));
+            secret = Some(key);
+            w.generation += 1;
+            w.epoch = Some(a.coordinator_epoch);
+            w.owner = Some(id.into());
+            w.until = Some(a.now_ms.checked_add(LEASE_MS).ok_or(Error::Overflow)?);
+            w.state = "claimed".into();
+        }
+        Cancel => {
+            if w.origin != id
+                && !(access.capabilities.control && access.tier <= AccessTier::RoomOwner)
+            {
+                return Err(Error::Denied);
+            }
+            if matches!(w.state.as_str(), "completed" | "failed") {
+                return Err(Error::Conflict);
+            }
+            w.state = "cancellation_requested".into();
+        }
+        Renew | Complete | Fail => {
+            let key = token.ok_or(Error::Denied)?;
+            if !w.active(a)
+                || w.owner.as_deref() != Some(id)
+                || w.hash != Some(canonical::digest(key))
+            {
+                return Err(Error::Denied);
+            }
+            if action == Renew {
+                if w.state == "cancellation_requested" {
+                    return Ok(w.view(a));
+                }
+                if operator::held(tx, &name)? {
+                    return Err(Error::Held);
+                }
+                w.state = "running".into();
+                w.until = Some(a.now_ms.checked_add(LEASE_MS).ok_or(Error::Overflow)?);
+            } else {
+                w.state = if action == Complete {
+                    "completed"
+                } else {
+                    "failed"
+                }
+                .into();
+                w.hash = None;
+                w.until = None;
+            }
+        }
+        List => return Err(Error::Invalid("work action")),
+    }
+    tx.execute("UPDATE work_items SET state=?1,owner=?2,generation=?3,token_hash=?4,until_ms=?5,epoch=?6 WHERE seq=?7",params![w.state,w.owner,w.generation,w.hash,w.until,w.epoch,n])?;
+    let mut result = w.view(a);
+    if let Some(key) = secret {
+        result["lease_token"] = object!(key);
+    }
+    Ok(result)
+}
+
+// Limit the alert preview independently of history pages. The work list
+// remains the authoritative, paginated source for details.
+pub(super) fn cancellations(
+    db: &Connection,
+    p: &Principal,
+    room: Option<&RoomId>,
+) -> Result<Value> {
+    let mut stmt=db.prepare("SELECT w.seq FROM work_items w JOIN room_acl a USING(workspace_id,room_id)
+    WHERE w.workspace_id=?1 AND a.peer_id=?2 AND a.revoked_at_ms IS NULL AND json_extract(a.capabilities_json,'$.read')
+    AND json_extract(a.capabilities_json,'$.send') AND w.visibility>=max(a.access_tier,?3)
+    AND w.seq>a.joined_seq AND w.state='cancellation_requested' AND (w.owner=?2 OR w.origin=?2)
+    AND (?4 IS NULL OR w.room_id=?4) ORDER BY w.seq DESC LIMIT 65")?;
+    let mut seqs = stmt
+        .query_map(
+            params![
+                p.room.workspace().as_str(),
+                p.peer_id.as_str(),
+                p.tier as u8,
+                room.map(RoomId::canonical)
+            ],
+            |r| r.get::<_, Seq>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let more = seqs.len() > 64;
+    seqs.truncate(64);
+    Ok(object!({"sequences":seqs,"more":more}))
+}

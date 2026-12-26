@@ -183,6 +183,7 @@ impl Hub {
             &b.op,
             Op::Retire { .. }
                 | Op::ConfirmHuman { .. }
+                | Op::RoomMore { .. }
                 | Op::Room { .. }
                 | Op::Beat(_)
                 | Op::Send(_)
@@ -199,7 +200,26 @@ impl Hub {
                 if expected != epoch {
                     return Err(Failure::Auth);
                 }
-                Ok(Reply::Room(db.room_request(&auth, *request)?))
+                let may_page = pageable(&request);
+                let value = db.room_request(&auth, *request)?;
+                room_frame(value, may_page, 0, None)
+            }
+            Op::RoomMore {
+                epoch: expected,
+                request,
+                offset,
+                digest,
+            } => {
+                if expected != epoch || !pageable(&request) || offset == 0 {
+                    return Err(Failure::Auth);
+                }
+                // Recheck signature, ACLs and content taint for every fragment.
+                room_frame(
+                    db.room_request(&auth, *request)?,
+                    true,
+                    offset,
+                    Some(digest),
+                )
             }
             Op::Profile => Ok(Reply::Profile {
                 epoch,
@@ -225,22 +245,35 @@ impl Hub {
                 }
                 if after < db.archive_anchor()?.seq {
                     db.verify_chain()?;
-                    let snap = db.snapshot(&b.peer, &room)?;
+                    let anchor = db.archive_anchor()?.seq;
+                    let mut snap = db.snapshot_page(&b.peer, &room, false, None)?;
                     return Ok(Reply::Page(vec![Update::Snapshot {
                         room,
-                        seq: head,
-                        facts: snap.facts.values().map(|f| (**f).clone()).collect(),
+                        seq: anchor,
+                        gap_through_seq: anchor,
+                        epoch,
+                        snapshot_seq: snap["seq"].as_u64().ok_or(Failure::Protocol)?,
+                        policy_version: snap["policy_version"].as_u64().ok_or(Failure::Protocol)?,
+                        next_after_key: serde_json::from_value(snap["next_after_key"].take())?,
+                        oversized: serde_json::from_value(snap["oversized"].take())?,
+                        facts: serde_json::from_value(snap["facts"].take())?,
                     }]));
                 }
                 let page = db.events_after(&b.peer, &room, after, 32)?;
                 let mut updates = Vec::new();
                 let mut size = 0;
                 for ev in page.events {
-                    size += encode(&ev)?.len();
-                    if size > MAX - 1024 && !updates.is_empty() {
+                    let bytes = encode(&ev)?.len() + 64;
+                    let cost = bytes.min(store::PAGE_BYTES);
+                    if size + cost > store::PAGE_BYTES {
                         return Ok(Reply::Page(updates));
                     }
-                    updates.push(Update::Event(Box::new(ev)));
+                    size += cost;
+                    updates.push(if bytes > store::PAGE_BYTES {
+                        Update::Oversized { seq: ev.seq, bytes }
+                    } else {
+                        Update::Event(Box::new(ev))
+                    });
                 }
                 let through = if page.through_seq == after {
                     head
@@ -356,6 +389,7 @@ impl Hub {
                     source_channel,
                     target,
                 },
+                Err(Failure::Store(ctxbus_core::Error::Held)) => Reply::Held,
                 Err(Failure::Auth | Failure::Store(ctxbus_core::Error::Denied)) => Reply::Denied,
                 Err(Failure::Store(
                     ctxbus_core::Error::Conflict | ctxbus_core::Error::StaleVersion,
@@ -557,4 +591,89 @@ pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authori
             .await;
         });
     }
+}
+
+// Keep the legacy shape for small replies. Only replay pure reads. A changed
+// result invalidates the offset instead of splicing different revisions.
+fn pageable(r: &store::RoomRequest) -> bool {
+    use store::RoomRequest::*;
+    match r {
+        InChannel { request, .. } => pageable(request),
+        Channels
+        | Directory
+        | Peers
+        | Changes
+        | Notifications { .. }
+        | Recent
+        | Snapshot { .. }
+        | SnapshotPage { .. }
+        | Events { .. }
+        | Status { state: None }
+        | Work {
+            action: store::WorkAction::List,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+fn room_frame(
+    v: serde_json::Value,
+    read: bool,
+    offset: usize,
+    expected: Option<String>,
+) -> Result<Reply> {
+    let bytes = encode(&v)?;
+    if offset == 0 && bytes.len() <= 512 * 1024 {
+        return Ok(Reply::Room(v));
+    }
+    if !read {
+        return Ok(Reply::TooLarge);
+    }
+    let digest = canonical::digest(&bytes);
+    if expected.is_some_and(|s| s != digest) || offset >= bytes.len() {
+        return Ok(Reply::Conflict);
+    }
+    let end = (offset + store::PAGE_BYTES).min(bytes.len());
+    Ok(Reply::Portion {
+        data: B64.encode(&bytes[offset..end]),
+        digest,
+        next_offset: (end < bytes.len()).then_some(end),
+    })
+}
+
+#[test]
+fn metadata_fragments_bound_frames_and_reject_mixed_revisions() {
+    let large = serde_json::json!([{"label":"\"\\\n".repeat(200_000)}]);
+    let expected = encode(&large).unwrap();
+    assert!(expected.len() > MAX);
+    let mut buffer = vec![];
+    let mut previous = None;
+    loop {
+        let reply = room_frame(large.clone(), true, buffer.len(), previous).unwrap();
+        assert!(encode(&reply).unwrap().len() < MAX / 2);
+        let Reply::Portion {
+            data,
+            digest,
+            next_offset,
+        } = reply
+        else {
+            panic!("missing continuation")
+        };
+        buffer.extend(B64.decode(data).unwrap());
+        if let Some(next) = next_offset {
+            assert_eq!(next, buffer.len());
+            assert!(matches!(
+                room_frame(serde_json::json!([]), true, next, Some(digest.clone())).unwrap(),
+                Reply::Conflict
+            ));
+            previous = Some(digest);
+        } else {
+            break;
+        }
+    }
+    assert_eq!(buffer, expected);
+    assert!(matches!(
+        room_frame(large, false, 0, None).unwrap(),
+        Reply::TooLarge
+    ));
 }

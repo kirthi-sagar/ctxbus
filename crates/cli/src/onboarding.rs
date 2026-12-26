@@ -7,7 +7,8 @@ pub(super) fn managed_skill(text: &str) -> bool {
     normalized == SKILL.replace("\r\n", "\n")
         || matches!(
             canonical::digest(normalized).as_str(),
-            "978361b7df54a70f8bb4100b563260ee3e1022b7bb4f28b8e071906d1a7e8e83"
+            "7b1971251715e729ec67eaff66219bd5bf188883b4576363ec6c44d79910f414"
+                | "978361b7df54a70f8bb4100b563260ee3e1022b7bb4f28b8e071906d1a7e8e83"
                 | "ecaaa4258a270571d0b7b00f167a56f0988d8ebc0d88d7a583594151cc8aa3bd"
         )
 }
@@ -367,13 +368,16 @@ fn ask(prompt: &str, default: &str) -> Result<String> {
     })
 }
 pub(super) fn secret() -> Result<String> {
+    private_input("Private enrollment token")
+}
+pub(super) fn private_input(prompt: &str) -> Result<String> {
     use crossterm::{
         event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
         terminal,
     };
     use std::io::IsTerminal;
     if !io::stdin().is_terminal() {
-        return ask("Private enrollment token", "");
+        return ask(prompt, "");
     }
     struct Restore;
     impl Drop for Restore {
@@ -382,7 +386,7 @@ pub(super) fn secret() -> Result<String> {
             eprintln!();
         }
     }
-    eprint!("Private enrollment token (hidden): ");
+    eprint!("{prompt} (hidden): ");
     io::stderr().flush()?;
     terminal::enable_raw_mode()?;
     let _restore = Restore;

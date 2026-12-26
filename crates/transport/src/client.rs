@@ -540,6 +540,8 @@ impl Session {
             }
         };
         match result {
+            Reply::Held => Err(Failure::Store(ctxbus_core::Error::Held)),
+            Reply::TooLarge => Err(Failure::TooLarge),
             Reply::Denied => Err(Failure::Auth),
             Reply::FlowDenied {
                 source_channel,
@@ -639,7 +641,45 @@ impl EventStream<'_> {
             if page.is_empty() {
                 return Ok(count);
             }
-            for item in page {
+            for mut item in page {
+                // Assemble every fact page before committing the archive floor.
+                // A failed callback or revision change leaves after_seq intact.
+                if let Update::Snapshot {
+                    room,
+                    snapshot_seq,
+                    epoch,
+                    policy_version,
+                    next_after_key,
+                    facts,
+                    oversized,
+                    ..
+                } = &mut item
+                {
+                    while let Some(key) = next_after_key.take() {
+                        let mut v = self
+                            .session
+                            .room_request(
+                                *epoch,
+                                store::RoomRequest::InChannel {
+                                    channel: Some(room.clone()),
+                                    request: Box::new(store::RoomRequest::SnapshotPage {
+                                        conflicts: false,
+                                        after_key: Some(key.clone()),
+                                    }),
+                                },
+                            )
+                            .await?;
+                        if v["seq"] != *snapshot_seq || v["policy_version"] != *policy_version {
+                            return Err(Failure::Store(ctxbus_core::Error::StaleVersion));
+                        }
+                        facts.append(&mut serde_json::from_value(v["facts"].take())?);
+                        oversized.append(&mut serde_json::from_value(v["oversized"].take())?);
+                        *next_after_key = serde_json::from_value(v["next_after_key"].take())?;
+                        if next_after_key.as_ref().is_some_and(|k| k <= &key) {
+                            return Err(Failure::Protocol);
+                        }
+                    }
+                }
                 if item.seq() <= self.after_seq {
                     return Err(Failure::Protocol);
                 }
@@ -713,15 +753,43 @@ impl Session {
         request: store::RoomRequest,
     ) -> Result<serde_json::Value> {
         let request = key_mutation(request);
-        match self
-            .call(Op::Room {
-                epoch,
-                request: Box::new(request),
-            })
-            .await?
-        {
-            Reply::Room(value) => Ok(value),
-            _ => Err(Failure::Protocol),
+        let mut op = Op::Room {
+            epoch,
+            request: Box::new(request.clone()),
+        };
+        let mut bytes = Vec::new();
+        loop {
+            match self.call(op).await? {
+                Reply::Room(value) if bytes.is_empty() => return Ok(value),
+                Reply::Portion {
+                    data,
+                    digest,
+                    next_offset,
+                } => {
+                    let chunk = B64.decode(data).map_err(|_| Failure::Protocol)?;
+                    if chunk.is_empty() || chunk.len() > store::PAGE_BYTES {
+                        return Err(Failure::Protocol);
+                    }
+                    bytes.extend(chunk);
+                    if let Some(offset) = next_offset {
+                        if offset != bytes.len() {
+                            return Err(Failure::Protocol);
+                        }
+                        op = Op::RoomMore {
+                            epoch,
+                            request: Box::new(request.clone()),
+                            offset,
+                            digest,
+                        };
+                    } else {
+                        if canonical::digest(&bytes) != digest {
+                            return Err(Failure::Protocol);
+                        }
+                        return decode(&bytes);
+                    }
+                }
+                _ => return Err(Failure::Protocol),
+            }
         }
     }
 }
@@ -743,6 +811,7 @@ fn key_mutation(request: store::RoomRequest) -> store::RoomRequest {
 fn mutation_id(request: &store::RoomRequest) -> Option<String> {
     use store::RoomRequest::*;
     match request {
+        Work { action, .. } if *action != store::WorkAction::List => Some("work transition".into()),
         Once { request_id, .. } => Some(request_id.to_string()),
         InChannel { request, .. } => mutation_id(request),
         Publish { .. }
@@ -760,6 +829,106 @@ fn mutation_id(request: &store::RoomRequest) -> Option<String> {
 mod tests {
     use super::*;
     use fixtures::{fixture, join};
+    #[tokio::test]
+    async fn archived_cursor_recovers_paged_facts_then_retained_tail() {
+        use store::RoomRequest as R;
+        let (dir, mut db, admin) = fixture();
+        let mut reg = fixtures::peer("reader", "A:a", AccessTier::Member);
+        let id = Arc::new(Identity::generate(reg.id.clone()).unwrap());
+        reg.public_key = id.public();
+        db.register_peer(&admin, &reg).unwrap();
+        let text = "\"\\\n".repeat(30000);
+        for i in 0..7 {
+            db.put_fact(
+                &admin,
+                fixtures::fact(&format!("page{i}"), &text[..45000], 0),
+            )
+            .unwrap();
+        }
+        let huge = "x".repeat(store::PAGE_BYTES + 1);
+        db.put_fact(&admin, fixtures::fact("page7", &huge, 0))
+            .unwrap();
+        db.put_fact(&admin, fixtures::fact("page8", "last", 0))
+            .unwrap();
+        db.archive(&admin, 9).unwrap();
+        for i in 0..9 {
+            let mut e = fixtures::message();
+            e.payload.text = if i == 4 { huge.clone() } else { text.clone() };
+            fixtures::submit(&mut db, &admin, &e).unwrap();
+        }
+        let ca = Authority::initialize(&dir.path().join("ca")).unwrap();
+        let credentials = Credentials {
+            root: ca.root_der(),
+            address: "127.0.0.1:8788".parse().unwrap(),
+            certificate: ca.issue(id.public()).unwrap(),
+        };
+        let mut session = Transport::default().connect(credentials, id).unwrap();
+        let n = session.network.as_mut().unwrap();
+        n.drop_quic_reply = Some((Hub::new(db, ca, admin.peer_id), None));
+        n.retry = Some(Instant::now() + Duration::from_secs(300));
+        let mut after = 0;
+        let mut seen = vec![];
+        loop {
+            let page = session
+                .room_request(1, R::Events { after, limit: 32 })
+                .await
+                .unwrap();
+            assert!(encode(&page).unwrap().len() < MAX / 2);
+            if after == 0 {
+                assert_eq!(page["gap_through_seq"], 9);
+            }
+            for item in page["events"].as_array().unwrap() {
+                seen.push(item["seq"].as_u64().unwrap());
+            }
+            for item in page["oversized"].as_array().unwrap() {
+                assert_eq!(item["seq"], 14);
+            }
+            let Some(next) = page["next_after_seq"].as_u64() else {
+                break;
+            };
+            assert!(next > after);
+            after = next;
+        }
+        assert_eq!(seen, (10..=18).filter(|n| *n != 14).collect::<Vec<_>>());
+        let mut stream = session.subscribe(fixtures::room(), 0);
+        let mut facts = 0;
+        let failure = stream
+            .drain(|u| match u {
+                Update::Snapshot {
+                    gap_through_seq,
+                    snapshot_seq,
+                    facts: rows,
+                    oversized,
+                    ..
+                } => {
+                    assert_eq!((*gap_through_seq, *snapshot_seq), (9, 18));
+                    assert_eq!(oversized[0]["fact_key"], "page7");
+                    facts = rows.len();
+                    Ok(())
+                }
+                _ => Err(Failure::Offline),
+            })
+            .await;
+        assert!(failure.is_err());
+        assert_eq!(facts, 8);
+        assert_eq!(stream.after_seq(), 9);
+        let mut delivered = vec![];
+        stream
+            .drain(|u| {
+                assert!(encode(u)?.len() < MAX / 2);
+                if let Update::Oversized { seq, .. } = u {
+                    assert_eq!(*seq, 14)
+                } else {
+                    delivered.push(u.seq())
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(delivered, seen);
+        assert_eq!(stream.after_seq(), 18);
+    }
+
     #[tokio::test]
     async fn dropped_quic_group_result_replays_on_https() {
         let (dir, mut db, admin) = fixture();

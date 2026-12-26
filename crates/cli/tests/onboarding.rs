@@ -527,7 +527,7 @@ fn first_run_guidance_and_human_output() {
         ),
         (
             &["send", "--to", "A:a", "--intent", "review", "check logs"],
-            &["Sent", "seq"],
+            &["Accepted", "seq"],
         ),
         (&["peers"], &["PEER", "ROOM", "STATE"]),
         (&["watch", "--once"], &["local:A:a", "check logs"]),

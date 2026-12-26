@@ -2,7 +2,7 @@ use super::*;
 use crate::conflict::Resolution;
 
 /// Peer operations cannot supply an authority, a clock, or an operator scope.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum RoomRequest {
     /// Legacy variants retain their wire representation and use the home room.
@@ -10,6 +10,11 @@ pub enum RoomRequest {
         #[serde(default)]
         channel: Option<RoomId>,
         request: Box<RoomRequest>,
+    },
+    Work {
+        action: WorkAction,
+        seq: Option<Seq>,
+        token: Option<String>,
     },
     Channels,
     Notifications {
@@ -35,6 +40,10 @@ pub enum RoomRequest {
     Directory,
     SetDisplay(PeerDisplay),
     Recent,
+    SnapshotPage {
+        conflicts: bool,
+        after_key: Option<String>,
+    },
     Snapshot {
         conflicts: bool,
     },
@@ -167,6 +176,8 @@ impl Store {
             && !matches!(
                 request,
                 Snapshot { .. }
+                    | Work { .. }
+                    | SnapshotPage { .. }
                     | Recent
                     | Events { .. }
                     | Publish { .. }
@@ -180,6 +191,7 @@ impl Store {
         }
         Ok(match request {
             InChannel { .. } => return Err(Error::Invalid("nested channel request")),
+            Work { action, seq, token } => self.work(a, room, action, seq, token)?,
             Channels => object!(self.list_channels(id)?),
             Notifications {
                 only,
@@ -210,7 +222,7 @@ impl Store {
                     )
                 };
                 let metadata = self.status_metadata(a, false)?;
-                object!({"budgets":metadata["budgets"],"budget_exhausted":metadata["budget_exhausted"],"peer_id":id,"room_label":label,"workspace":room.workspace(),"room":room.canonical(),"epoch":a.coordinator_epoch,"seq":self.room_head(room)?,"held":operator::held(&self.db,&room.canonical())?,"archive_seq":self.archive_anchor()?.seq})
+                object!({"cancellation_requested":metadata["cancellation_requested"],"budgets":metadata["budgets"],"budget_exhausted":metadata["budget_exhausted"],"peer_id":id,"room_label":label,"workspace":room.workspace(),"room":room.canonical(),"epoch":a.coordinator_epoch,"seq":self.room_head(room)?,"held":operator::held(&self.db,&room.canonical())?,"archive_seq":self.archive_anchor()?.seq})
             }
             SetDisplay(display) => {
                 self.set_display(a, display)?;
@@ -241,27 +253,16 @@ impl Store {
                 }
                 Value::Array(peers)
             }
-            Snapshot { conflicts } => {
-                let snap = self.snapshot(id, room)?;
-                let facts = snap
-                    .facts
-                    .values()
-                    .filter(|v| !conflicts || v.status == FactStatus::Conflicted)
-                    .map(|v| v.as_ref())
-                    .collect::<Vec<_>>();
-                object!({"room_id":room,"seq":snap.seq,"facts":facts})
-            }
+            Snapshot { conflicts } => self.snapshot_page(id, room, conflicts, None)?,
+            SnapshotPage {
+                conflicts,
+                after_key,
+            } => self.snapshot_page(id, room, conflicts, after_key.as_deref())?,
             Recent => {
                 let before:Option<u64>=self.db.query_row("SELECT seq FROM context_events WHERE workspace_id=?1 AND room_id=?2 ORDER BY seq DESC LIMIT 1 OFFSET 32",params![room.workspace().as_str(),room.canonical()],|r|r.get(0)).optional()?;
-                let page =
-                    self.events_after(id, room, before.unwrap_or(self.archive_anchor()?.seq), 32)?;
-                object!({"events":page.events,"through_seq":page.through_seq})
+                self.history_page(&p, room, before.unwrap_or(self.archive_anchor()?.seq), 32)?
             }
-            Events { after, limit } => {
-                let page = self.events_after(id, room, after, limit.min(512))?;
-                let budget = Budget::read(&self.db, &room.canonical())?;
-                object!({"through_seq":page.through_seq,"events":page.events,"budget_exhausted":budget.exhausted(),"budget":budget})
-            }
+            Events { after, limit } => self.history_page(&p, room, after, limit)?,
             Changes => object!(self.pending_in(id, room, a.now_ms)?),
             Publish {
                 key,

@@ -32,7 +32,7 @@ async fn main() {
     for inline in [false, true] {
         exercise(inline).await;
     }
-    eprintln!("test live_stdio_all_thirteen_tools ... ok");
+    eprintln!("test live_stdio_all_fourteen_tools ... ok");
 }
 
 async fn exercise(inline: bool) {
@@ -71,7 +71,7 @@ async fn exercise(inline: bool) {
     }
     let list = c.request("tools/list", json!({})).await;
     let tools = list["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
     for t in tools {
         let name = t["name"].as_str().unwrap().strip_prefix("ctxbus_").unwrap();
         assert!(t["title"].as_str().is_some_and(|s| !s.trim().is_empty()));
@@ -85,11 +85,11 @@ async fn exercise(inline: bool) {
         );
         assert_eq!(
             hints["destructiveHint"],
-            matches!(name, "publish" | "resolve" | "ack")
+            matches!(name, "work" | "publish" | "resolve" | "ack")
         );
         assert_eq!(
             hints["idempotentHint"],
-            !matches!(name, "send" | "group_create")
+            !matches!(name, "work" | "send" | "group_create")
         );
         assert_eq!(hints["openWorldHint"], false);
         if matches!(
@@ -118,6 +118,23 @@ async fn exercise(inline: bool) {
     let args = json!({"text":"amber notebook","message_id":MessageId::fresh(),"intent":"review","diff_ref":"git:a1","reply_to":"A:a","correlation_id":"job"});
     let sent = c.tool("send", args.clone()).await;
     assert_eq!(c.tool("send", args).await["duplicate"], true);
+    assert_eq!(sent["state"], "accepted");
+    let seq = sent["seq"].clone();
+    let mark = c.tool("work", json!({"action":"mark","seq":seq})).await;
+    assert_eq!(mark["work"]["state"], "accepted");
+    let lease = c.tool("work", json!({"action":"claim","seq":seq})).await;
+    let token = &lease["work"]["lease_token"];
+    assert!(token.is_string());
+    for (action, state) in [("renew", "running"), ("complete", "completed")] {
+        assert_eq!(
+            c.tool(
+                "work",
+                json!({"action":action,"seq":seq,"lease_token":token})
+            )
+            .await["work"]["state"],
+            state
+        );
+    }
     let page = c
         .tool(
             "poll",

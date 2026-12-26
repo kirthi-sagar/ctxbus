@@ -239,7 +239,7 @@ fn decide_action(o: &Relay, channel: &str, b: Bell, g: Gate<'_>) -> Action {
         return Action::Wait;
     }
     Action::Ring(format!(
-        "ctxbus inbox channel={channel} seq={} -- poll it with ctxbus_poll, process if allowed, reply via ctxbus_send, and summarize briefly here.",
+        "ctxbus inbox channel={channel} seq={} -- poll it with ctxbus_poll, claim marked work via ctxbus_work before acting, reply via ctxbus_send, and summarize briefly here.",
         b.seq
     ))
 }
@@ -709,7 +709,7 @@ mod tests {
         };
         assert_eq!(
             line,
-            "ctxbus inbox channel=local:shared:general seq=42 -- poll it with ctxbus_poll, process if allowed, reply via ctxbus_send, and summarize briefly here."
+            "ctxbus inbox channel=local:shared:general seq=42 -- poll it with ctxbus_poll, claim marked work via ctxbus_work before acting, reply via ctxbus_send, and summarize briefly here."
         );
         assert!(!line.contains('|'));
         for bad in [

@@ -196,6 +196,13 @@ impl Store {
         if self.epoch()? != auth.coordinator_epoch {
             return Err(Error::StaleEpoch);
         }
+        let check_work = |db: &Connection| -> Result<()> {
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM work_items WHERE seq<=?1 AND state IN ('accepted','claimed','running'))",[through],|r|r.get::<_,bool>(0))? {
+                return Err(Error::Invalid("finish or cancel outstanding work before archiving"));
+            }
+            Ok(())
+        };
+        check_work(&self.db)?;
         let old = self.archive_anchor()?;
         if through <= old.seq || through > self.head()? {
             return Err(Error::Invalid("archive range"));
@@ -262,6 +269,7 @@ impl Store {
         File::open(&self.archive_dir)?.sync_all()?;
         self.write(auth, |tx, p| {
             admin(p)?;
+            check_work(tx)?;
             if counter(tx, "archive_anchor_seq")? != old.seq
                 || meta(tx, "archive_anchor_hash")? != old.hash
             {

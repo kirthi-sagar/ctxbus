@@ -28,6 +28,18 @@ pub enum Command {
     Relay(Relay),
     /// List this peer's channels and unread counts.
     Channels,
+    /// Mark your own admitted message as work or manage an exclusive 60s lease.
+    Work {
+        #[arg(value_parser=["mark","list","claim","renew","complete","fail","cancel"])]
+        action: String,
+        /// Message sequence. For list, resume after this sequence.
+        seq: Option<u64>,
+        #[arg(long)]
+        channel: Option<String>,
+        /// Read the private claim token from stdin instead of CTXBUS_LEASE_TOKEN.
+        #[arg(long)]
+        lease_stdin: bool,
+    },
     /// Send a signed direct message to one peer.
     Dm { peer: String, msg: String },
     /// Manage group membership.
@@ -194,7 +206,7 @@ pub enum Command {
         #[arg(long)]
         room: Option<String>,
     },
-    /// Serve the thirteen ctxbus MCP tools over stdio.
+    /// Serve the ctxbus MCP tools over stdio.
     Mcp,
     /// Workspace health, resource usage and control state.
     Status {

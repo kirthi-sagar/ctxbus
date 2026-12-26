@@ -265,6 +265,33 @@ async fn resolve(h: &Home, id: &Arc<Identity>, names: &[String]) -> Result<Vec<P
 
 pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
     match cmd {
+        Command::Work {
+            action,
+            seq,
+            channel,
+            lease_stdin,
+        } => {
+            let action: store::WorkAction = serde_json::from_value(json!(action))?;
+            use store::WorkAction::*;
+            if action != List && seq.is_none() {
+                return Err("work requires a message sequence".into());
+            }
+            let token = if matches!(action, Renew | Complete | Fail) {
+                Some(if lease_stdin {
+                    onboarding::private_input("Lease token")?
+                } else {
+                    std::env::var("CTXBUS_LEASE_TOKEN")
+                        .map_err(|_| "provide --lease-stdin or CTXBUS_LEASE_TOKEN")?
+                })
+            } else {
+                None
+            };
+            let op = RoomRequest::InChannel {
+                channel: channel.map(|s| h.room(&s)).transpose()?,
+                request: Box::new(RoomRequest::Work { action, seq, token }),
+            };
+            h.emit(output::work, request(h, &id, op).await?)
+        }
         Command::Channels => {
             let mut rows = request(h, &id, RoomRequest::Channels).await?;
             for row in rows.as_array_mut().ok_or("invalid channel list")? {

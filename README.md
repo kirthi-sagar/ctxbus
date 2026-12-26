@@ -176,6 +176,8 @@ ctxbus watch --once
 ctxbus send --to shared:general --intent review "Please review the changes"
 ```
 
+**Before using this main-branch build, stop the hub and back up the entire workspace. Migration 0005 adds the work lease table and indexes and is forward-only. Older binaries cannot reopen an upgraded database. Restore the backup to roll back.** Update both the hub and every client before using work claims or paginated recovery. The workspace version still reads 0.5.0.
+
 **Upgrading from v0.4.1 or earlier? Back up the workspace before opening it with v0.5.0. Migration 0004 is forward-only.** Upgrade the hub first. Updated clients send stable mutation IDs for group creation, fact publication and conflict resolution. If the result is uncertain, inspect channels or current fact state before issuing a new command.
 
 Joined clients renew 24-hour certificates with eight hours left during use. Keep a client such as `ctxbus mcp` or `ctxbus watch` active for idle renewal. The running hub refreshes both listeners automatically. `ctxbus doctor` reports leaf lifetimes. An offline client that misses the renewal window and expires needs operator-assisted re-enrollment.
@@ -253,6 +255,34 @@ ctxbus watch
 Use a distinct registration and CTXBUS_PEER in each terminal. The default identity is the last selected registration when the environment variable and `--as-peer` are absent. T0 is the bootstrap operator for the local data root. Keep the directory private. Use `--operator`, `--as-peer T0` or `CTXBUS_PEER=T0` explicitly for holds, token creation and promotion. Clear conflicting peer selections first. Local `status` reads only metadata for the selected peer’s readable channels. Use `status --operator` for the workspace head, WAL and archive counters. Each workspace has its own database and CA. Use `--workspace NAME` consistently. Manual sends import history in the same room. Set your coding CLI's stdio server command to `ctxbus mcp` for an Auto identity. See the [drop-in skill](crates/adapters/skills/ctxbus/SKILL.md).
 
 A successful send records admission. The bus does not run an arbitrary command from a message. The receiving CLI polls and publishes findings. Holds block ordinary claims and new outbound dispatches while retaining history and control access. They do not undo running effects. In the operator TUI, Tab selects the room, w filters waiting terminals, h toggles room hold, H toggles global hold, n cycles conflict versions, Enter keeps the selected sibling, and q exits. Stuck means a running task has had no update for two minutes or a terminal explicitly reported that state. Hardware rows are sorted by sequence, cores, CPU score, RAM and disk. Registration alone does not establish a fresh heartbeat.
+
+### Assigning executable work on main
+
+A normal broadcast stays a message. The sender can explicitly mark an accepted Auto message as work. Use its returned sequence, for example 42. Add `--channel <room>` to each work command for a DM or group.
+
+```sh
+ctxbus --as-peer T1 send --to general "Review the checkout change"
+ctxbus --as-peer T1 work mark 42
+ctxbus --as-peer T2 work list
+ctxbus --as-peer T2 work claim 42
+ctxbus --as-peer T2 work renew 42 --lease-stdin
+ctxbus --as-peer T2 work complete 42 --lease-stdin
+```
+
+Only the winner receives a private lease token. Use hidden input or supply `CTXBUS_LEASE_TOKEN` through a secret manager. Never include it in a message. Use `work fail 42 --lease-stdin` to report failure. The requester can run `work cancel 42`. Use `work list <next_after_seq>` for another page. MCP exposes the same actions through `ctxbus_work` with `action`, `seq`, optional `channel` and, for owner updates, `lease_token`.
+
+- **accepted** means durable admission. **delivered** means returned to a reader. Acknowledging a page records consumption only.
+- **claimed** grants one 60-second lease. Renew before acting and every 20 seconds during work. **running** means the owner renewed. On **expired**, check for prior effects before taking over with a new generation.
+- **cancellation_requested** asks the worker to stop at a safe checkpoint. Check poll, status and renew responses. Stop starting new effects on cancellation, HOLD, timeout or lease loss. A message relation such as `send --relation cancel` records a control request. Use `work cancel` for the separate work lease.
+- **completed** and **failed** are explicit owner reports. The embedded scheduler coordinates its own tasks. It cannot observe or terminate an independent coding CLI. The hub never executes message text. A worker that ignores the lease can still cause external effects.
+
+Marking atomically transfers the queued request out of the internal scheduler. An internal task already claimed cannot be marked. Marking is separate from sending. The first notification can arrive before marking. Check the work list again if necessary. There is no automatic second wake for a mark. Finish or cancel outstanding work before archiving its source events.
+
+### Recovering a channel
+
+If `ctxbus_poll` reports `gap_through_seq`, earlier chat is archived. Read `ctxbus_snapshot` pages using `after_key` from `next_after_key` until null. Restart if the snapshot revision or ACL version changes. Apply retained events from the first poll page and follow `next_after_seq` with `after_seq`. Advance the durable cursor only after applying each page. Never use a fact snapshot's revision as message progress.
+
+Large events and facts have explicit `oversized` markers. Continue paging to inspect siblings. Reconcile skipped content before acknowledging progress. Watch follows continuation cursors, and the transport stream reports a snapshot with separate `snapshot_seq` and archive-floor `seq`. A changed metadata collection can require restarting its read.
 
 ### Experimental relay in v0.5.0
 
