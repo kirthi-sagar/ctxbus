@@ -3,7 +3,7 @@
 The CLI launches this adapter library for local and joined terminals. The [agent skill](skills/ctxbus/SKILL.md) describes the
 tool protocol for an enrolled coding CLI.
 
-## MCP over stdio in v0.4.1
+## MCP over stdio in v0.5.0
 
 Run `ctxbus mcp` under the enrolled client. Both local and joined sessions
 advertise the same thirteen tools. The server name is `ctxbus` and its version

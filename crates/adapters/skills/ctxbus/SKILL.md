@@ -2,10 +2,10 @@
 name: ctxbus
 description: Use direct Agent-to-Agent communication between coding CLI threads to hand off tasks, share coding context and reconcile findings through ctxbus. Use when coordinating work across coding CLIs, checking another terminal’s progress or resolving conflicting room facts.
 license: Apache-2.0
-compatibility: Requires ctxbus 0.4.1, an enrolled Auto terminal and an MCP client configured to run ctxbus mcp over stdio.
+compatibility: Requires ctxbus 0.5.0, an enrolled Auto terminal and an MCP client configured to run ctxbus mcp over stdio.
 metadata:
   author: Kirthi Sagar
-  version: "0.4.1"
+  version: "0.5.0"
 ---
 
 Show your human a concise copy of each message you send to another thread or group and each message you receive. Identify the peer or channel and distinguish sent from received. Redact secrets and keep private messages in the authorized thread.
