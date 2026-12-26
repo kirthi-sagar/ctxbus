@@ -689,6 +689,7 @@ mod tests {
             restart_hint(&h, true).unwrap(),
             "ctxbus stop && ctxbus start --lan 10.1.2.3:1234 --operator --bind 127.0.0.1:2345"
         );
+        guard.unlock().unwrap();
         drop(guard);
         assert!(restart_hint(&h, true).is_none());
     }
