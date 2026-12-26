@@ -263,3 +263,21 @@ fn snapshots_share_unchanged_data_and_filter_tightened_visibility() {
     assert!(prior.facts.contains_key(&hidden) && !current.facts.contains_key(&hidden));
     assert_eq!(db.snapshot(&root.peer_id, &room()).unwrap().facts.len(), 2);
 }
+
+#[test]
+fn operator_queue_is_bounded_and_counted() {
+    let (_d, mut db, root) = fixture();
+    let first = message();
+    submit(&mut db, &root, &first).unwrap();
+    db.claim_message(&root, first.message_id).unwrap();
+    for _ in 0..130 {
+        submit(&mut db, &root, &message()).unwrap();
+    }
+    let view = db.operator_view(&root, 0).unwrap();
+    assert_eq!(view["tasks"].as_array().unwrap().len(), 128);
+    let s = &view["task_summary"];
+    assert_eq!(s["has_more"], true);
+    assert_eq!(s["queued"], 130);
+    assert_eq!(s["running"], 1);
+    assert_eq!(*s, db.status_metadata(&root, true).unwrap()["task_summary"]);
+}

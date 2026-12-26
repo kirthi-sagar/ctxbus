@@ -137,6 +137,7 @@ pub async fn start(
     lan: SocketAddr,
     invite: Option<RoomId>,
 ) -> Result<()> {
+    h.check_socket()?;
     let launch = h.lock("launch.lock")?;
     if available(h)?.is_none() {
         return report(

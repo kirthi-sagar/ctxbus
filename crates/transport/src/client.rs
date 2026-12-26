@@ -36,6 +36,8 @@ pub struct Session {
 }
 struct Network {
     #[cfg(test)]
+    stale_reads: bool,
+    #[cfg(test)]
     fallback_denied: Option<bool>,
     #[cfg(test)]
     drop_quic_reply: Option<(Arc<Hub>, Option<serde_json::Value>)>,
@@ -95,6 +97,8 @@ impl Network {
 
         Ok(Self {
             #[cfg(test)]
+            stale_reads: false,
+            #[cfg(test)]
             fallback_denied: None,
             #[cfg(test)]
             drop_quic_reply: None,
@@ -146,6 +150,10 @@ impl Network {
         decode(&data)
     }
     async fn https(&self, bytes: Vec<u8>) -> Result<Reply> {
+        #[cfg(test)]
+        if self.stale_reads && matches!(decode::<Request>(&bytes)?.body.op, Op::Room { .. }) {
+            return Ok(Reply::StaleEpoch);
+        }
         #[cfg(test)]
         if let Some(deny) = self.fallback_denied {
             return if deny {
@@ -584,7 +592,11 @@ impl Session {
             && let Some(id) = &mutation
             && matches!(
                 result,
-                Reply::Denied | Reply::Held | Reply::FlowDenied { .. } | Reply::TooLarge
+                Reply::StaleEpoch
+                    | Reply::Denied
+                    | Reply::Held
+                    | Reply::FlowDenied { .. }
+                    | Reply::TooLarge
             )
         {
             return Err(Failure::Uncertain(id.clone()));
@@ -592,6 +604,7 @@ impl Session {
         match result {
             Reply::Held => Err(Failure::Store(ctxbus_core::Error::Held)),
             Reply::TooLarge => Err(Failure::TooLarge),
+            Reply::StaleEpoch => Err(Failure::StaleEpoch),
             Reply::Denied => Err(Failure::Auth),
             Reply::FlowDenied {
                 source_channel,
@@ -616,8 +629,25 @@ impl Session {
         }
         Ok(ack)
     }
-    pub async fn heartbeat(&mut self, report: Report) -> Result<HeartbeatAck> {
-        let Reply::Beat(ack) = self.call(Op::Beat(Box::new(report))).await? else {
+    async fn newer_epoch(&mut self, old: u64) -> Result<u64> {
+        let (epoch, role) = self.profile().await?;
+        if role != EnrollmentRole::Peer {
+            return Err(Failure::Auth);
+        }
+        if epoch <= old {
+            return Err(Failure::StaleEpoch);
+        }
+        Ok(epoch)
+    }
+    pub async fn heartbeat(&mut self, mut report: Report) -> Result<HeartbeatAck> {
+        let reply = match self.call(Op::Beat(Box::new(report.clone()))).await {
+            Err(Failure::StaleEpoch) => {
+                report.epoch = self.newer_epoch(report.epoch).await?;
+                self.call(Op::Beat(Box::new(report))).await?
+            }
+            result => result?,
+        };
+        let Reply::Beat(ack) = reply else {
             return Err(Failure::Protocol);
         };
         Ok(ack)
@@ -797,6 +827,23 @@ impl Session {
     }
 }
 impl Session {
+    /// One profile refresh for reads only. Never replay a mutation across epochs.
+    pub async fn session_request(
+        &mut self,
+        epoch: &mut u64,
+        r: store::RoomRequest,
+    ) -> Result<serde_json::Value> {
+        if !server::pageable(&r) {
+            return self.room_request(*epoch, r).await;
+        }
+        match self.room_request(*epoch, r.clone()).await {
+            Err(Failure::StaleEpoch) => {
+                *epoch = self.newer_epoch(*epoch).await?;
+                self.room_request(*epoch, r).await
+            }
+            result => result,
+        }
+    }
     pub async fn room_request(
         &mut self,
         epoch: u64,
@@ -919,7 +966,8 @@ fn mutation_id(request: &store::RoomRequest) -> Option<String> {
         Work { action, .. } if *action != store::WorkAction::List => Some("work transition".into()),
         Once { request_id, .. } => Some(request_id.to_string()),
         InChannel { request, .. } => mutation_id(request),
-        Publish { .. }
+        CreateGroup { .. }
+        | Publish { .. }
         | Resolve { .. }
         | OpenDm { .. }
         | Subscribe { .. }
@@ -1073,6 +1121,68 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stale_reads_and_heartbeats_refresh_once_but_revocation_stops_access() {
+        let (dir, mut db, mut a) = fixture();
+        let mut reg = fixtures::peer("member", "A:a", AccessTier::Member);
+        let id = Arc::new(Identity::generate(reg.id.clone()).unwrap());
+        reg.public_key = id.public();
+        db.register_peer(&a, &reg).unwrap();
+        db.advance_epoch(&a, 2).unwrap();
+        a.coordinator_epoch = 2;
+        let ca = Authority::initialize(&dir.path().join("ca")).unwrap();
+        let credentials = Credentials {
+            root: ca.root_der(),
+            address: "127.0.0.1:8788".parse().unwrap(),
+            certificate: ca.issue(id.public()).unwrap(),
+        };
+        let mut s = Transport::default()
+            .connect(credentials, id.clone())
+            .unwrap();
+        let n = s.network.as_mut().unwrap();
+        n.drop_quic_reply = Some((Hub::new(db, ca, a.peer_id.clone()), None));
+        n.retry = Some(Instant::now() + Duration::from_secs(300));
+        let mut epoch = 1;
+        use store::RoomRequest::Channels;
+        assert!(matches!(
+            s.room_request(epoch, Channels).await,
+            Err(Failure::StaleEpoch)
+        ));
+        s.session_request(&mut epoch, Channels).await.unwrap();
+        assert_eq!(epoch, 2);
+        let mut hardware = fixtures::hardware();
+        hardware.cpu_score = 0;
+        hardware.cpu_bench_verified = false;
+        assert_eq!(
+            s.heartbeat(Report {
+                hardware,
+                benchmark: None,
+                ram_avail_mb: 512,
+                load_pct: 1.,
+                applied_seq: 0,
+                epoch: 1
+            })
+            .await
+            .unwrap()
+            .epoch,
+            2
+        );
+        epoch = 1;
+        s.network.as_mut().unwrap().stale_reads = true;
+        assert!(matches!(
+            s.session_request(&mut epoch, Channels).await,
+            Err(Failure::StaleEpoch)
+        ));
+        assert_eq!(epoch, 2);
+        s.network.as_mut().unwrap().stale_reads = false;
+        fixtures::reopen(&dir).revoke_peer(&a, &id.peer).unwrap();
+        epoch = 1;
+        assert!(matches!(
+            s.session_request(&mut epoch, Channels).await,
+            Err(Failure::Auth)
+        ));
+        assert_eq!(epoch, 1);
+    }
     #[tokio::test]
     async fn pending_group_survives_client_restart_and_fallback_denial() {
         let (dir, mut db, admin) = fixture();

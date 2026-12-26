@@ -231,6 +231,12 @@ pub fn work(v: &Value) {
     }
 }
 pub fn status(v: &Value) {
+    if let Some(summary) = v.get("task_summary") {
+        println!(
+            "Inbox  {} queued  {} running",
+            summary["queued"], summary["running"]
+        );
+    }
     for seq in rows(&v["cancellation_requested"]["sequences"]) {
         println!("Work {seq} cancellation_requested (stop unconfirmed)");
     }
@@ -373,7 +379,7 @@ pub fn doctor(v: &Value) {
         v["pending_frames"]
     );
     println!(
-        "Chain      {} through seq {}",
+        "Chain      {} through seq {} (authenticated admission and hash-chained history, signatures not archived)",
         text(&v["verify_chain"]),
         v["seq"]
     );

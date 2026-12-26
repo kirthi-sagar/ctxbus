@@ -33,11 +33,40 @@ pub fn private_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 impl Home {
-    pub fn new(ws: WorkspaceId, json: bool) -> Result<Self> {
-        let h = Self::paths(ws, json)?;
-        transport::local::private_dir(h.dir.parent().ok_or("invalid home")?)?;
-        transport::local::private_dir(&h.dir)?;
-        Ok(h)
+    // Outside the tree being purged so Windows can release all interior handles.
+    pub fn activity(&self, exclusive: bool) -> Result<fs::File> {
+        let base = self.dir.parent().ok_or("missing workspace parent")?;
+        transport::local::private_dir(base)?;
+        let path = base
+            .canonicalize()?
+            .join(format!(".activity-{}", canonical::digest(self.ws.as_str())));
+        uninstall::check(&path)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        if exclusive {
+            file.try_lock()
+                .map_err(|_| "workspace in use. Close active clients before purging")?;
+        } else {
+            file.try_lock_shared()
+                .map_err(|_| "workspace purge in progress")?;
+            transport::local::private_dir(&self.dir)?;
+            if self.dir.join("retired").try_exists()? {
+                return Err(
+                    "workspace retired. Finish uninstall --purge before starting or changing it"
+                        .into(),
+                );
+            }
+        }
+        Ok(file)
+    }
+    pub fn check_socket(&self) -> Result<()> {
+        #[cfg(unix)]
+        transport::local::check_path(&self.socket())?;
+        Ok(())
     }
     pub fn paths(ws: WorkspaceId, json: bool) -> Result<Self> {
         let base = if let Some(d) = std::env::var_os("CTXBUS_HOME") {
@@ -72,17 +101,7 @@ impl Home {
         }
     }
     pub fn room(&self, name: &str) -> Result<RoomId> {
-        let r = if !name.contains(':') {
-            RoomId::new(self.ws.clone(), "shared", name)?
-        } else if name.matches(':').count() == 1 {
-            RoomId::parse(&format!("{}:{name}", self.ws))?
-        } else {
-            RoomId::parse(name)?
-        };
-        if r.workspace() != &self.ws {
-            return Err("cross-workspace room".into());
-        }
-        Ok(r)
+        Ok(RoomId::resolve(&self.ws, name)?)
     }
     pub fn ca(&self) -> Result<transport::Authority> {
         Ok(transport::Authority::open(&self.dir.join("ca"))?)
@@ -264,6 +283,25 @@ impl Home {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn purge_lock_outlives_workspace_files() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap().join("bus");
+        let h = Home {
+            dir: base.join("local"),
+            ws: WorkspaceId::default(),
+            json: false,
+        };
+        let client = h.activity(false).unwrap();
+        assert!(h.activity(true).is_err());
+        drop(client);
+        let purge = h.activity(true).unwrap();
+        fs::remove_dir(&h.dir).unwrap();
+        assert!(h.activity(false).is_err());
+        assert!(!h.dir.exists());
+        drop(purge);
+        h.activity(false).unwrap();
+    }
     #[test]
     fn loopback_defaults_are_workspace_scoped() {
         for (ws, ports) in [("local", [8787, 8788]), ("review", [0, 0])] {

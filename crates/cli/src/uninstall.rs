@@ -57,6 +57,7 @@ fn workspaces(h: &Home) -> Result<Vec<Home>> {
                 continue;
             };
             for file in [
+                "retired",
                 "pid",
                 "run.key",
                 "daemon.lock",
@@ -272,6 +273,16 @@ pub async fn run(h: &Home, dry: bool, purge: bool) -> Result<()> {
                         completed.push(step.clone());
                     }
                     guards.push(home.lock("daemon.lock")?);
+                }
+            }
+            let mut retirement = Vec::new();
+            if purge {
+                for home in &homes {
+                    step = format!("reserve {}", home.dir.display());
+                    retirement.push(home.activity(true)?);
+                }
+                for home in &homes {
+                    private_write(&home.dir.join("retired"), b"purge")?;
                 }
             }
             for edit in edits {

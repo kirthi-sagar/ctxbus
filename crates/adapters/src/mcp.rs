@@ -75,7 +75,9 @@ fn output<T: Serialize>(v: BusResult<T>) -> Output {
             _ => "invalid or unavailable operation".into(),
         },
         Failure::Transport(
-            e @ (ctxbus_transport::Failure::Uncertain(_) | ctxbus_transport::Failure::Expired),
+            e @ (ctxbus_transport::Failure::StaleEpoch
+            | ctxbus_transport::Failure::Uncertain(_)
+            | ctxbus_transport::Failure::Expired),
         ) => e.to_string(),
         _ => "service unavailable".into(),
     })
@@ -195,10 +197,9 @@ pub struct Server(Backend);
 enum Backend {
     Local(Terminal),
     Remote {
-        session: Arc<Mutex<Session>>,
+        session: Arc<Mutex<(Session, u64)>>,
         identity: Arc<Identity>,
         actor: Principal,
-        epoch: u64,
     },
 }
 fn protected(v: &Value) -> BusResult<Value> {
@@ -215,12 +216,12 @@ impl Server {
         identity: Arc<Identity>,
         room: RoomId,
     ) -> BusResult<Self> {
-        let (epoch, role) = session.profile().await?;
+        let (mut epoch, role) = session.profile().await?;
         if role != EnrollmentRole::Peer {
             return Err(Error::Denied.into());
         }
         let status = session
-            .room_request(epoch, R::Status { state: None })
+            .session_request(&mut epoch, R::Status { state: None })
             .await?;
         if status["room"] != room.canonical() || status["peer_id"] != identity.peer.as_str() {
             return Err(Error::Denied.into());
@@ -232,25 +233,33 @@ impl Server {
             mode: DeliveryMode::Auto,
         };
         Ok(Self(Backend::Remote {
-            session: Arc::new(Mutex::new(session)),
+            session: Arc::new(Mutex::new((session, epoch))),
             identity,
             actor,
-            epoch,
         }))
     }
     async fn request(&self, r: R) -> BusResult<Value> {
         match &self.0 {
             Backend::Local(t) => t.run(move |db, a, _| db.room_request(a, r)).await,
-            Backend::Remote { session, epoch, .. } => {
-                Ok(session.lock().await.room_request(*epoch, r).await?)
+            Backend::Remote { session, .. } => {
+                let mut guard = session.lock().await;
+                let (client, epoch) = &mut *guard;
+                Ok(client.session_request(epoch, r).await?)
             }
         }
+    }
+    fn resolve(&self, name: &str) -> BusResult<RoomId> {
+        let home = match &self.0 {
+            Backend::Local(t) => t.room(),
+            Backend::Remote { actor, .. } => &actor.room,
+        };
+        Ok(RoomId::resolve(home.workspace(), name)?)
     }
     async fn scoped(&self, channel: Option<String>, request: R) -> BusResult<Value> {
         match channel {
             Some(id) => {
                 self.request(R::InChannel {
-                    channel: Some(id.parse()?),
+                    channel: Some(self.resolve(&id)?),
                     request: Box::new(request),
                 })
                 .await
@@ -270,10 +279,10 @@ impl Server {
                 session,
                 identity,
                 actor,
-                epoch,
             } => {
-                let e = Terminal::signed(actor, identity, *epoch, h, kind)?;
-                let v = json!(session.lock().await.send(&e).await?);
+                let mut guard = session.lock().await;
+                let e = Terminal::signed(actor, identity, guard.1, h, kind)?;
+                let v = json!(guard.0.send(&e).await?);
                 (e, v)
             }
         };
@@ -452,6 +461,9 @@ impl Server {
                 }
                 x.to_room = Some(channel);
             }
+            for name in [&mut x.to_room, &mut x.reply_to].into_iter().flatten() {
+                *name = self.resolve(name)?.canonical();
+            }
             let handoff: Handoff = serde_json::from_value(serde_json::to_value(x)?)?;
             self.send(handoff).await
         }
@@ -580,7 +592,7 @@ impl Server {
             async {
                 let subscribed = self
                     .request(R::Subscribe {
-                        source: x.source_room.parse()?,
+                        source: self.resolve(&x.source_room)?,
                         pattern: x.pattern,
                     })
                     .await?;
@@ -633,7 +645,7 @@ impl Server {
             async {
                 let receipt = match (x.source_room, x.key) {
                     (None, None) => None,
-                    (Some(r), Some(k)) => Some((r.parse()?, FactKey::new(&k)?)),
+                    (Some(r), Some(k)) => Some((self.resolve(&r)?, FactKey::new(&k)?)),
                     _ => return Err(Error::Invalid("receipt").into()),
                 };
                 let acknowledged = self

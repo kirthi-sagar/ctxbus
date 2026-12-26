@@ -206,3 +206,42 @@ async fn dm_checkpoints_deltas_scratch_and_conflicts_are_isolated() {
             .contains("alpha result")
     );
 }
+
+#[tokio::test]
+async fn rollover_carries_conversation_and_marks_compaction() {
+    let (_d, _w, t) = terminal().await;
+    let mut c = Compiler::new(t.clone(), "policy", 24000);
+    let now = Instant::now();
+    let a = message();
+    c.turn(&a, now).await.unwrap();
+    for text in [
+        "TODO check migration",
+        "Who owns release?",
+        "Decision use v3",
+    ] {
+        t.send(Handoff {
+            text: text.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    for i in 0..22 {
+        t.publish("x", json!(i), i, None, None).await.unwrap();
+    }
+    for seconds in [1, 62] {
+        let b = c
+            .turn(&a, now + Duration::from_secs(seconds))
+            .await
+            .unwrap();
+        for word in [
+            "compacted",
+            "TODO check migration",
+            "Who owns release?",
+            "Decision use v3",
+        ] {
+            assert!(b.delta.contains(word), "{word}");
+        }
+        assert!(b.prompt().len() <= 24000);
+    }
+}

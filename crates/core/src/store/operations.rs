@@ -774,6 +774,26 @@ impl Store {
             counter(tx, "head_seq")
         })
     }
+    /// Internal worker failure. No successful completion sequence is invented.
+    /// A queued dependency failure must never displace another running owner.
+    pub fn fail_execution(
+        &mut self,
+        auth: &CommitAuthority,
+        id: MessageId,
+        claimed: bool,
+    ) -> Result<()> {
+        self.write(auth,|tx,p|{
+            admin(p)?;
+            let state=if claimed{"running"}else{"queued"};
+            if tx.execute("UPDATE inbox_messages SET state='cancelled',updated_at_ms=?2
+                WHERE message_id=?1 AND state=?3 AND coordinator_epoch=?4",
+                params![id.to_string(),auth.now_ms,state,auth.coordinator_epoch])?!=1{return Err(Error::Busy)}
+            set_meta(tx,&format!("execution_failure:{id}"),state,auth.now_ms)?;
+            tx.execute("UPDATE resource_leases SET expires_at_ms=?1 WHERE holder_msg_id=?2 AND expires_at_ms>?1",
+                  params![auth.now_ms,id.to_string()])?;
+            Ok(())
+        })
+    }
     pub fn expire_message_leases(
         &mut self,
         auth: &CommitAuthority,

@@ -1347,3 +1347,35 @@ fn resume_connect_and_leave_only_the_managed_peer() {
     c.fails(&["channels"]);
     c.ok(&["--as-peer", "T0", "channels"]);
 }
+
+#[test]
+fn retirement_blocks_start_and_mutations() {
+    let c = Client::new();
+    c.ok(&["init"]);
+    let home = c.home().join("bus/local");
+    fs::write(home.join("retired"), "purge").unwrap();
+    for args in [&["start"][..], &["register"], &["connect", "codex"]] {
+        let out = c.cmd().args(args).output().unwrap();
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("workspace retired")
+        );
+    }
+    assert!(!home.join("T1.key").exists());
+}
+#[cfg(unix)]
+#[test]
+fn long_socket_preflight() {
+    let c = Client::new();
+    let out = c
+        .cmd()
+        .env("CTXBUS_HOME", c.home().join("s".repeat(120)))
+        .arg("start")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("bytes") && err.contains("shorter CTXBUS_HOME"),
+        "{err}"
+    );
+}

@@ -56,8 +56,22 @@ fn check(socket: &tokio::net::UnixStream) -> Result<()> {
     Ok(())
 }
 #[cfg(unix)]
+pub fn check_path(path: &Path) -> Result<()> {
+    let limit = if cfg!(any(target_os = "linux", target_os = "android")) {
+        107
+    } else {
+        103
+    };
+    let size = path.as_os_str().as_encoded_bytes().len();
+    if size > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,format!("Unix socket path is {size} bytes, maximum {limit} bytes. Set a shorter CTXBUS_HOME before setup.")).into());
+    }
+    Ok(())
+}
+#[cfg(unix)]
 pub async fn serve(path: &Path, hub: Arc<Hub>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    check_path(path)?;
     private_dir(path.parent().ok_or(Failure::Auth)?)?;
     let listener = tokio::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -140,6 +154,7 @@ pub async fn serve(path: &Path, hub: Arc<Hub>) -> Result<()> {
 pub(crate) async fn request(path: &Path, data: &[u8]) -> Result<Reply> {
     #[cfg(unix)]
     let mut socket = {
+        check_path(path)?;
         private_dir(path.parent().ok_or(Failure::Auth)?)?;
         let s = tokio::net::UnixStream::connect(path).await?;
         check(&s)?;

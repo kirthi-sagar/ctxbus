@@ -157,6 +157,17 @@ pub async fn watch(
             };
             lines.push(Line::styled(peer_line(p), Style::default().fg(color)));
         }
+        let counts = &v["task_summary"];
+        lines.push(Line::from(format!(
+            "All channels  {} queued  {} running{}",
+            counts["queued"],
+            counts["running"],
+            if counts["has_more"] == true {
+                " (truncated)"
+            } else {
+                ""
+            }
+        )));
         for t in list(&v, "tasks").iter().filter(|t| txt(t, "room") == room) {
             lines.push(Line::from(format!(
                 "  #{}  {} → {}  {}",

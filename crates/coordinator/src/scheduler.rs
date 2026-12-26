@@ -207,7 +207,7 @@ impl Scheduler {
                     .1,
                 ));
             }
-            if finished.0 == InboxState::Running {
+            if finished.0 != InboxState::Queued {
                 return Err(Fault::Closed);
             }
         }
@@ -276,7 +276,8 @@ impl Scheduler {
         };
         drop(q);
         let scheduler = self.clone();
-        tokio::spawn(async move {
+        let owner = job.peer.clone();
+        let worker = tokio::spawn(async move {
             for dep in deps {
                 dep.wait().await?;
             }
@@ -330,6 +331,12 @@ impl Scheduler {
                     .unwrap_or(Err(Fault::Closed))
             };
             let mut q = scheduler.queue.lock().await;
+            let output = match output {
+                Err(e) if !job.control.is_cancelled() && !job.disconnect.is_cancelled() => {
+                    return Err(e);
+                }
+                value => value,
+            };
             let cancelled =
                 job.control.is_cancelled() || job.disconnect.is_cancelled() || output.is_err();
             let retro = if control { target } else { None };
@@ -340,24 +347,45 @@ impl Scheduler {
                     db.finish_message(a, id, cancelled, retro, &value)
                 })
                 .await?;
+            q.jobs.get_mut(&id).ok_or(Fault::Closed)?.running = false;
+            Ok::<_, Fault>(Completion {
+                seq,
+                cancelled,
+                peer,
+            })
+        });
+        // The supervisor owns the sender, so a failed execution closes every
+        // dependent ticket only after the durable failure attempt and cleanup.
+        let supervisor = self.clone();
+        tokio::spawn(async move {
+            let result = worker.await.unwrap_or(Err(Fault::Closed));
+            let mut q = supervisor.queue.lock().await;
+            if let Err(error) = &result {
+                let claimed = q.jobs.get(&id).is_some_and(|job| job.running);
+                tracing::error!(%id,%error,"scheduler execution failed");
+                if let Err(error) = supervisor
+                    .writer
+                    .execute(Priority::P0, move |db, a| db.fail_execution(a, id, claimed))
+                    .await
+                {
+                    tracing::error!(%id,%error,"failure record unavailable. Reconcile inbox before retry");
+                }
+            }
             q.jobs.remove(&id);
             if q.last.get(&route) == Some(&id) {
                 q.last.remove(&route);
             }
-            if q.workers.get(&job.peer) == Some(&id) {
-                q.workers.remove(&job.peer);
+            if q.workers.get(&owner) == Some(&id) {
+                q.workers.remove(&owner);
             }
             for path in paths {
                 if q.paths.get(&path) == Some(&id) {
                     q.paths.remove(&path);
                 }
             }
-            tx.send_replace(Some(Completion {
-                seq,
-                cancelled,
-                peer,
-            }));
-            Ok::<_, Fault>(())
+            if let Ok(done) = result {
+                tx.send_replace(Some(done));
+            }
         });
         Ok(Ticket(rx))
     }

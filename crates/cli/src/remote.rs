@@ -25,20 +25,15 @@ pub async fn run(
     room: RoomId,
     cmd: Command,
 ) -> Result<()> {
-    match &cmd {
-        Command::Peers { room: Some(r), .. }
-        | Command::Watch {
-            room: Some(r),
-            once: false,
+    let selected = match &cmd {
+        Command::Peers { room: Some(r), .. } if h.room(r)? != room => {
+            return Err("peers lists the enrolled topic only".into());
         }
+        Command::Watch { room: Some(r), .. }
         | Command::Changelog { room: Some(r) }
-        | Command::Conflicts { room: Some(r), .. }
-            if h.room(r)? != room =>
-        {
-            return Err("select the enrolled room".into());
-        }
-        _ => {}
-    }
+        | Command::Conflicts { room: Some(r), .. } => h.room(r)?,
+        _ => room.clone(),
+    };
     if let Command::Mcp { session } = cmd {
         if session.is_some() {
             return Err("Execution sessions require local hub access. Use a fresh joined thread for a separate remote context.".into());
@@ -53,8 +48,14 @@ pub async fn run(
     if role != EnrollmentRole::Peer {
         return Err("terminal enrollment required".into());
     }
-    let status = s.room_request(epoch, R::Status { state: None }).await?;
-    if status["room"] != room.canonical() {
+    let scoped = |request| R::InChannel {
+        channel: Some(selected.clone()),
+        request: Box::new(request),
+    };
+    let status = s
+        .room_request(epoch, scoped(R::Status { state: None }))
+        .await?;
+    if status["room"] != selected.canonical() {
         return Err("room mismatch".into());
     }
     match cmd {
@@ -84,18 +85,20 @@ pub async fn run(
                     output::fact,
                     s.room_request(
                         epoch,
-                        R::Resolve {
+                        scoped(R::Resolve {
                             key: FactKey::new(&key)?,
                             expected: serde_json::from_value(json!(expect))?,
                             keep: serde_json::from_value(json!(keep))?,
-                        },
+                        }),
                     )
                     .await?,
                 )
             } else {
-                let mut v =
-                    collect_pages(async |r| Ok(s.room_request(epoch, r).await?), Some(true))
-                        .await?;
+                let mut v = collect_pages(
+                    async |r| Ok(s.room_request(epoch, scoped(r)).await?),
+                    Some(true),
+                )
+                .await?;
                 if v["oversized"].as_array().is_some_and(|a| !a.is_empty()) {
                     eprintln!("Oversized conflicts omitted: {}", v["oversized"]);
                 }
@@ -108,7 +111,7 @@ pub async fn run(
             let head = status["seq"].as_u64().ok_or("invalid head")?;
             while after < head {
                 let page = s
-                    .room_request(epoch, R::Events { after, limit: 32 })
+                    .room_request(epoch, scoped(R::Events { after, limit: 32 }))
                     .await?;
                 if page["oversized"].as_array().is_some_and(|a| !a.is_empty()) {
                     eprintln!("Oversized changes omitted: {}", page["oversized"]);
@@ -141,38 +144,26 @@ pub async fn run(
             }
             h.emit(
                 output::changelog,
-                json!({"changes":changes,"pending":s.room_request(epoch,R::Changes).await?}),
+                json!({"changes":changes,"pending":s.room_request(epoch,scoped(R::Changes)).await?}),
             )
         }
-        Command::Watch {
-            once: true,
-            room: Some(name),
-        } if h.room(&name)? != room => {
-            let selected = h.room(&name)?;
-            let scoped = |request| R::InChannel {
-                channel: Some(selected.clone()),
-                request: Box::new(request),
-            };
-            let view = json!({
-                "snapshot":collect_pages(async |r|Ok(s.room_request(epoch,scoped(r)).await?),Some(false)).await?,
-                "status":s.room_request(epoch,scoped(R::Status{state:None})).await?,
-                "peers":[],"recent":collect_pages(async |r|Ok(s.room_request(epoch,scoped(r)).await?),None).await?
-            });
-            h.emit(output::watch, view)
-        }
         Command::Watch { once, .. } => {
-            let snap =
-                collect_pages(async |r| Ok(s.room_request(epoch, r).await?), Some(false)).await?;
-            let recent = collect_pages(async |r| Ok(s.room_request(epoch, r).await?), None).await?;
+            let snap = collect_pages(
+                async |r| Ok(s.room_request(epoch, scoped(r)).await?),
+                Some(false),
+            )
+            .await?;
+            let recent =
+                collect_pages(async |r| Ok(s.room_request(epoch, scoped(r)).await?), None).await?;
             let mut after = recent["through_seq"].as_u64().ok_or("invalid cursor")?;
             h.emit(output::watch,
-                json!({"snapshot":snap,"recent":recent,"peers":s.room_request(epoch,R::Directory).await?,"status":status}),
+                json!({"snapshot":snap,"recent":recent,"peers":if selected==room{s.room_request(epoch,R::Directory).await?}else{json!([])},"status":status}),
             )?;
             if once {
                 return Ok(());
             }
             loop {
-                let mut stream = s.subscribe(room.clone(), after);
+                let mut stream = s.subscribe(selected.clone(), after);
                 stream
                     .drain(|u| {
                         if h.json {

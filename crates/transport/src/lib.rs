@@ -32,6 +32,8 @@ pub type Result<T> = std::result::Result<T, Failure>;
 pub enum Failure {
     #[error("authentication or authorization failed")]
     Auth,
+    #[error("coordinator epoch changed. Refresh the authenticated profile before retrying")]
+    StaleEpoch,
     #[error(
         "Client certificate expired. Ask the hub operator for a fresh invite, re-enroll with ctxbus join --token-stdin and retire the expired identity."
     )]
@@ -220,6 +222,7 @@ enum Reply {
         epoch: u64,
         role: EnrollmentRole,
     },
+    StaleEpoch,
     Denied,
     FlowDenied {
         source_channel: Box<RoomId>,
@@ -306,7 +309,7 @@ mod tests {
         ));
         assert!(matches!(
             rotate(Remote::Local, &root, 2).await,
-            Reply::Denied
+            Reply::StaleEpoch
         ));
         assert!(matches!(
             rotate(
@@ -370,7 +373,10 @@ mod tests {
                 target: id.peer.clone(),
             };
             assert!(matches!(call(revoke()).await, Reply::Denied));
-            assert!(matches!(call(Op::Retire { epoch: 2 }).await, Reply::Denied));
+            assert!(matches!(
+                call(Op::Retire { epoch: 2 }).await,
+                Reply::StaleEpoch
+            ));
             let result = if self_retire {
                 call(Op::Retire { epoch: 1 }).await
             } else {
@@ -486,7 +492,10 @@ mod tests {
         };
         assert!(matches!(call(&third, &c3, confirm(1)).await, Reply::Denied));
         assert!(matches!(call(&two, &c2, confirm(1)).await, Reply::Conflict));
-        assert!(matches!(call(&one, &c1, confirm(2)).await, Reply::Denied));
+        assert!(matches!(
+            call(&one, &c1, confirm(2)).await,
+            Reply::StaleEpoch
+        ));
         assert!(matches!(call(&one, &c1, confirm(1)).await, Reply::Closed));
         let Reply::Room(after) = call(&two, &c2, notify()).await else {
             panic!("notification")
@@ -601,7 +610,7 @@ mod tests {
             after: None,
             max_hops: 6,
         };
-        assert!(matches!(call(2, notify(None)).await, Reply::Denied));
+        assert!(matches!(call(2, notify(None)).await, Reply::StaleEpoch));
         assert!(matches!(
             call(1, notify(Some("A:d".parse().unwrap()))).await,
             Reply::Denied
@@ -612,7 +621,7 @@ mod tests {
         assert_eq!(batch.as_array().unwrap().len(), 1);
         assert!(batch[0]["latest"].is_null());
         assert!(!batch.to_string().contains("operator-only"));
-        assert!(matches!(call(2, R::Peers).await, Reply::Denied));
+        assert!(matches!(call(2, R::Peers).await, Reply::StaleEpoch));
         let Reply::Room(peers) = call(1, R::Peers).await else {
             panic!("peers")
         };

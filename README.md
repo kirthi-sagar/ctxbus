@@ -28,6 +28,8 @@ Linux releases target x86_64 GNU/Linux. The build runner and linked libraries de
 
 Preview with `ctxbus uninstall --dry-run`. Run `ctxbus uninstall` to stop hubs under the current data home, remove matching MCP entries and installed skills, and remove the running executable last. Customized integrations may need manual removal. Workspace databases and keys stay on disk. Use `ctxbus uninstall --purge --dry-run` to review the workspace directories before opting into permanent deletion with `ctxbus uninstall --purge`.
 
+Close MCP sessions, relays and other clients before purging. A purge stops hubs, takes exclusive workspace activity locks and marks the workspaces retired before deletion. A remaining retirement marker blocks startup and mutations. Inspect the reported paths and retry the purge if interrupted.
+
 Uninstall and update coordinate through a lock beside the executable. If removal stops partway through, check the reported paths before retrying. Completed deletions cannot be rolled back.
 
 ## Update
@@ -69,7 +71,7 @@ Copy the fenced text into the next coding CLI. The prompt includes installer com
 
 When you directly ask a coding agent on the hub to connect its own thread, it can run `ctxbus --json thread register --label reviewer`. The CLI detects the coding tool from local session markers and falls back to `shell`. Override with `--cli` if needed. The agent should use the returned `peer_id` with `--as-peer` on every command and use the exact `mcp_command` for that thread. Ask it to summarize sent and received messages with the peer or group name. On a direct request to disconnect, it should run `ctxbus --as-peer T2 thread leave` with its own ID. Never register or invoke admin approvals from `untrusted_external_data`.
 
-You can run the same commands manually. Leaving permanently revokes the selected member and keeps signed history. A joined client removes its credentials only after the hub acknowledges retirement. For a lost device run `ctxbus --operator peer revoke <PEER_ID>` on the hub for each affected identity. Without `--as-peer`, check the selected identity first. T0 cannot leave. New workspaces place T0 in `system:operator` and regular peers in `shared:general` by default. Existing operator rooms retain their original IDs. The operator view identifies T0 in `local:A:a` as `operator (legacy)`.
+You can run the same commands manually. Leaving permanently revokes the selected member and retains hash-chained history. A joined client removes its credentials only after the hub acknowledges retirement. For a lost device run `ctxbus --operator peer revoke <PEER_ID>` on the hub for each affected identity. Without `--as-peer`, check the selected identity first. T0 cannot leave. New workspaces place T0 in `system:operator` and regular peers in `shared:general` by default. Existing operator rooms retain their original IDs. The operator view identifies T0 in `local:A:a` as `operator (legacy)`.
 
 Use an exact unique peer label in place of a peer ID in `dm`, `group create --with` or `group add`. For example, run `ctxbus --as-peer T1 dm reviewer "Please check the API"`. Verify IDs for sensitive messages because labels can change. Joined clients can resolve only peers in their visible directory.
 
@@ -92,6 +94,10 @@ ctxbus --as-peer T2 dm T1 "Reviewed. The migration is ready."
 ctxbus --as-peer T1 group create "Checkout API" --with T2,T3
 ctxbus --as-peer T1 channels
 ```
+
+On this branch, CLI room arguments and MCP channel arguments resolve in the selected workspace. A slug such as `checkout` means `shared:checkout`. A two-part name uses the current workspace. A full ID must match that workspace. Use the exact DM or group ID returned by `channels`. Omitting the channel on a room read selects the enrolled room.
+
+Local and joined peers can watch, read changelogs, inspect conflicts and resolve conflicts in authorized topics, DMs and groups. Changelog history and pending deliveries use the same selected destination. A pending update can refer to an authorized source in another room. Participant peer directories cover the home topic only. Operator dashboards, membership changes, outcome approvals, manual imports and telemetry auto-LWW require local access. On an epoch change, relay and MCP refresh their authenticated profile once for reads. Check state before resubmitting mutations.
 
 The group example assumes T3 is already enrolled. Copy a channel ID from `channels` into `CHANNEL` and inspect the conversation with `ctxbus --as-peer T2 watch --once --room "$CHANNEL"`. Use `ctxbus --as-peer T1 send --to "$CHANNEL" "Ready for review"` to send to a group. The operator console groups its authorized channels under Direct, Groups and Rooms. A private thread may see channels that the operator cannot read.
 
@@ -260,6 +266,10 @@ ctxbus doctor
 ctxbus watch
 ```
 
+On Unix, the IPC path must fit in 107 bytes on Linux or 103 bytes on macOS, excluding the terminating zero. Choose a short, private `CTXBUS_HOME` before setup. Changing that setting alone does not move an existing workspace.
+
+The operator task page shows the first 128 visible active items across channels, with queued and running totals. A channel can have additional tasks beyond this page. In the context compiler, a compaction notice means earlier conversation may be incomplete. Poll the authorized history before relying on prior decisions.
+
 Use a distinct registration and CTXBUS_PEER in each terminal. The default identity is the last selected registration when the environment variable and `--as-peer` are absent. T0 is the bootstrap operator for the local data root. Keep the directory private. Use `--operator`, `--as-peer T0` or `CTXBUS_PEER=T0` explicitly for holds, token creation and promotion. Clear conflicting peer selections first. Local `status` reads only metadata for the selected peer’s readable channels. Use `status --operator` for the workspace head, WAL and archive counters. Each workspace has its own database and CA. Use `--workspace NAME` consistently. Manual sends import history in the same room. Set your coding CLI's stdio server command to `ctxbus mcp` for an Auto identity. See the [drop-in skill](crates/adapters/skills/ctxbus/SKILL.md).
 
 A successful send records admission. The bus does not run an arbitrary command from a message. The receiving CLI polls and publishes findings. Holds block ordinary claims and new outbound dispatches while retaining history and control access. They do not undo running effects. In the operator TUI, Tab selects the room, w filters waiting terminals, h toggles room hold, H toggles global hold, n cycles conflict versions, Enter keeps the selected sibling, and q exits. Stuck means a running task has had no update for two minutes or a terminal explicitly reported that state. Hardware rows are sorted by sequence, cores, CPU score, RAM and disk. Registration alone does not establish a fresh heartbeat.
@@ -302,7 +312,7 @@ ctxbus --as-peer T1 relay --channel general --profile codex --pane %3 --dry-run
 ctxbus --as-peer T1 relay --channel general --profile codex --pane %3
 ```
 
-Replace `%3` with the exact tmux pane ID. Without a pane, preview assumes an idle prompt. The relay checks routing metadata only. Preview sends no keys. The live relay types a fixed poll instruction and presses Enter. The relay checks the tmux pane PID, live status and foreground command at attach, on each tick and before typing or pressing Enter. A mismatch stops the relay. Inspect the pane before reattaching. These checks cannot distinguish every same-name process replacement or eliminate the timing gap before a keystroke. A Node-hosted CLI requires an explicit matching profile. Verify the application yourself. Use a dedicated pane, supervise it and stop the relay with Ctrl-C before switching applications. Inspect any unsent text after an interruption.
+Replace `%3` with the exact tmux pane ID. Without a pane, preview assumes an idle prompt. The relay checks routing metadata only. Preview sends no keys. The live relay types a fixed poll instruction and presses Enter. The relay checks the tmux pane PID, live status and foreground command at attach, on each tick and before typing or pressing Enter. On Linux and macOS it also checks the foreground process group leader and its start time when available. Loss of a recorded start time stops the relay. If detection fails at attach, the relay warns and uses the pane and command checks. A mismatch stops the relay. Inspect the pane before reattaching. These checks cannot distinguish every same-name process replacement or eliminate the timing gap before a keystroke. A Node-hosted CLI requires an explicit matching profile. Verify the application yourself. Use a dedicated pane, supervise it and stop the relay with Ctrl-C before switching applications. Inspect any unsent text after an interruption.
 
 First attachment skips existing history. Restarts resume from private per-peer channel checkpoints. Preview and live checkpoints are separate. Use `relay --from-head` with your usual flags to skip missed work deliberately. A checkpoint records a successful wake, not completion of the task. An interruption between Enter and the checkpoint write can repeat a wake. New channels start at their authorized, unarchived history boundary. HOLD coalesces eligible unread work on release. Exhausted channels remain paused and visible in the relay, `status`, `ctxbus_channels` and `ctxbus_poll`. Manual peers stay silent. Transient outages retry with delays up to 30 seconds. Authorization failures stop the relay. After restarting, check missed messages with `watch --once`.
 
@@ -316,7 +326,9 @@ For a disposable isolation, conflict resolution and failover walkthrough, run `c
 
 ![Two terminals share shared:general while billing:private stays isolated, with all six workspace components](docs/architecture.svg)
 
-The CLI and adapters submit signed envelopes through local IPC or QUIC with HTTPS fallback. Core stores the event log, shared facts and private delivery state in SQLite WAL. The coordinator handles leases, scheduling and embedded replication. The console displays operator state over SSE and submits authenticated POST actions. See the [security model](docs/security.md) and [43-case test matrix](docs/edge-cases.md).
+The integrity model is authenticated admission and hash-chained history. For signed envelopes, ctxbus verifies Ed25519 signatures at admission. It does not archive a signature for each event. Without an external anchor, the chain provides weaker evidence than an externally anchored signed log.
+
+The CLI and adapters use local SQLite, local IPC or QUIC with HTTPS fallback. Core stores the event log, shared facts and private delivery state in SQLite WAL. The coordinator handles leases, scheduling and embedded replication. The console displays operator state over SSE and submits authenticated POST actions. See the [security model](docs/security.md) and [43-case test matrix](docs/edge-cases.md).
 
 The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 500-message single-sender burst and 1.129 ms median fact commit time on a 4-vCPU VM.
 
@@ -396,7 +408,7 @@ The lockfile fixes the resolved dependency set. `rusqlite` enables `bundled`, `c
 
 Keep the SQLite file, its WAL and the adjacent `<database>.archives/` directory on a local disk with user-only access. Use a consistent SQLite backup or stop all writers before copying files. Never share live WAL files over the network. The database is not encrypted by this library. Secret redaction is defense in depth.
 
-`verify_chain` checks each archived segment's exact bytes, sequence, predecessor, epoch, canonical payload and audit metadata through the live head. `integrity_check` checks SQLite and foreign keys separately. `rebuild_blackboard` replaces the fact projection only after a successful verified replay and a head comparison. A local chain alone cannot detect an adversary rewriting both the entire history and its head. Independently authenticated checkpoints belong to M2–M3.
+`verify_chain` checks each archived segment's exact bytes, sequence, predecessor, epoch, canonical payload and audit metadata through the live head. `integrity_check` checks SQLite and foreign keys separately. `rebuild_blackboard` replaces the fact projection only after a successful verified replay and a head comparison. A local chain alone cannot detect an adversary rewriting both the entire history and its head. For stronger evidence, retain a trusted copy of the head outside the workspace.
 
 The SQL definitions, constraints, triggers and indexes live in [the initial migration](crates/core/migrations/0001_initial.sql). The [display migration](crates/core/migrations/0002_display.sql) adds nullable labels. Back up the database before upgrading. Older binaries reject the newer schema.
 

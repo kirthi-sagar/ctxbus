@@ -401,3 +401,51 @@ async fn overlapping_paths_serialize_even_on_independent_peers() {
     assert!(seq.await.unwrap() >= done.seq);
     queued.wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn internal_failure_releases_dependents_and_capacity() {
+    for panic_job in [false, true] {
+        let (_d, id, s, w, peers) = setup();
+        let first = signed(&id, None);
+        let target_msg_id = first.message_id;
+        let gate = Arc::new(Notify::new());
+        let ready = gate.clone();
+        let ticket = s
+            .submit(first, 0, &peers, move |_| async move {
+                ready.notified().await;
+                if panic_job {
+                    panic!("injected worker panic")
+                }
+                Err(Fault::Closed)
+            })
+            .await
+            .unwrap();
+        let next = signed(&id, Some(MessageRelation::FollowUp { target_msg_id }));
+        let child = next.message_id;
+        let dependent = s.submit(next, 0, &peers, fast).await.unwrap();
+        gate.notify_one();
+        for t in [ticket, dependent] {
+            assert!(
+                timeout(Duration::from_secs(5), t.wait())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        for mid in [target_msg_id, child] {
+            let state = w
+                .execute(Priority::P0, move |db, a| db.inbox_state(a, mid))
+                .await
+                .unwrap();
+            assert_eq!(state, (InboxState::Cancelled, None));
+        }
+        assert!(
+            s.submit(signed(&id, None), 0, &peers, fast)
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .is_ok()
+        );
+    }
+}

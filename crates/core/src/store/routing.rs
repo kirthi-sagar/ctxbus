@@ -436,7 +436,7 @@ impl Store {
         let room = principal(&self.db, id)?.room;
         self.pending_in(id, &room, now)
     }
-    pub(super) fn pending_in(
+    pub fn pending_in(
         &self,
         id: &PeerId,
         receiver: &RoomId,

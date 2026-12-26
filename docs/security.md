@@ -14,6 +14,14 @@ A short-lived join token carries the workspace, address, root certificate, SHA-2
 
 The transport uses TLS on QUIC and HTTPS. A blocked UDP path can fall back to HTTPS. Authentication failure must stop the exchange. Rotate 24-hour leaves before expiry and refresh listener credentials. Revoke compromised certificates and replace exposed seeds. Revocation does not remove previously copied data. Ed25519 signatures cover canonical envelopes and hardware reports. They identify a signer, not the truth of a claim. Retain the same message and idempotency IDs across retries. Persist the cursor with the applied change.
 
+## Admission and recovery
+
+ctxbus provides authenticated admission and hash-chained history. Ed25519 signatures on submitted envelopes are verified at admission. The event archive does not retain per-event signatures. Without an independent external anchor, a hash chain is weaker evidence than an externally anchored signed log. Store trusted checkpoint copies separately when rollback detection matters.
+
+Hub HTTPS admission allows 64 concurrent connections, with five seconds each for TLS and headers and a 15-second HTTP connection deadline after TLS. The nonce cache retains up to 65,536 verified request nonces. When full, it refuses new requests until entries expire. A stale epoch permits a single authenticated read or heartbeat refresh. Revocation or another stale response stops that attempt. Never automatically resubmit a mutation across epochs.
+
+An internal scheduler failure releases the in-memory reservation and closes dependent tickets. When the writer is authorized and writable it records cancellation without a successful completion sequence and marks the failure in cluster metadata. If fencing or storage prevents recording, reconcile the outstanding inbox row and external effects under the current authority. Never infer that a failed task rolled back an external action.
+
 ## Data handling
 
 Keep workspace databases separate. Apply room permissions and visibility checks both when subscribing and when delivering. Metadata can disclose peer names, room topology, availability, timestamps, sequence gaps, intent and paths in diff references. Keep credentials and sensitive payloads out of those fields. The operator dashboard has broader visibility than a terminal session.

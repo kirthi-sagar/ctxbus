@@ -55,6 +55,8 @@ struct ChannelState {
     revision: Option<u64>,
     checkpoint: Option<Checkpoint>,
     scratch: Vec<Value>,
+    carry: Vec<String>,
+    compacted: bool,
 }
 
 /// One compiler owns one authenticated peer and one session. Only the channel
@@ -154,23 +156,23 @@ impl Compiler {
             .channels
             .get(&channel)
             .and_then(|state| state.checkpoint.as_ref());
-        let prior = cached
-            .filter(|c| now.saturating_duration_since(c.at) < Duration::from_secs(60))
-            .map(|c| c.seq);
+        let prior = cached.map(|c| c.seq);
+        let timed =
+            cached.is_some_and(|c| now.saturating_duration_since(c.at) >= Duration::from_secs(60));
         let prior_revision = self.channels.get(&channel).and_then(|state| state.revision);
-        let (snap, revision, events) = self
+        let (snap, revision, events, gap) = self
             .terminal
             .run(move |db, a, _| {
                 let (snap, revision) = db.snapshot_with_policy(&a.peer_id, &channel)?;
                 if prior_revision != Some(revision) {
-                    return Ok((snap, revision, None));
+                    return Ok((snap, revision, vec![], false));
                 }
                 let Some(mut cursor) = prior else {
-                    return Ok((snap, revision, None));
+                    return Ok((snap, revision, vec![], false));
                 };
-                if cursor < db.archive_anchor()?.seq {
-                    return Ok((snap, revision, None));
-                }
+                let anchor = db.archive_anchor()?.seq;
+                let mut gap = cursor < anchor;
+                cursor = cursor.max(anchor);
                 let mut events = vec![];
                 while cursor < snap.seq {
                     let page = db.events_after(&a.peer_id, &channel, cursor, 128)?;
@@ -179,27 +181,58 @@ impl Compiler {
                     }
                     cursor = page.through_seq;
                     events.extend(page.events.into_iter().filter(|e| e.seq <= snap.seq));
-                    if events.len() >= 25 {
-                        return Ok((snap, revision, None));
+                    if events.len() > 128 {
+                        events.drain(..events.len() - 128);
+                        gap = true;
                     }
                 }
-                Ok((snap, revision, Some(events)))
+                Ok((snap, revision, events, gap))
             })
             .await?;
         // Discard cached values immediately if a fact disappears from this projection.
-        let invalid = cached.is_none_or(|c| c.keys.iter().any(|k| !snap.facts.contains_key(k)));
+        let invalid = prior_revision != Some(revision)
+            || cached.is_none_or(|c| c.keys.iter().any(|k| !snap.facts.contains_key(k)));
         self.current = active.to_room.clone();
         if prior_revision.is_some_and(|r| r != revision) {
             self.channels.remove(&self.current);
         }
         self.state().revision = Some(revision);
-        let events = if invalid || events.is_none() {
+        let rollover = invalid || timed || events.len() >= 25 || gap;
+        let mut lines = Vec::new();
+        if rollover {
             let fresh = self.refresh(&snap, now);
-            self.state().checkpoint = Some(fresh);
-            vec![]
-        } else {
-            events.unwrap_or_default()
-        };
+            let measure = self.measure;
+            let cap = self.budget / 2;
+            let state = self.state();
+            state.checkpoint = Some(fresh);
+            if invalid || gap {
+                state.carry.clear();
+            }
+            state.compacted |= gap || invalid && prior.is_some();
+            for e in &events {
+                // Keep conversational turns verbatim. Facts live in Block 2.
+                if matches!(
+                    e.event_kind,
+                    EventKind::UserInput
+                        | EventKind::Reply
+                        | EventKind::AmendRequest
+                        | EventKind::CancelRequest
+                        | EventKind::Escalation
+                        | EventKind::Changelog
+                ) {
+                    state.compacted = true;
+                    let line = event_line(e);
+                    if measure(&line) <= cap {
+                        state.carry.push(line);
+                    }
+                }
+            }
+            while state.carry.len() > 32
+                || state.carry.iter().map(|s| measure(s)).sum::<usize>() > cap
+            {
+                state.carry.remove(0);
+            }
+        }
         let state = &self.channels[&self.current];
         let checkpoint = state.checkpoint.as_ref().ok_or(Error::Missing)?;
         let mut conflicts = String::new();
@@ -232,17 +265,12 @@ impl Compiler {
             through: snap.seq,
             omitted: 0,
         };
-        let mut lines = Vec::new();
-        for e in &events {
-            let line = format!(
-                "\n{} {} {} {}",
-                e.seq,
-                e.origin_peer_id,
-                json!(e.causal_parents),
-                render(&e.payload["data"], e.taint_level)
-            );
-            let pinned = e.payload.pointer("/data/fact/pinned") == Some(&Value::Bool(true));
-            lines.push((line, pinned));
+        lines.extend(state.carry.iter().map(|line| (line.clone(), false)));
+        if !rollover {
+            for e in &events {
+                let pinned = e.payload.pointer("/data/fact/pinned") == Some(&Value::Bool(true));
+                lines.push((event_line(e), pinned));
+            }
         }
         for (line, pinned) in &lines {
             if *pinned {
@@ -255,6 +283,11 @@ impl Compiler {
         // Keep a complete ordered suffix, plus every pinned change.
         for skip in 0..=lines.len() {
             blocks.delta = "Block 3".into();
+            if state.compacted || skip > 0 {
+                blocks
+                    .delta
+                    .push_str("\n[Conversation compacted. Poll history for earlier turns.]");
+            }
             blocks.omitted = 0;
             for (i, (line, pinned)) in lines.iter().enumerate() {
                 if i >= skip || *pinned {
@@ -267,6 +300,19 @@ impl Compiler {
                 break;
             }
         }
+        if (self.measure)(&blocks.prompt()) > self.budget {
+            return Err(Failure::Budget);
+        }
         Ok(blocks)
     }
+}
+
+fn event_line(e: &ctxbus_core::store::ContextEvent) -> String {
+    format!(
+        "\n{} {} {} {}",
+        e.seq,
+        e.origin_peer_id,
+        json!(e.causal_parents),
+        render(&e.payload["data"], e.taint_level)
+    )
 }

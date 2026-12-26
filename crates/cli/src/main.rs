@@ -123,14 +123,18 @@ async fn run(mut o: Options) -> Result<()> {
         )
         .await;
     }
-    let h = if matches!(
+    let h = Home::paths(ws, o.json)?;
+    let _activity = if matches!(
         o.command,
         Command::Update { .. } | Command::Uninstall { .. }
     ) {
-        Home::paths(ws, o.json)?
+        None
     } else {
-        Home::new(ws, o.json)?
+        Some(h.activity(false)?)
     };
+    if matches!(o.command, Command::Start { .. }) {
+        h.check_socket()?;
+    }
     if matches!(
         o.command,
         Command::Console { .. }
@@ -410,7 +414,7 @@ async fn run(mut o: Options) -> Result<()> {
             }
             h.emit(
                 output::changelog,
-                json!({"changes":changes,"pending":db.pending_changelogs(&id.peer,now())?}),
+                json!({"changes":changes,"pending":db.pending_in(&id.peer,&room,now())?}),
             )
         }
         Command::Conflicts {

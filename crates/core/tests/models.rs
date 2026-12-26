@@ -4,6 +4,15 @@ use ctxbus_core::{snapshot::SessionScratchpad, *};
 use serde_json::json;
 #[test]
 fn namespace_and_invalid_slugs() {
+    let ws = WorkspaceId::new("team").unwrap();
+    for (arg, full) in [
+        ("general", "team:shared:general"),
+        ("dm:abc", "team:dm:abc"),
+        ("team:grp:abc", "team:grp:abc"),
+    ] {
+        assert_eq!(RoomId::resolve(&ws, arg).unwrap().canonical(), full);
+    }
+    assert!(RoomId::resolve(&ws, "local:shared:general").is_err());
     assert_eq!(room().canonical(), "local:A:a");
     assert_eq!(room(), "local:A:a".parse().unwrap());
     assert_eq!(room().display_name(), "A:a");

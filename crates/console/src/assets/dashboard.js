@@ -75,7 +75,8 @@ function draw(){
    cell(p.seq);
  }
  rows("lanes",[table]);
- rows("tasks",s.tasks.filter(t=>t.room===r.id).map(t=>node("article","#"+t.seq+"   "+t.from+" → "+(t.peer||r.id)+"   "+t.state)));
+ const summary=s.task_summary;
+ rows("tasks",[node("small",summary.queued+" queued, "+summary.running+" running across channels"+(summary.has_more?". Showing first "+summary.limit+" only":"")),...s.tasks.filter(t=>t.room===r.id).map(t=>node("article","#"+t.seq+"   "+t.from+" → "+(t.peer||r.id)+"   "+t.state))]);
  rows("facts",r.facts.map(f=>{const el=node("article",(f.pinned?"◆ ":"")+f.fact_key+"   v"+f.version+"\n"+JSON.stringify(f.value_json));if(f.pinned)el.className="pin";return el}));
  rows("conflicts",r.facts.filter(f=>f.conflict_set.length).map(f=>{
  const box=node("article",f.fact_key);

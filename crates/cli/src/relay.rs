@@ -23,7 +23,50 @@ trait TerminalDriver {
 }
 
 #[cfg(unix)]
-struct TmuxDriver(String, String);
+struct TmuxDriver(String, String, Option<String>);
+#[cfg(target_os = "linux")]
+fn foreground(pid: &str) -> Option<String> {
+    // pane_pid can remain the shell. tpgid identifies the foreground job.
+    let stat = |id: &str| std::fs::read_to_string(format!("/proc/{id}/stat")).ok();
+    let pane = stat(pid)?;
+    let group = pane
+        .rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(5)?
+        .parse::<u32>()
+        .ok()?;
+    let proc = stat(&group.to_string())?;
+    let start = proc
+        .rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()?;
+    Some(format!("{group}:{start}"))
+}
+#[cfg(target_os = "macos")]
+fn foreground(pid: &str) -> Option<String> {
+    let ps = |field: &str, id: &str| {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-p", id, "-o", field])
+            .output()
+            .ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !text.trim().is_empty()).then(|| text.trim().to_owned())
+    };
+    let group = ps("tpgid=", pid)?.parse::<u32>().ok()?.to_string();
+    Some(format!("{}:{}", group, ps("lstart=", &group)?))
+}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn foreground(_: &str) -> Option<String> {
+    None
+}
+#[cfg(any(unix, test))]
+fn same_start(expected: Option<&str>, current: Option<&str>) -> bool {
+    expected.is_none() || expected == current
+}
 #[cfg(unix)]
 impl TmuxDriver {
     fn validate(pane: &str) -> Result<()> {
@@ -36,7 +79,7 @@ impl TmuxDriver {
     }
     fn new(pane: &str, profile: &str) -> Result<Self> {
         Self::validate(pane)?;
-        let mut driver = Self(pane.into(), String::new());
+        let mut driver = Self(pane.into(), String::new(), None);
         let meta = driver.owner()?;
         let (pid, command) = meta.split_once(':').ok_or("missing tmux owner")?;
         if !pid.parse::<u32>().is_ok_and(|n| n > 0)
@@ -49,6 +92,10 @@ impl TmuxDriver {
             return Err(
                 "unexpected foreground process; reattach to a supported coding CLI pane".into(),
             );
+        }
+        driver.2 = foreground(pid);
+        if driver.2.is_none() {
+            eprintln!("Warning: foreground start time unavailable. Supervise the pane closely.")
         }
         driver.1 = meta;
         Ok(driver)
@@ -78,7 +125,15 @@ impl TmuxDriver {
 #[cfg(unix)]
 impl TerminalDriver for TmuxDriver {
     fn verify_owner(&self) -> Result<()> {
-        if self.owner().as_ref().ok() != Some(&self.1) {
+        if self.owner().as_ref().ok() != Some(&self.1)
+            || !same_start(
+                self.2.as_deref(),
+                self.1
+                    .split_once(':')
+                    .and_then(|(pid, _)| foreground(pid))
+                    .as_deref(),
+            )
+        {
             return Err("relay stopped: pane owner changed or disappeared; inspect the pane and reattach with ctxbus relay".into());
         }
         Ok(())
@@ -307,7 +362,7 @@ impl Source {
                 };
                 Ok(db.room_request(&a, req)?)
             }
-            Self::Remote(s, epoch, _) => Ok(s.room_request(*epoch, req).await?),
+            Self::Remote(s, epoch, _) => Ok(s.session_request(epoch, req).await?),
         }
     }
     async fn batch(&mut self, only: Option<&RoomId>, max_hops: u8) -> Result<Vec<Notification>> {
@@ -643,12 +698,14 @@ mod tests {
     fn changed_owner_blocks_both_injection_steps() {
         use std::cell::Cell;
         struct Fake {
-            owned: Cell<bool>,
+            start: Cell<Option<&'static str>>,
             writes: Cell<u8>,
         }
         impl TerminalDriver for Fake {
             fn verify_owner(&self) -> Result<()> {
-                self.owned.get().then_some(()).ok_or("changed".into())
+                same_start(Some("10"), self.start.get())
+                    .then_some(())
+                    .ok_or("changed".into())
             }
             fn capture_tail(&self) -> Result<String> {
                 Ok(">".into())
@@ -662,16 +719,16 @@ mod tests {
             }
         }
         let d = Fake {
-            owned: Cell::new(true),
+            start: Cell::new(Some("10")),
             writes: Cell::new(0),
         };
         d.verify_owner().unwrap();
-        d.owned.set(false);
+        d.start.set(Some("20"));
         assert!(d.inject(Some("bell")).is_err());
         assert_eq!(d.writes.get(), 0);
-        d.owned.set(true);
+        d.start.set(Some("10"));
         d.inject(Some("bell")).unwrap();
-        d.owned.set(false);
+        d.start.set(None);
         assert!(d.inject(None).is_err());
     }
     fn options(extra: &[&str]) -> Relay {

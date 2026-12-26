@@ -69,7 +69,7 @@ impl Home {
         h
     }
     fn root(&self) -> std::path::PathBuf {
-        self.0.path().join("bus")
+        self.0.path().canonicalize().unwrap().join("bus")
     }
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctxbus"));
@@ -1178,5 +1178,68 @@ fn old_live_hub_prevents_migration_and_reports_version() {
         !h.raw(&["--as-peer", "T2", "console", "rotate", "--operator"])
             .status
             .success()
+    );
+}
+
+#[test]
+fn changelog_only_reads_requested_room_and_its_pending_items() {
+    use ctxbus_core::{store::*, *};
+    let h = Home::new();
+    for name in ["A:a", "B:b", "C:c"] {
+        h.ok(&["register", "--room", name]);
+    }
+    let mut db = Store::open(
+        &h.root().join("local/bus.db"),
+        StoreConfig {
+            workspace: WorkspaceId::default(),
+            now_ms: 1000,
+        },
+    )
+    .unwrap();
+    let authority = |id: &str| CommitAuthority {
+        peer_id: PeerId::new(id).unwrap(),
+        coordinator_epoch: 1,
+        now_ms: 1000,
+    };
+    let root = authority("T0");
+    let a = authority("T1");
+    let b = authority("T2");
+    let c = authority("T3");
+    let room = |s: &str| RoomId::parse(s).unwrap();
+    for (actor, name) in [(&a, "B:b"), (&a, "C:c"), (&b, "C:c")] {
+        db.grant_room_access(
+            &root,
+            &actor.peer_id,
+            &room(name),
+            AccessTier::Member,
+            acl::Capabilities::FULL,
+        )
+        .unwrap();
+    }
+    let fact = |key: &str| FactMutation::new(key, json!(key), Some(0)).unwrap();
+    db.put_fact(&a, fact("history.home")).unwrap();
+    db.put_fact(&b, fact("history.selected")).unwrap();
+    db.publish(
+        &c,
+        fact("pending.home"),
+        TaintLevel::Trusted,
+        &[room("A:a")],
+    )
+    .unwrap();
+    db.publish(
+        &c,
+        fact("pending.selected"),
+        TaintLevel::Trusted,
+        &[room("B:b")],
+    )
+    .unwrap();
+    let out = h
+        .ok(&["--as-peer", "T1", "changelog", "--room", "B:b"])
+        .to_string();
+    assert!(
+        out.contains("history.selected")
+            && out.contains("pending.selected")
+            && !out.contains(".home"),
+        "{out}"
     );
 }

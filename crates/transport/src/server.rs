@@ -9,6 +9,33 @@ use std::{collections::HashMap, sync::Mutex};
 use tokio::net::TcpListener;
 
 use sha2::{Digest, Sha256};
+const HTTPS_LIMIT: usize = 64;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const NONCE_LIMIT: usize = 65536;
+#[derive(Default)]
+struct Nonces {
+    live: std::collections::HashSet<MessageId>,
+    fifo: std::collections::VecDeque<(Instant, MessageId)>,
+}
+impl Nonces {
+    fn accept(&mut self, id: MessageId, now: Instant) -> bool {
+        while self
+            .fifo
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(121))
+        {
+            if let Some((_, old)) = self.fifo.pop_front() {
+                self.live.remove(&old);
+            }
+        }
+        if self.live.len() >= NONCE_LIMIT || !self.live.insert(id) {
+            return false;
+        }
+        self.fifo.push_back((now, id));
+        true
+    }
+}
 struct Live {
     seen: Instant,
     report: Report,
@@ -21,7 +48,7 @@ pub struct Hub {
     db: Mutex<Store>,
     ca: Arc<Authority>,
     operator: PeerId,
-    seen: Mutex<HashMap<MessageId, Instant>>,
+    seen: Mutex<Nonces>,
     live: Mutex<HashMap<PeerId, Live>>,
 }
 #[derive(Clone)]
@@ -107,8 +134,7 @@ impl Hub {
         }
         {
             let mut seen = self.seen.lock().map_err(|_| Failure::Offline)?;
-            seen.retain(|_, t| t.elapsed() <= Duration::from_secs(121));
-            if seen.insert(b.nonce, Instant::now()).is_some() {
+            if !seen.accept(b.nonce, Instant::now()) {
                 return Err(Failure::Auth);
             }
         }
@@ -208,10 +234,12 @@ impl Hub {
                 if !matches!(remote, Remote::Local)
                     || b.peer != self.operator
                     || b.peer.as_str() != "T0"
-                    || expected != epoch
                     || peer.tier != AccessTier::Admin
                 {
                     return Err(Failure::Auth);
+                }
+                if expected != epoch {
+                    return Err(Failure::StaleEpoch);
                 }
                 let rotate = self.dashboard.get().ok_or(Failure::Protocol)?;
                 Ok(Reply::Dashboard(rotate()?))
@@ -221,7 +249,7 @@ impl Hub {
                 request,
             } => {
                 if expected != epoch {
-                    return Err(Failure::Auth);
+                    return Err(Failure::StaleEpoch);
                 }
                 let may_page = pageable(&request);
                 let value = db.room_request(&auth, *request)?;
@@ -233,7 +261,10 @@ impl Hub {
                 offset,
                 digest,
             } => {
-                if expected != epoch || !pageable(&request) || offset == 0 {
+                if expected != epoch {
+                    return Err(Failure::StaleEpoch);
+                }
+                if !pageable(&request) || offset == 0 {
                     return Err(Failure::Auth);
                 }
                 // Recheck signature, ACLs and content taint for every fragment.
@@ -310,7 +341,10 @@ impl Hub {
             }
             Op::Beat(report) => {
                 report.validate()?;
-                if report.epoch != epoch || report.applied_seq > db.head()? {
+                if report.epoch != epoch {
+                    return Err(Failure::StaleEpoch);
+                }
+                if report.applied_seq > db.head()? {
                     return Err(Failure::Auth);
                 }
                 let head = db.head()?;
@@ -341,16 +375,18 @@ impl Hub {
                 epoch: expected,
                 target,
             } => {
-                if !matches!(remote, Remote::Local) || b.peer != self.operator || expected != epoch
-                {
+                if !matches!(remote, Remote::Local) || b.peer != self.operator {
                     return Err(Failure::Auth);
+                }
+                if expected != epoch {
+                    return Err(Failure::StaleEpoch);
                 }
                 let key = db.revoke_peer(&auth, &target)?;
                 self.forget(&target, &key)
             }
             Op::Retire { epoch: expected } => {
                 if expected != epoch {
-                    return Err(Failure::Auth);
+                    return Err(Failure::StaleEpoch);
                 }
                 db.retire_member(&auth)?;
                 self.forget(&b.peer, &b.key)
@@ -361,7 +397,7 @@ impl Hub {
                 message,
             } => {
                 if expected != epoch {
-                    return Err(Failure::Auth);
+                    return Err(Failure::StaleEpoch);
                 }
                 db.confirm_human_turn(&auth, &room, message)?;
                 Ok(Reply::Closed)
@@ -402,7 +438,17 @@ impl Hub {
         Ok(Reply::Closed)
     }
     pub(crate) async fn dispatch(self: Arc<Self>, remote: Remote, data: Vec<u8>) -> Reply {
+        self.dispatch_reserved(remote, data, None).await
+    }
+    async fn dispatch_reserved(
+        self: Arc<Self>,
+        remote: Remote,
+        data: Vec<u8>,
+        permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Reply {
         tokio::task::spawn_blocking(move || {
+            // Keep the reservation through blocking work even on HTTP disconnect.
+            let _reservation = permit;
             match decode(&data).and_then(|r| self.handle(remote, r)) {
                 Ok(reply) => reply,
                 Err(Failure::Store(ctxbus_core::Error::FlowDenied {
@@ -413,6 +459,9 @@ impl Hub {
                     target,
                 },
                 Err(Failure::Store(ctxbus_core::Error::Held)) => Reply::Held,
+                Err(Failure::StaleEpoch | Failure::Store(ctxbus_core::Error::StaleEpoch)) => {
+                    Reply::StaleEpoch
+                }
                 Err(Failure::Auth | Failure::Store(ctxbus_core::Error::Denied)) => Reply::Denied,
                 Err(Failure::Store(
                     ctxbus_core::Error::Conflict | ctxbus_core::Error::StaleVersion,
@@ -423,6 +472,21 @@ impl Hub {
         .await
         .unwrap_or(Reply::Rejected)
     }
+}
+async fn serve_request(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    app: Router,
+) {
+    let svc = hyper_util::service::TowerToHyperService::new(app);
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.keep_alive(false)
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT);
+    let _ = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        http.serve_connection(hyper_util::rt::TokioIo::new(stream), svc),
+    )
+    .await;
 }
 pub struct Listeners {
     pub address: SocketAddr,
@@ -442,15 +506,21 @@ impl Listeners {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls.clone()));
         let backend = hub.clone();
         let https = tokio::spawn(async move {
+            let slots = Arc::new(tokio::sync::Semaphore::new(HTTPS_LIMIT));
             let mut refresh = tokio::time::interval(Duration::from_secs(900));
             loop {
                 let (socket, _) = tokio::select! {
                     res=tcp.accept()=>match res {Ok(pair)=>pair,Err(_)=>break},
                     _=refresh.tick()=>{if let Err(e)=keys.refresh(now()){eprintln!("Hub leaf renewal failed: {e}");}continue;}
                 };
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let acceptor = acceptor.clone();
                 let hub = backend.clone();
                 tokio::spawn(async move {
+                    let permit = Arc::new(permit);
+                    let _connection = permit.clone();
                     let Ok(Ok(stream)) =
                         tokio::time::timeout(Duration::from_secs(5), acceptor.accept(socket)).await
                     else {
@@ -467,7 +537,9 @@ impl Listeners {
                     let app = Router::new().route(
                         "/v2",
                         post(move |data: Bytes| async move {
-                            let reply = hub.dispatch(remote, data.to_vec()).await;
+                            let reply = hub
+                                .dispatch_reserved(remote, data.to_vec(), Some(permit))
+                                .await;
                             match reply {
                                 Reply::Page(page) => {
                                     let frames = page.into_iter().map(|u| {
@@ -481,10 +553,7 @@ impl Listeners {
                             }
                         }),
                     );
-                    let svc = hyper_util::service::TowerToHyperService::new(app);
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                        .await;
+                    serve_request(stream, app).await;
                 });
             }
         });
@@ -576,11 +645,16 @@ pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authori
         axum::serve(listener, app).await?;
         return Ok(());
     }
+    let slots = Arc::new(tokio::sync::Semaphore::new(HTTPS_LIMIT));
     loop {
         let (socket, _) = listener.accept().await?;
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
         let ca = ca.clone();
         let app = app.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let Ok(cfg) = ca.tls() else { return };
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
             let Ok(Ok(stream)) =
@@ -607,8 +681,10 @@ pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authori
             }
             let svc = hyper_util::service::TowerToHyperService::new(app);
             let _ = tokio::time::timeout(
-                Duration::from_millis((until - now()).max(0) as u64),
+                Duration::from_millis((until - now()).max(0) as u64).min(Duration::from_secs(300)),
                 hyper::server::conn::http1::Builder::new()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(HEADER_TIMEOUT)
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), svc),
             )
             .await;
@@ -618,7 +694,7 @@ pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authori
 
 // Keep the legacy shape for small replies. Only replay pure reads. A changed
 // result invalidates the offset instead of splicing different revisions.
-fn pageable(r: &store::RoomRequest) -> bool {
+pub(crate) fn pageable(r: &store::RoomRequest) -> bool {
     use store::RoomRequest::*;
     match r {
         InChannel { request, .. } => pageable(request),
@@ -699,4 +775,51 @@ fn metadata_fragments_bound_frames_and_reject_mixed_revisions() {
         room_frame(large, false, 0, None).unwrap(),
         Reply::TooLarge
     ));
+}
+
+#[test]
+fn nonce_window_rejects_replay_and_overflow_until_expiry() {
+    let mut n = Nonces::default();
+    let start = Instant::now();
+    let first = MessageId::fresh();
+    assert!(n.accept(first, start));
+    for _ in 1..NONCE_LIMIT {
+        assert!(n.accept(MessageId::fresh(), start));
+    }
+    assert!(!n.accept(MessageId::fresh(), start));
+    assert!(!n.accept(first, start + Duration::from_secs(121)));
+    assert!(n.accept(first, start + Duration::from_secs(122)));
+    assert_eq!((n.live.len(), n.fifo.len()), (1, 1));
+}
+#[tokio::test]
+async fn https_admission_is_bounded() {
+    let s = tokio::sync::Semaphore::new(HTTPS_LIMIT);
+    let _all = s.try_acquire_many(64).unwrap();
+    assert!(s.try_acquire().is_err());
+    assert_eq!(HEADER_TIMEOUT.as_secs(), 5);
+    assert_eq!(REQUEST_TIMEOUT.as_secs(), 15);
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_headers_and_stalled_bodies_expire() {
+    use tokio::io::AsyncWriteExt;
+    for (bytes, deadline) in [
+        ("POST /v2 HTTP/1.1\r\nHost: ", HEADER_TIMEOUT),
+        (
+            "POST /v2 HTTP/1.1\r\nHost: local\r\nContent-Length: 9\r\n\r\nx",
+            REQUEST_TIMEOUT,
+        ),
+    ] {
+        let (mut client, server) = tokio::io::duplex(1024);
+        client.write_all(bytes.as_bytes()).await.unwrap();
+        let start = Instant::now();
+        let app = Router::new().route("/v2", post(|_: Bytes| async { "ok" }));
+        tokio::time::timeout(
+            deadline + Duration::from_secs(1),
+            serve_request(server, app),
+        )
+        .await
+        .unwrap();
+        assert!(start.elapsed() >= deadline);
+    }
 }

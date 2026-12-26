@@ -4,6 +4,22 @@ use events::{Draft, append};
 pub(super) fn held(db: &Connection, room: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*',?1) AND meta_value='1')",[format!("hold:{room}")],|r|r.get(0))?)
 }
+const TASK_PAGE: usize = 128;
+// Drive indexed lookups from authorized rooms, skipping terminal history.
+// Apply the join floor before counting or limiting the visible queue.
+const ACTIVE: &str =
+    " FROM room_acl a CROSS JOIN inbox_messages i INDEXED BY idx_inbox_target_state
+ WHERE a.workspace_id=?1 AND a.peer_id=?2 AND a.revoked_at_ms IS NULL
+ AND json_extract(a.capabilities_json,'$.read')
+ AND i.workspace_id=a.workspace_id AND i.target_room_id=a.room_id AND i.created_seq>a.joined_seq
+ AND i.state IN ('queued','running') AND (i.auto_reply_allowed=1 OR i.priority=0)";
+fn counts(db: &Connection, p: &Principal) -> Result<Value> {
+    let (queued,running):(usize,usize)=db.query_row(&format!("SELECT count(*) FILTER(WHERE i.state='queued'),count(*) FILTER(WHERE i.state='running'){ACTIVE}"),
+        params![p.room.workspace().as_str(),p.peer_id.as_str()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    Ok(
+        object!({"queued":queued,"running":running,"total":queued+running,"has_more":queued+running>TASK_PAGE,"limit":TASK_PAGE}),
+    )
+}
 impl Store {
     /// Local operator directory without fetching notebook contents or tainting a session.
     pub fn active_labels(&self, a: &CommitAuthority) -> Result<Vec<(PeerId, Option<String>)>> {
@@ -152,19 +168,12 @@ impl Store {
         }
         drop(rows);
         drop(query);
-        self.finish_read(tx)?;
+        let summary = counts(&tx, &p)?;
         let mut tasks = vec![];
-        let mut q=self.db.prepare("SELECT message_id,target_room_id,target_peer_id,origin_peer_id,state,updated_at_ms,created_seq FROM inbox_messages WHERE state IN ('queued','running') AND (auto_reply_allowed=1 OR priority=0) ORDER BY created_seq")?;
-        let mut rows = q.query([])?;
+        let mut q=tx.prepare(&format!("SELECT i.message_id,i.target_room_id,i.target_peer_id,i.origin_peer_id,i.state,i.updated_at_ms,i.created_seq{ACTIVE} ORDER BY i.created_seq LIMIT {TASK_PAGE}"))?;
+        let mut rows = q.query(params![self.workspace.as_str(), p.peer_id.as_str()])?;
         while let Some(r) = rows.next()? {
             let room: String = r.get(1)?;
-            let target: RoomId = room.parse()?;
-            if channels::kind(&self.db, &target)? != ChannelKind::Topic
-                && (!policy(&self.db, &p, &target).is_ok_and(|acl| acl.capabilities.read)
-                    || r.get::<_, Seq>(6)? <= channels::joined(&self.db, &p.peer_id, &target)?)
-            {
-                continue;
-            }
             let state: String = r.get(4)?;
             let state = if held(&self.db, &room)? {
                 "held"
@@ -175,6 +184,26 @@ impl Store {
             };
             tasks.push(object!({"id":r.get::<_,String>(0)?,"room":room,"peer":r.get::<_,Option<String>>(2)?,"from":r.get::<_,String>(3)?,"state":state,"seq":r.get::<_,u64>(6)?}));
         }
+        drop(rows);
+        drop(q);
+        let mut busy = BTreeMap::new();
+        {
+            let mut query=tx.prepare(&format!("SELECT i.target_peer_id,count(*),min(i.updated_at_ms){ACTIVE}
+                AND i.state='running' AND i.target_peer_id IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||i.target_room_id) AND meta_value='1')
+                GROUP BY i.target_peer_id"))?;
+            let mut rows = query.query(params![self.workspace.as_str(), p.peer_id.as_str()])?;
+            while let Some(row) = rows.next()? {
+                busy.insert(
+                    row.get::<_, String>(0)?,
+                    (
+                        row.get::<_, usize>(1)?,
+                        a.now_ms.saturating_sub(row.get::<_, i64>(2)?) > 120000,
+                    ),
+                );
+            }
+        }
+        self.finish_read(tx)?;
         let mut peers = vec![];
         let mut q=self.db.prepare("SELECT peer_id,room_id,delivery_mode,last_seq,vcpus,cpu_score,ram_total_mb,disk_tier,load_pct,in_flight,ram_avail_mb,last_heartbeat_ms,healthy,device_id,cli_name,terminal_app,device_name,label,room_label FROM peers JOIN rooms USING(workspace_id,room_id) WHERE revoked_at_ms IS NULL ORDER BY last_seq DESC,vcpus DESC,cpu_score DESC,ram_total_mb DESC,disk_tier DESC,peer_id")?;
         let mut rows = q.query([])?;
@@ -182,16 +211,10 @@ impl Store {
             let id: String = r.get(0)?;
             let room: String = r.get(1)?;
             let signal = meta(&self.db, &format!("state:{id}")).unwrap_or_else(|_| "idle".into());
-            let running = tasks
-                .iter()
-                .filter(|v| v["peer"] == id && v["state"] == "running")
-                .count();
+            let (running, stuck) = busy.get(&id).copied().unwrap_or_default();
             let state = if held(&self.db, &room)? {
                 "held"
-            } else if tasks
-                .iter()
-                .any(|v| v["peer"] == id && v["state"] == "stuck")
-            {
+            } else if stuck {
                 "stuck"
             } else if signal == "idle" && running > 0 {
                 "running"
@@ -207,7 +230,7 @@ impl Store {
         }
         let wal = self.wal_stats()?;
         Ok(
-            object!({"workspace":self.workspace,"seq":head,"cursor":cursor,"epoch":a.coordinator_epoch,"mode":meta(&self.db,"node_role")?,"active":meta(&self.db,"active_node_id")?,"global_hold":held(&self.db,"*")?,"rooms":notebooks,"peers":peers,"tasks":tasks,"feed":feed,"changelog":self.pending_changelogs(&p.peer_id,a.now_ms)?,"conflicts":conflicts,"wal_bytes":wal.wal_bytes,"pending_frames":wal.pending_frames,"archive_seq":anchor.seq,"archive_hash":anchor.hash}),
+            object!({"workspace":self.workspace,"seq":head,"cursor":cursor,"epoch":a.coordinator_epoch,"mode":meta(&self.db,"node_role")?,"active":meta(&self.db,"active_node_id")?,"global_hold":held(&self.db,"*")?,"rooms":notebooks,"peers":peers,"task_summary":summary,"tasks":tasks,"feed":feed,"changelog":self.pending_changelogs(&p.peer_id,a.now_ms)?,"conflicts":conflicts,"wal_bytes":wal.wal_bytes,"pending_frames":wal.pending_frames,"archive_seq":anchor.seq,"archive_hash":anchor.hash}),
         )
     }
 }
@@ -274,6 +297,7 @@ impl Store {
         }
         let mut v = object!({"cancellation_requested":work::cancellations(&tx,&p,None)?,"workspace":self.workspace,"peer_id":p.peer_id,"epoch":a.coordinator_epoch,"seq":seq,"held_rooms":held_rooms,"budgets":budgets,"budget_exhausted":exhausted,"conflicts":conflicts,"global_hold":held(&tx,"*")?});
         if operator {
+            v["task_summary"] = counts(&tx, &p)?;
             v["seq"] = object!(counter(&tx, "head_seq")?);
             v["mode"] = object!(meta(&tx, "node_role")?);
             v["archive_seq"] = object!(counter(&tx, "archive_anchor_seq")?);

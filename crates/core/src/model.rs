@@ -69,6 +69,18 @@ impl RoomId {
             context: context.into(),
         })
     }
+    /// Resolve user input without changing the canonical wire parser.
+    pub fn resolve(ws: &WorkspaceId, value: &str) -> Result<Self> {
+        let room = match value.matches(':').count() {
+            0 => Self::new(ws.clone(), "shared", value)?,
+            1 => Self::parse(&format!("{ws}:{value}"))?,
+            _ => Self::parse(value)?,
+        };
+        if room.workspace() != ws {
+            return Err(Error::Denied);
+        }
+        Ok(room)
+    }
     pub fn parse(value: &str) -> Result<Self> {
         match value.split(':').collect::<Vec<_>>().as_slice() {
             [c, k] => Self::new(WorkspaceId::default(), c, k),

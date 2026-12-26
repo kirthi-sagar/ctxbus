@@ -166,7 +166,7 @@ pub enum Command {
     },
     /// Queue a signed handoff, or publish ephemeral telemetry with --auto-lww.
     Send(Send),
-    /// Inspect registered terminals and hardware.
+    /// Inspect the enrolled topic directory. Other topic directories require local operator access.
     Peers {
         #[arg(long)]
         wide: bool,
@@ -175,12 +175,12 @@ pub enum Command {
         #[arg(long)]
         waiting: bool,
     },
-    /// Authorized change summaries and handoffs.
+    /// Authorized changes for a topic, DM or group. Use a slug, scope:context or workspace:scope:context.
     Changelog {
         #[arg(long)]
         room: Option<String>,
     },
-    /// Inspect conflicts or resolve against all observed sibling IDs.
+    /// Inspect or resolve topic, DM or group conflicts against all observed sibling IDs.
     Conflicts {
         #[arg(long)]
         room: Option<String>,
@@ -198,7 +198,7 @@ pub enum Command {
         #[arg(long)]
         room: Option<String>,
     },
-    /// Stream selected peer activity. Use --operator for administrative swimlanes.
+    /// Watch a topic, DM or group. Administrative swimlanes require local --operator access.
     Watch {
         /// Print one sample and exit.
         #[arg(long)]
