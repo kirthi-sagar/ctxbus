@@ -276,27 +276,45 @@ impl ChannelSession {
         target: &RoomId,
         approval: Option<&FlowApproval>,
     ) -> Result<()> {
+        self.guard_delivery(tx, a, target, approval, None)
+    }
+
+    // Pending changelogs recheck the original fact ACL and join floor
+    // for every reader. They never copy it into destination history.
+    pub(super) fn guard_delivery(
+        self,
+        tx: &Transaction<'_>,
+        a: &CommitAuthority,
+        target: &RoomId,
+        approval: Option<&FlowApproval>,
+        protected_source: Option<&RoomId>,
+    ) -> Result<()> {
+        // Every other ACL-scoped room can have a narrower historical audience.
+        // Only outcome reuse can declassify content into a history-sharing topic.
+        let history = kind(tx, target)? == ChannelKind::Topic;
         // Relational division over current readable members. A late source
         // member who cannot see the earlier history is still an outsider.
         let mut q = tx.prepare(
             "SELECT t.source_channel_id FROM session_taint t
           WHERE t.workspace_id=?1 AND t.peer_id=?2 AND t.session_id=?3 AND t.source_channel_id<>?4
-          AND EXISTS (SELECT 1 FROM room_acl d JOIN peers p USING(workspace_id,peer_id)
+          AND ((?5 AND t.source_channel_id<>?6) OR EXISTS (SELECT 1 FROM room_acl d JOIN peers p USING(workspace_id,peer_id)
             WHERE d.workspace_id=t.workspace_id AND d.room_id=?4 AND d.revoked_at_ms IS NULL
               AND p.revoked_at_ms IS NULL AND json_extract(d.capabilities_json,'$.read')
               AND NOT EXISTS (SELECT 1 FROM room_acl s WHERE s.workspace_id=t.workspace_id
                 AND s.room_id=t.source_channel_id AND s.peer_id=d.peer_id AND s.revoked_at_ms IS NULL
-                AND json_extract(s.capabilities_json,'$.read') AND s.joined_seq<t.first_seq))")?;
+                AND json_extract(s.capabilities_json,'$.read') AND s.joined_seq<t.first_seq)))")?;
         let key = self.0.to_string();
         let mut rows = q.query(params![
             target.workspace().as_str(),
             a.peer_id.as_str(),
             key,
-            target.canonical()
+            target.canonical(),
+            history,
+            protected_source.map(RoomId::canonical).unwrap_or_default()
         ])?;
         while let Some(row) = rows.next()? {
             let source: String = row.get(0)?;
-            let Some(approval) = approval.filter(|v| v.target == *target) else {
+            let Some(approval) = approval.filter(|v| !history && v.target == *target) else {
                 return Err(Error::FlowDenied {
                     source_channel: Box::new(source.parse()?),
                     target: Box::new(target.clone()),

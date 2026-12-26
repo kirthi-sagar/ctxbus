@@ -189,19 +189,101 @@ fn replace(stage: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+// Keep a stable lock name across executable renames.
+pub(super) fn install_lock(dest: &Path) -> Result<fs::File> {
+    let path = dest.with_file_name(".ctxbus-install.lock");
+    uninstall::check(&path)?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    f.try_lock()
+        .map_err(|_| "another ctxbus installation change is in progress")?;
+    Ok(f)
+}
+
+#[cfg(any(windows, test))]
+fn sweep(dest: &Path) -> Result<()> {
+    let dir = dest.parent().ok_or("missing installation directory")?;
+    let mut stale = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(".ctxbus-"))
+        else {
+            continue;
+        };
+        let Some((id, suffix)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_value::<MessageId>(json!(id)) else {
+            continue;
+        };
+        if parsed.to_string() != id || parsed.0.get_version_num() != 7 {
+            continue;
+        }
+        if suffix == "recover" {
+            return Err(format!(
+                "interrupted update: restore {} to {} if missing, verify --version, then remove {}",
+                path.with_extension("old").display(),
+                dest.display(),
+                path.display()
+            )
+            .into());
+        }
+        if suffix == "old" && path.symlink_metadata()?.is_file() && uninstall::check(&path).is_ok()
+        {
+            stale.push(path);
+        }
+    }
+    if !dest.is_file() || dest.extension().is_some_and(|s| s == "old") {
+        return Err(format!(
+            "missing installed executable {}; restore a .ctxbus-*.old backup or reinstall",
+            dest.display()
+        )
+        .into());
+    }
+    for old in stale {
+        if let Err(e) = fs::remove_file(&old) {
+            eprintln!("Previous image retained at {} ({e})", old.display());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn replace(stage: &Path, dest: &Path) -> Result<()> {
     let old = dest.with_file_name(format!(".ctxbus-{}.old", MessageId::fresh()));
-    fs::rename(dest, &old)?;
+    let marker = old.with_extension("recover");
+    let mut file = transport::local::private_file(&marker)?;
+    writeln!(
+        file,
+        "If {} is missing, rename {} back to it. Verify --version before deleting this marker.",
+        dest.display(),
+        old.display()
+    )?;
+    file.sync_all()?;
+    drop(file);
+    if let Err(e) = fs::rename(dest, &old) {
+        fs::remove_file(marker)?;
+        return Err(e.into());
+    }
     if let Err(e) = fs::rename(stage, dest) {
         fs::rename(&old, dest).map_err(|r| {
             format!(
-                "replacement failed ({e}), restore {} manually ({r})",
-                old.display()
+                "replacement failed ({e}), restore {} to {} manually ({r})",
+                old.display(),
+                dest.display()
             )
         })?;
+        fs::remove_file(marker)?;
         return Err(e.into());
     }
+    fs::remove_file(marker)?;
     cleanup_old(old)
 }
 #[cfg(windows)]
@@ -224,9 +306,25 @@ pub(super) fn cleanup_old(old: PathBuf) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) fn maintain() -> Result<()> {
+    let dest = std::env::current_exe()?.canonicalize()?;
+    let _guard = install_lock(&dest)?;
+    sweep(&dest)
+}
+
 pub async fn run(h: &Home, check: bool, to: Option<&str>) -> Result<()> {
     let target = platform(std::env::consts::OS, std::env::consts::ARCH)?;
     let dest = std::env::current_exe()?.canonicalize()?;
+    let _guard = if check {
+        None
+    } else {
+        Some(install_lock(&dest)?)
+    };
+    #[cfg(windows)]
+    if !check {
+        sweep(&dest)?;
+    }
     let result = apply(&dest, target, check, to, transport::releases::download).await?;
     report(h, check, result);
     Ok(())
@@ -315,6 +413,28 @@ mod tests {
     use super::*;
     const LINUX: &str = "x86_64-unknown-linux-gnu";
 
+    #[test]
+    fn interrupted_swap_preserves_backup_and_sweep_is_selective() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ctxbus.exe");
+        let old = dir
+            .path()
+            .join(format!(".ctxbus-{}.old", MessageId::fresh()));
+        let other = dir.path().join(".ctxbus-not-backup.old");
+        let marker = old.with_extension("recover");
+        for file in [&old, &other, &marker] {
+            fs::write(file, b"backup").unwrap();
+        }
+        assert!(sweep(&exe).unwrap_err().to_string().contains("restore"));
+        fs::write(&exe, b"new").unwrap();
+        assert!(sweep(&exe).is_err());
+        assert!(old.exists());
+        fs::remove_file(marker).unwrap();
+        sweep(&exe).unwrap();
+        assert!(!old.exists() && other.exists() && exe.exists());
+        let _lock = install_lock(&exe).unwrap();
+        assert!(install_lock(&exe).is_err());
+    }
     #[test]
     fn supported_targets_and_tag_validation() {
         assert_eq!(platform("linux", "x86_64").unwrap(), LINUX);

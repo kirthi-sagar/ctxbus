@@ -1186,3 +1186,19 @@ fn pending_join_survives_a_failed_profile_install() {
     }
     client.ok(&["status"]);
 }
+
+#[test]
+fn purge_preflights_every_workspace_before_removing_integrations() {
+    let c = Client::new();
+    let exe = c.copy_binary();
+    assert!(c.copied(&exe, &["connect", "codex"]).status.success());
+    c.ok(&["--workspace", "second", "init"]);
+    let cfg = c.home().join(".codex/config.toml");
+    let before = fs::read(&cfg).unwrap();
+    let invalid = c.home().join("bus/second/stop.request");
+    fs::create_dir(&invalid).unwrap();
+    let out = c.copied(&exe, &["uninstall", "--purge"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("stop.request"));
+    assert_eq!(fs::read(cfg).unwrap(), before);
+    assert!(exe.exists() && c.home().join("bus/local/T0.key").exists() && invalid.exists());
+}

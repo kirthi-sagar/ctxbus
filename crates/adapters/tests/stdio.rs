@@ -127,6 +127,15 @@ async fn exercise(inline: bool) {
     let hit = &page["entries"][0];
     assert_eq!(hit["confidence"], "supported");
     assert_eq!(hit["seq"], sent["seq"]);
+    let reply = c
+        .tool(
+            "send",
+            json!({"text":"causal answer","reply_to_seq":sent["seq"]}),
+        )
+        .await;
+    let replies = c.tool("poll", json!({"after_seq":sent["seq"]})).await;
+    assert_eq!(replies["entries"][0]["seq"], reply["seq"]);
+    assert_eq!(replies["entries"][0]["hop_count"], 1);
     assert_eq!(hit["origin_peer_id"], "T0");
     assert_eq!(hit["room_id"], "A:a");
     assert!(hit["ts_utc_ms"].is_number());
@@ -142,7 +151,7 @@ async fn exercise(inline: bool) {
     );
     let row=c.tool("publish",json!({"key":"api","value":"ready","expected_version":0,"intent":"tested","diff_ref":"git:b2"})).await;
     assert_eq!(row["version"], 1);
-    let published = c.tool("poll", json!({"after_seq":sent["seq"]})).await;
+    let published = c.tool("poll", json!({"after_seq":reply["seq"]})).await;
     assert_eq!(
         published["entries"][0]["data"]["handoff"],
         json!({"intent":"tested","diff_ref":"git:b2"})

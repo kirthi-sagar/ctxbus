@@ -178,6 +178,8 @@ pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
                 h,
                 id,
                 args::Send {
+                    human: false,
+                    reply_to_seq: None,
                     to,
                     peer: Some(peer.to_string()),
                     msg,

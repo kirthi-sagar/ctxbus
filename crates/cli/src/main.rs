@@ -61,6 +61,9 @@ async fn main() -> std::process::ExitCode {
 }
 async fn run(mut o: Options) -> Result<()> {
     if o.operator {
+        if o.as_peer.is_some() || std::env::var_os("CTXBUS_PEER").is_some_and(|p| p != "T0") {
+            return Err("--operator conflicts with --as-peer or a non-T0 CTXBUS_PEER".into());
+        }
         if !matches!(
             o.command,
             Command::Start { .. } | Command::Watch { .. } | Command::Peers { .. }
@@ -462,7 +465,13 @@ async fn run(mut o: Options) -> Result<()> {
             Ok(())
         }
         Command::Status { state } => service::status(&h, o.as_peer, state).await,
-        Command::Doctor => service::doctor(&h).await,
+        Command::Doctor => {
+            #[cfg(windows)]
+            if let Err(e) = update::maintain() {
+                eprintln!("Windows update maintenance: {e}");
+            }
+            service::doctor(&h).await
+        }
         Command::Demo => demo::run(&h).await,
     }
 }

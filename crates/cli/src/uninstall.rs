@@ -8,7 +8,7 @@ struct Edit {
     new: Option<String>,
 }
 
-fn check(path: &Path) -> Result<()> {
+pub(super) fn check(path: &Path) -> Result<()> {
     for p in path.ancestors() {
         match fs::symlink_metadata(p) {
             Ok(m) => {
@@ -61,11 +61,16 @@ fn workspaces(h: &Home) -> Result<Vec<Home>> {
                 "run.key",
                 "daemon.lock",
                 "launch.lock",
+                "connect.lock",
                 "stop.request",
                 "T0.key",
                 "bus.db",
             ] {
-                check(&dir.join(file))?;
+                let path = dir.join(file);
+                check(&path)?;
+                if path.try_exists()? && !path.is_file() {
+                    return Err(format!("expected regular file {}", path.display()).into());
+                }
             }
             let mut recognized = dir.join("T0.key").is_file() && dir.join("bus.db").is_file();
             if !recognized {
@@ -167,6 +172,11 @@ pub async fn run(h: &Home, dry: bool, purge: bool) -> Result<()> {
         check(&invoked)?;
     }
     check(&exe)?;
+    let _install = if dry {
+        None
+    } else {
+        Some(update::install_lock(&exe)?)
+    };
     let homes = workspaces(h)?;
     let mut edits = Vec::new();
     let mut actions = Vec::new();
@@ -185,8 +195,12 @@ pub async fn run(h: &Home, dry: bool, purge: bool) -> Result<()> {
     }
     for target in ["codex", "claude", "gemini", "opencode"] {
         let (config, skill) = paths(target)?;
-        check(&config)?;
-        check(&skill)?;
+        for path in [&config, &skill] {
+            check(path)?;
+            if path.try_exists()? && !path.is_file() {
+                return Err(format!("expected regular integration file {}", path.display()).into());
+            }
+        }
         if let Some(old) = read(&config)? {
             if let Some(new) = without_server(target, &old)? {
                 actions.push(format!("Remove ctxbus MCP entry from {}", config.display()));
@@ -232,38 +246,66 @@ pub async fn run(h: &Home, dry: bool, purge: bool) -> Result<()> {
     if !dry {
         let mut guards = Vec::new();
         for home in &homes {
-            if home.dir.join("daemon.lock").try_exists()? {
-                daemon::stop_quiet(home).await?;
-                guards.push(home.lock("daemon.lock")?);
-            }
+            guards.push(home.lock("connect.lock")?);
         }
-        for edit in edits {
+        // Revalidate all snapshots under the coordination locks before stopping hubs.
+        for edit in &edits {
             check(&edit.path)?;
             if read(&edit.path)?.as_ref() != Some(&edit.old) {
-                return Err("integration changed during uninstall".into());
-            }
-            if let Some(data) = edit.new {
-                private_write(&edit.path, data.as_bytes())?
-            } else {
-                fs::remove_file(edit.path)?
+                return Err("integration changed during uninstall preflight".into());
             }
         }
-        if purge {
-            // Windows cannot remove a workspace with our daemon.lock still open.
-            drop(guards);
-            for home in homes {
-                check(&home.dir)?;
-                check_tree(&home.dir)?;
-                fs::remove_dir_all(home.dir)?;
+        let mut completed = Vec::new();
+        let mut step = String::new();
+        let result: Result<()> = async {
+            for home in &homes {
+                if home.dir.join("daemon.lock").try_exists()? {
+                    step = format!("stop {}", home.dir.display());
+                    if daemon::stop_quiet(home).await? {
+                        completed.push(step.clone());
+                    }
+                    guards.push(home.lock("daemon.lock")?);
+                }
             }
+            for edit in edits {
+                step = format!("remove integration {}", edit.path.display());
+                check(&edit.path)?;
+                if read(&edit.path)?.as_ref() != Some(&edit.old) {
+                    return Err("integration changed during uninstall".into());
+                }
+                if let Some(data) = edit.new {
+                    private_write(&edit.path, data.as_bytes())?
+                } else {
+                    fs::remove_file(edit.path)?
+                }
+                completed.push(step.clone());
+            }
+            if purge {
+                // Windows cannot remove a workspace with our daemon.lock still open.
+                drop(guards);
+                for home in homes {
+                    step = format!("purge {}", home.dir.display());
+                    check(&home.dir)?;
+                    check_tree(&home.dir)?;
+                    fs::remove_dir_all(home.dir)?;
+                    completed.push(step.clone());
+                }
+            }
+            step = format!("remove executable {}", exe.display());
+            check(&exe)?;
+            #[cfg(unix)]
+            fs::remove_file(exe)?;
+            #[cfg(windows)]
+            {
+                let old = exe.with_file_name(format!(".ctxbus-{}.old", MessageId::fresh()));
+                fs::rename(exe, &old)?;
+                update::cleanup_old(old)?;
+            }
+            Ok(())
         }
-        #[cfg(unix)]
-        fs::remove_file(exe)?;
-        #[cfg(windows)]
-        {
-            let old = exe.with_file_name(format!(".ctxbus-{}.old", MessageId::fresh()));
-            fs::rename(exe, &old)?;
-            update::cleanup_old(old)?;
+        .await;
+        if let Err(e) = result {
+            return Err(format!("uninstall incomplete during {step}: {e}. Completed {} steps: {}. Inspect these paths before retrying.",completed.len(),completed.join(", ")).into());
         }
     }
     if h.json {

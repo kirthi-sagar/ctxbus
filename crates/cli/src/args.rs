@@ -218,6 +218,12 @@ pub enum TokenAction {
 }
 #[derive(Args)]
 pub struct Send {
+    /// Confirm a fresh human turn at the local hub terminal and reset the relay budget.
+    #[arg(long,conflicts_with_all=["auto_lww","reply_to_seq","relation","message_id"])]
+    pub human: bool,
+    /// Sequence of the same-channel message being answered.
+    #[arg(long, conflicts_with = "auto_lww")]
+    pub reply_to_seq: Option<u64>,
     #[arg(long)]
     pub to: String,
     #[arg(long)]

@@ -18,6 +18,12 @@ SecretScrubber redacts recognized patterns. Encoded values and unfamiliar format
 
 UntrustedExternal content remains data. The compiler escapes delimiters and labels external material. A model may still follow malicious text. Enforce authorization outside the model and review external effects. Never grant a tool permission solely because a retrieved document requested it.
 
+## Topic history and relay turns
+
+Topics admit future readers to existing history. For a history write, the server treats every other ACL-scoped source in the session as restricted, even if the current membership sets are equal. A generic flow override cannot authorize that copy. Review and share a specific outcome version for the destination, then reuse the approval. Pending changelogs remain subject to the source ACL and join floor at delivery. Notification metadata alone does not taint a session.
+
+Relay budgets limit wakes, not admission. Reply metadata uses the signed retry key without changing the v2 envelope format. The server verifies the parent room, join sequence and visibility and records the effective hop in the event audit. A local `send --human` confirmation resets only the sender's current committed turn. If another event wins the race, the send remains committed and the CLI warns that the reset failed. Terminal confirmation assumes a trusted local account.
+
 ## Operations
 
 Keep the console on loopback where possible. Protect the printed operator link like a password. Remote use requires TLS and a provisioned client certificate. POST actions require a valid session and CSRF value. Restrict access to terminal logs and browser storage.
@@ -28,7 +34,7 @@ The witness retains recoverable logs and checkpoints. Protect it like a data nod
 
 ## Joining from a coding CLI
 
-Treat the default card as shareable metadata. The optional `card --invite` block contains a single-use token valid for five minutes. On main the token appears only in the human-only step or JSON `human_only_token`. The `invite` command uses hidden stdin. Only the fenced agent prompt is shareable. Treat the entire result as private. Keep it out of saved model conversations, logs and tickets. For enrollment without copying a token into chat, use the hidden setup input. Share only a fresh public card with the next agent. The host checks the invite room in the same SQLite transaction that consumes the token. A joined client keeps its seed and leaf credentials locally. The MCP configuration contains the executable path, home path, workspace and peer ID. The server validates signatures, certificate status, enrollment role, epoch and ACLs before serving room requests. A joined profile has no operator endpoint.
+Treat the default card as shareable metadata. The optional `card --invite` block contains a single-use token valid for five minutes. On main the token appears only in the human-only step or JSON `human_only_token`. `join --token-stdin` uses hidden stdin. Only the fenced agent prompt is shareable. Treat the entire result as private. Keep it out of saved model conversations, logs and tickets. For enrollment without copying a token into chat, use the hidden setup input. Share only a fresh public card with the next agent. The host checks the invite room in the same SQLite transaction that consumes the token. A joined client keeps its seed and leaf credentials locally. The MCP configuration contains the executable path, home path, workspace and peer ID. The server validates signatures, certificate status, enrollment role, epoch and ACLs before serving room requests. A joined profile has no operator endpoint.
 
 Keep the CLI configuration backups private. They may include secrets that other tools already stored in the original file. Moving the executable or changing a connection requires reviewing the pinned MCP entry. For ten minutes after token consumption the enrolled key can recover the original, still-valid public certificate for the same peer, room and device. Keep pending files private and retry with the original token. Recovery never issues another certificate.
 

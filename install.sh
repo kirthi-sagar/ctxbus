@@ -54,8 +54,10 @@ main() {
     tar -xOzf "$tmp/archive" "${file%.tar.gz}/ctxbus" > "$stage"
     [ -s "$stage" ] || fail "Missing executable"
     chmod 755 "$stage"
+    "$stage" --version >/dev/null || fail "Cannot run ctxbus on $os/$arch. Check architecture and Linux glibc (ldd --version), or build from source."
     mv -f "$stage" "$bin/ctxbus"
     stage=''
+    "$bin/ctxbus" --version >/dev/null || fail "Installed binary failed --version. Check mount permissions, architecture and Linux glibc, or build from source."
     printf 'Installed ctxbus %s at %s/ctxbus\n' "$version" "$bin"
     case ":${PATH}:" in
         *:"$bin":*) ;;

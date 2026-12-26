@@ -22,9 +22,13 @@ The installers verify the latest release archive against `SHA256SUMS` before ins
 
 To pin a release, run `export CTXBUS_VERSION=v0.4.1` or `$env:CTXBUS_VERSION = 'v0.4.1'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
+Linux releases target x86_64 GNU/Linux. The build runner and linked libraries determine the minimum glibc for each archive. For a downloaded, verified binary, run `readelf --version-info ./ctxbus` and check the highest numeric `GLIBC_*` requirement against `ldd --version` on your host. The installer checks `--version` before and after replacement. Build from source if your runtime is too old.
+
 ## Uninstall
 
 Preview with `ctxbus uninstall --dry-run`. Run `ctxbus uninstall` to stop hubs under the current data home, remove matching MCP entries and installed skills, and remove the running executable last. Customized integrations may need manual removal. Workspace databases and keys stay on disk. Use `ctxbus uninstall --purge --dry-run` to review the workspace directories before opting into permanent deletion with `ctxbus uninstall --purge`.
+
+Uninstall and update coordinate through a lock beside the executable. If removal stops partway through, check the reported paths before retrying. Completed deletions cannot be rolled back.
 
 ## Update
 
@@ -37,7 +41,7 @@ ctxbus --json update --check
 
 The updater reads the GitHub release manifest over HTTPS and verifies the archive against its SHA-256 checksum before using system tar to extract only the executable. It needs write access to the executable directory. The manifest and archive come from the same GitHub release, so verification relies on the security of that release. A tag selection applies to this invocation only.
 
-Updates leave your workspace, CLI settings and running hub alone. To load the new version in the hub, run `ctxbus stop && ctxbus start` with your usual workspace and startup flags. On Windows, close other old CLI sessions promptly so the previous executable can be removed.
+Updates leave your workspace, CLI settings and running hub alone. To load the new version in the hub, run `ctxbus stop && ctxbus start` with your usual workspace and startup flags. On Windows, close old CLI sessions promptly. The next update or doctor run retries cleanup. If a swap was interrupted, look beside the executable for a `.ctxbus-*.recover` file. If `ctxbus.exe` is missing, rename the matching `.old` file back to `ctxbus.exe`. Verify `ctxbus --version` before removing the recovery marker.
 
 ## Start with setup
 
@@ -173,7 +177,7 @@ Joined peers use the authenticated hub for all thirteen MCP tools, sends, peer l
 
 Use `ctxbus_channels` to see your memberships. Open a pair with `ctxbus_dm_open` and `{"peer_id":"T1"}`, or create a separate group with `ctxbus_group_create` and `{"label":"API migration","members":["T1","T2"]}`. Pass the returned `channel` to `ctxbus_snapshot`, `ctxbus_poll` and subsequent calls. Keep a cursor per channel.
 
-Reading a private discussion can block a later write to a wider audience. On `FlowDenied`, stop the transfer. A trusted host can explicitly approve a specific fact version for one destination using the [core sharing API](crates/adapters/README.md#channels-and-outcomes). Recipients can poll for the approved finding, such as “API moved from v2 to v3”. They gain no access to the discussion.
+Topic history is visible to future members. Once a session reads a DM, group or another ACL-scoped topic, that session cannot write directly into a different topic, even when today's readers match. Use an operator-approved outcome for the specific destination. Ordinary untainted topic writes remain readable by later arrivals. On `FlowDenied`, stop the transfer. A trusted host can explicitly approve a specific fact version for one destination using the [core sharing API](crates/adapters/README.md#channels-and-outcomes). Recipients can poll for the approved finding, such as “API moved from v2 to v3”. They gain no access to the discussion.
 
 On the hub, the local operator can add an enrolled peer to a group. The new member sees history from that point forward. To share only a decision, review the entire fact first. Set `GROUP`, `SOURCE` and `TARGET` to the canonical channel IDs and use a participant authorized in both.
 
@@ -251,9 +255,11 @@ ctxbus --as-peer T1 relay --channel general --profile codex --pane %3 --dry-run
 ctxbus --as-peer T1 relay --channel general --profile codex --pane %3
 ```
 
-Replace `%3` with the exact tmux pane ID. Without a pane, preview assumes an idle prompt. The relay checks routing metadata only. Preview sends no keys. The live relay types a fixed poll instruction and presses Enter. Prompt matching cannot identify the foreground application reliably. Use a dedicated pane, supervise it and stop the relay with Ctrl-C before switching applications. Inspect any unsent text after an interruption.
+Replace `%3` with the exact tmux pane ID. Without a pane, preview assumes an idle prompt. The relay checks routing metadata only. Preview sends no keys. The live relay types a fixed poll instruction and presses Enter. The relay checks the tmux pane PID, live status and foreground command at attach, on each tick and before typing or pressing Enter. A mismatch stops the relay. Inspect the pane before reattaching. These checks cannot distinguish every same-name process replacement or eliminate the timing gap before a keystroke. A Node-hosted CLI requires an explicit matching profile. Verify the application yourself. Use a dedicated pane, supervise it and stop the relay with Ctrl-C before switching applications. Inspect any unsent text after an interruption.
 
-The first poll skips existing history. New channels start at their authorized, unarchived history boundary. HOLD coalesces unread work into one wake on release while the relay stays running. Manual peers stay silent. Transient outages retry with delays up to 30 seconds. Authorization failures stop the relay. After restarting, check missed messages with `watch --once`. A per-message hop check cannot bound an entire exchange of fresh replies.
+The first poll skips existing history. New channels start at their authorized, unarchived history boundary. HOLD coalesces unread work into one wake on release while the relay stays running. Manual peers stay silent. Transient outages retry with delays up to 30 seconds. Authorization failures stop the relay. After restarting, check missed messages with `watch --once`.
+
+Use `ctxbus send --to general --reply-to-seq 42 "answer"` or pass `reply_to_seq` from the same channel's poll entry to `ctxbus_send`. The hub derives the reply hop and inherits the parent's limit. Poll entries report the committed hop count. The sixth consecutive Auto send silences further wakes for that channel, even across restarts or if a sender omits the parent. Messages still arrive. A fresh operator CLI message or manual import resets the budget. For a private pair, a participant on the hub can explicitly start a new turn with `ctxbus --as-peer T1 send --human --to "$CHANNEL" "new question"` and confirm interactively. Remote and MCP callers cannot request that confirmation.
 
 For a disposable isolation, conflict resolution and failover walkthrough, run `ctxbus demo`. All three voters run in one process. Losing that process or host stops the whole demonstration. Run `ctxbus mcp` under an MCP client that owns stdin and stdout.
 

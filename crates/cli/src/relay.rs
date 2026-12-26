@@ -9,22 +9,63 @@ use store::{NOTIFICATION_PAGE, Notification, RoomRequest as R};
 use transport::Identity;
 
 trait TerminalDriver {
+    fn verify_owner(&self) -> Result<()>;
+    fn inject(&self, literal: Option<&str>) -> Result<()> {
+        self.verify_owner()?;
+        match literal {
+            Some(line) => self.send_literal(line),
+            None => self.send_enter(),
+        }
+    }
     fn capture_tail(&self) -> Result<String>;
     fn send_literal(&self, line: &str) -> Result<()>;
     fn send_enter(&self) -> Result<()>;
 }
 
 #[cfg(unix)]
-struct TmuxDriver(String);
+struct TmuxDriver(String, String);
 #[cfg(unix)]
 impl TmuxDriver {
-    fn new(pane: &str) -> Result<Self> {
+    fn validate(pane: &str) -> Result<()> {
         if !pane.strip_prefix('%').is_some_and(|s| {
             !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u32>().is_ok()
         }) {
             return Err("expected an exact tmux pane ID such as %3".into());
         }
-        Ok(Self(pane.into()))
+        Ok(())
+    }
+    fn new(pane: &str, profile: &str) -> Result<Self> {
+        Self::validate(pane)?;
+        let mut driver = Self(pane.into(), String::new());
+        let meta = driver.owner()?;
+        let (pid, command) = meta.split_once(':').ok_or("missing tmux owner")?;
+        if !pid.parse::<u32>().is_ok_and(|n| n > 0)
+            || !(matches!(
+                command,
+                "codex" | "claude" | "gemini" | "opencode" | "muse" | "grok"
+            ) && (profile == "generic" || command == profile)
+                || command == "node" && matches!(profile, "codex" | "claude" | "gemini"))
+        {
+            return Err(
+                "unexpected foreground process; reattach to a supported coding CLI pane".into(),
+            );
+        }
+        driver.1 = meta;
+        Ok(driver)
+    }
+    fn owner(&self) -> Result<String> {
+        let out = self.call(&[
+            "display-message",
+            "-p",
+            "-t",
+            &self.0,
+            "#{pane_dead}:#{pane_pid}:#{pane_current_command}",
+        ])?;
+        Ok(String::from_utf8(out)?
+            .trim_end_matches('\n')
+            .strip_prefix("0:")
+            .ok_or("dead or unknown tmux pane; reattach to a live coding CLI")?
+            .to_owned())
     }
     fn call(&self, args: &[&str]) -> Result<Vec<u8>> {
         let out = std::process::Command::new("tmux").args(args).output()?;
@@ -36,6 +77,12 @@ impl TmuxDriver {
 }
 #[cfg(unix)]
 impl TerminalDriver for TmuxDriver {
+    fn verify_owner(&self) -> Result<()> {
+        if self.owner().as_ref().ok() != Some(&self.1) {
+            return Err("relay stopped: pane owner changed or disappeared; inspect the pane and reattach with ctxbus relay".into());
+        }
+        Ok(())
+    }
     fn capture_tail(&self) -> Result<String> {
         let screen = String::from_utf8(self.call(&["capture-pane", "-p", "-J", "-t", &self.0])?)?;
         let tail = screen.trim_end();
@@ -55,7 +102,7 @@ impl TerminalDriver for TmuxDriver {
 fn driver(o: &Relay) -> Result<Option<Box<dyn TerminalDriver>>> {
     #[cfg(unix)]
     if let Some(pane) = &o.pane {
-        return Ok(Some(Box::new(TmuxDriver::new(pane)?)));
+        return Ok(Some(Box::new(TmuxDriver::new(pane, &o.profile)?)));
     }
     if o.dry_run {
         Ok(None)
@@ -355,7 +402,10 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
         cursors.retain(|r, _| rooms.contains(r));
         let mut rang = false;
         let tail = match &driver {
-            Some(d) => d.capture_tail()?,
+            Some(d) => {
+                d.verify_owner()?;
+                d.capture_tail()?
+            }
             None => idle(&o).to_owned(),
         };
         if previous != tail {
@@ -421,7 +471,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                             break;
                         }
                         let mut injection = Injection { confirmed: false };
-                        d.send_literal(&line)?;
+                        d.inject(Some(&line))?;
                         tokio::time::sleep(Duration::from_millis(75)).await;
                         if !source.ready(room, b, o.max_hops).await? {
                             return Err("relay paused before Enter".into());
@@ -432,7 +482,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                                 "pane changed or literal not confirmed; Enter withheld".into()
                             );
                         }
-                        d.send_enter()?;
+                        d.inject(None)?;
                         injection.confirmed = true;
                     }
                     cursor.pending = None;
@@ -452,6 +502,41 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changed_owner_blocks_both_injection_steps() {
+        use std::cell::Cell;
+        struct Fake {
+            owned: Cell<bool>,
+            writes: Cell<u8>,
+        }
+        impl TerminalDriver for Fake {
+            fn verify_owner(&self) -> Result<()> {
+                self.owned.get().then_some(()).ok_or("changed".into())
+            }
+            fn capture_tail(&self) -> Result<String> {
+                Ok(">".into())
+            }
+            fn send_literal(&self, _: &str) -> Result<()> {
+                self.writes.set(1);
+                Ok(())
+            }
+            fn send_enter(&self) -> Result<()> {
+                panic!("unsafe enter")
+            }
+        }
+        let d = Fake {
+            owned: Cell::new(true),
+            writes: Cell::new(0),
+        };
+        d.verify_owner().unwrap();
+        d.owned.set(false);
+        assert!(d.inject(Some("bell")).is_err());
+        assert_eq!(d.writes.get(), 0);
+        d.owned.set(true);
+        d.inject(Some("bell")).unwrap();
+        d.owned.set(false);
+        assert!(d.inject(None).is_err());
+    }
     fn options(extra: &[&str]) -> Relay {
         let options = Options::parse_from(
             ["ctxbus", "relay", "--dry-run"]
@@ -675,9 +760,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pane_id_is_not_a_command() {
-        assert!(TmuxDriver::new("%12").is_ok());
+        assert!(TmuxDriver::validate("%12").is_ok());
         for bad in ["", "%", "1", "-t", "%1;", "%2\n", "%1 | sh", "%*"] {
-            assert!(TmuxDriver::new(bad).is_err());
+            assert!(TmuxDriver::validate(bad).is_err());
         }
     }
 }

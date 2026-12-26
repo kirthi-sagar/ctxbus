@@ -211,7 +211,10 @@ fn durable_session_blocks_send_publish_and_wire_override_but_allows_audited_tran
     drop(db);
     let mut db = reopen(&d);
     write(&mut db, &a, &ab, "same").unwrap();
-    write(&mut db, &a, &room(), "subset").unwrap();
+    assert!(matches!(
+        write(&mut db, &a, &room(), "subset"),
+        Err(Error::FlowDenied { .. })
+    ));
     assert!(matches!(
         db.set_display(
             &a,
@@ -553,4 +556,109 @@ fn notification_batches_are_bounded_and_resume_after_canonical_room_id() {
         db.room_request(&b, page(None)),
         Err(Error::StaleEpoch)
     ));
+}
+
+#[test]
+fn matching_topic_audience_cannot_expose_private_history_later() {
+    let (_d, mut db, a) = fixture();
+    let b = join(&mut db, &a, "P2", "A:a");
+    write(&mut db, &a, &room(), "public").unwrap();
+    let dm = db.ensure_dm(&a, &b.peer_id).unwrap();
+    write(&mut db, &b, &dm, "secret").unwrap();
+    db.events_after(&a.peer_id, &dm, 0, 10).unwrap();
+    assert!(matches!(
+        write(&mut db, &a, &room(), "derived"),
+        Err(Error::FlowDenied { .. })
+    ));
+    assert!(matches!(
+        db.publish_channel(
+            &a,
+            &room(),
+            fact("derived", "hidden", 0),
+            Some(FlowApproval::new(room(), "generic").unwrap())
+        ),
+        Err(Error::FlowDenied { .. })
+    ));
+    let late = join(&mut db, &a, "P3", "A:a");
+    let history = db.events_after(&late.peer_id, &room(), 0, 10).unwrap();
+    assert_eq!(history.events.len(), 1);
+    assert!(history.events[0].payload.to_string().contains("public"));
+}
+
+#[test]
+fn alternating_auto_relays_stop_even_with_fresh_ids_and_omitted_parents() {
+    let (d, mut db, a) = fixture();
+    let b = join(&mut db, &a, "P2", "A:a");
+    let c = join(&mut db, &a, "P3", "A:a");
+    let notify = || Request::Notifications {
+        only: Some(room()),
+        after: None,
+        max_hops: 6,
+    };
+    let mut parent = submit(&mut db, &a, &message()).unwrap().seq;
+    for i in 1..=6 {
+        let sender = if i % 2 == 1 { &b } else { &c };
+        let wake = db.room_request(sender, notify()).unwrap();
+        assert_eq!(wake[0]["latest"]["seq"], parent);
+        assert_eq!(wake[0]["latest"]["hop_count"], i - 1);
+        let mut reply = message();
+        reply.origin_peer_id = sender.peer_id.clone();
+        reply.access_tier = AccessTier::Member;
+        reply.set_reply_parent(parent).unwrap();
+        parent = submit(&mut db, sender, &reply).unwrap().seq;
+        assert!(submit(&mut db, sender, &reply).unwrap().duplicate);
+    }
+    drop(db);
+    let mut db = reopen(&d);
+    for peer in [&b, &c] {
+        assert!(db.room_request(peer, notify()).unwrap()[0]["latest"].is_null());
+    }
+    let mut extra = message();
+    extra.origin_peer_id = b.peer_id.clone();
+    extra.access_tier = AccessTier::Member;
+    let mut rejected = extra.clone();
+    rejected.set_reply_parent(parent).unwrap();
+    assert!(matches!(
+        submit(&mut db, &b, &rejected),
+        Err(Error::HopLimit)
+    ));
+    submit(&mut db, &b, &extra).unwrap();
+    for peer in [&b, &c] {
+        assert!(db.room_request(peer, notify()).unwrap()[0]["latest"].is_null());
+    }
+    let reset = submit(&mut db, &a, &message()).unwrap().seq;
+    assert_eq!(
+        db.room_request(&b, notify()).unwrap()[0]["latest"]["seq"],
+        reset
+    );
+    db.verify_chain().unwrap();
+}
+
+#[test]
+fn human_turn_rearms_an_exhausted_pair_only_at_the_current_head() {
+    let (_d, mut db, admin) = fixture();
+    let a = join(&mut db, &admin, "P1", "A:a");
+    let b = join(&mut db, &admin, "P2", "A:a");
+    let dm = db.ensure_dm(&a, &b.peer_id).unwrap();
+    let notify = || Request::Notifications {
+        only: Some(dm.clone()),
+        after: None,
+        max_hops: 6,
+    };
+    let mut ids = Vec::new();
+    for _ in 0..7 {
+        let mut e = message();
+        e.origin_peer_id = a.peer_id.clone();
+        e.to_room = dm.clone();
+        e.access_tier = AccessTier::Member;
+        ids.push((e.message_id, submit(&mut db, &a, &e).unwrap().seq));
+    }
+    assert!(db.room_request(&b, notify()).unwrap()[0]["latest"].is_null());
+    assert!(db.confirm_human_turn(&a, &dm, ids[0].0).is_err());
+    assert!(db.confirm_human_turn(&b, &dm, ids[6].0).is_err());
+    db.confirm_human_turn(&a, &dm, ids[6].0).unwrap();
+    assert_eq!(
+        db.room_request(&b, notify()).unwrap()[0]["latest"]["seq"],
+        ids[6].1
+    );
 }

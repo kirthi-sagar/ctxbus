@@ -94,6 +94,16 @@ impl Home {
 #[test]
 fn commands_and_holds() {
     let h = Home::new();
+    let telemetry = [
+        "--as-peer",
+        "T0",
+        "send",
+        "--to",
+        "system:operator",
+        "--auto-lww",
+        "telemetry.ephemeral.load=1",
+    ];
+    h.ok(&telemetry);
     assert_eq!(
         h.ok(&[
             "register",
@@ -157,15 +167,11 @@ fn commands_and_holds() {
             .status
             .success()
     );
-    h.ok(&[
-        "--as-peer",
-        "T0",
-        "send",
-        "--to",
-        "system:operator",
-        "--auto-lww",
-        "telemetry.ephemeral.load=1",
-    ]);
+    let denied = h.raw(&telemetry);
+    assert!(
+        !denied.status.success()
+            && String::from_utf8_lossy(&denied.stderr).contains("flow requires approval")
+    );
     assert_eq!(h.ok(&["doctor"])["healthy"], true);
 }
 #[test]
@@ -615,11 +621,14 @@ impl Drop for Preview {
 }
 impl Preview {
     fn start(h: &Home, extra: &[&str]) -> Self {
+        Self::for_peer(h, "T1", extra)
+    }
+    fn for_peer(h: &Home, peer: &str, extra: &[&str]) -> Self {
         let mut child = h
             .command()
             .args([
                 "--as-peer",
-                "T1",
+                peer,
                 "relay",
                 "--dry-run",
                 "--debounce-ms",
@@ -813,11 +822,28 @@ fn local_peer_watch_and_directory_never_switch_to_operator() {
             "{out:?}"
         );
     }
-    assert!(
-        !h.raw(&["--as-peer", "T2", "watch", "--operator"])
-            .status
-            .success()
-    );
+    for args in [
+        &["--as-peer", "T2", "watch", "--operator"][..],
+        &["--operator", "--as-peer", "T2", "watch"],
+        &["--as-peer", "T2", "start", "--operator"],
+        &["--as-peer", "T2", "peers", "--operator"],
+        &["watch", "--operator"],
+    ] {
+        let mut cmd = h.command();
+        if args.len() == 2 {
+            cmd.env("CTXBUS_PEER", "T2");
+        }
+        let start = Instant::now();
+        let out = bounded_output(cmd.args(args)).unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            start.elapsed() < Duration::from_secs(5)
+                && !out.status.success()
+                && err.contains("--operator")
+                && (err.contains("conflicts") || err.contains("cannot be used")),
+            "{args:?}: {err}"
+        );
+    }
     assert!(
         !h.raw(&["--as-peer", "T2", "start", "--bind", "127.0.0.1:0"])
             .status
@@ -834,4 +860,52 @@ fn local_peer_watch_and_directory_never_switch_to_operator() {
         "hello",
     ]);
     assert!(sent.status.success() && String::from_utf8_lossy(&sent.stdout).contains("ctxbus dm"));
+}
+
+#[test]
+fn two_live_relay_previews_stop_at_the_exchange_budget() {
+    let h = three_threads();
+    let a = Preview::for_peer(&h, "T1", &["--channel", "general"]);
+    let b = Preview::for_peer(&h, "T2", &["--channel", "general"]);
+    let mut seq = h.ok(&[
+        "--as-peer",
+        "T3",
+        "send",
+        "--to",
+        "general",
+        "--peer",
+        "T1",
+        "start",
+    ])["seq"]
+        .to_string();
+    for i in 1..6 {
+        let (receiver, from, to) = if i % 2 == 1 {
+            (&a, "T1", "T2")
+        } else {
+            (&b, "T2", "T1")
+        };
+        let line = receiver.next();
+        assert!(line.contains(&format!("seq={seq} Ring(")), "{line}");
+        seq = h.ok(&[
+            "--as-peer",
+            from,
+            "send",
+            "--to",
+            "general",
+            "--peer",
+            to,
+            "--reply-to-seq",
+            &seq,
+            "reply",
+        ])["seq"]
+            .to_string();
+    }
+    // A brand new request ID without a parent cannot restart automation.
+    h.ok(&["--as-peer", "T2", "send", "--to", "general", "unmarked"]);
+    for preview in [&a, &b] {
+        assert!(matches!(
+            preview.lines.recv_timeout(Duration::from_millis(850)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+    }
 }

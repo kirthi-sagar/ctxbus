@@ -50,10 +50,12 @@ impl Store {
              e.hop_count,e.max_hops
              FROM room_acl a JOIN rooms r USING(workspace_id,room_id)
              LEFT JOIN sync_cursors c USING(workspace_id,room_id,peer_id)
-             LEFT JOIN context_events e ON e.seq=(
+             LEFT JOIN cluster_meta budget ON budget.meta_key='exchange:'||a.room_id
+             LEFT JOIN cluster_meta floor ON floor.meta_key='exchange_floor:'||a.room_id
+             LEFT JOIN context_events e ON CAST(coalesce(budget.meta_value,0) AS INTEGER)<6 AND e.seq=(
                SELECT m.seq FROM context_events m
                WHERE m.workspace_id=a.workspace_id AND m.room_id=a.room_id
-                 AND m.seq>max(a.joined_seq,?3,coalesce(c.applied_seq,0))
+                 AND m.seq>max(a.joined_seq,?3,CAST(coalesce(floor.meta_value,0) AS INTEGER),coalesce(c.applied_seq,0))
                  AND m.visibility_tier>=max(a.access_tier,?4)
                  AND m.event_kind='user_input' AND m.origin_peer_id<>a.peer_id
                  AND m.hop_count<min(m.max_hops,?5)

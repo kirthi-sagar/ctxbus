@@ -164,7 +164,7 @@ pub(super) fn queue(
     for (dest, flags) in targets {
         // Receipt and subscription fan-out cannot bypass a session restriction.
         if let Some(session) = session {
-            session.guard(tx, auth, &dest, None)?;
+            session.guard_delivery(tx, auth, &dest, None, Some(source))?;
         }
         coalesce(tx, auth, old, row, &dest, flags, kind)?;
     }

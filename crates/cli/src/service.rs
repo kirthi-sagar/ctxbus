@@ -289,6 +289,21 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
         let p = db.registered_peer(&id.peer, &id.public())?;
         (p.room, p.tier, p.mode, db.epoch()?)
     };
+    if s.human {
+        use std::io::IsTerminal;
+        if remote.is_some() || !std::io::stdin().is_terminal() {
+            return Err("--human requires an interactive terminal on the hub".into());
+        }
+        eprintln!(
+            "Start a new human turn in {} and reset relay wakes? Type yes to send.",
+            to.canonical()
+        );
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if line.trim() != "yes" {
+            return Err("human turn cancelled".into());
+        }
+    }
     if s.auto_lww {
         if from != to
             || relation.is_some()
@@ -369,6 +384,9 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
         },
         signature: String::new(),
     };
+    if let Some(seq) = s.reply_to_seq {
+        e.set_reply_parent(seq)?;
+    }
     id.sign_envelope(&mut e)?;
     if remote.is_none() && running(h) {
         remote = Some(Transport::default().local(h.socket(), id.clone()))
@@ -387,6 +405,25 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
             sig
         ))?)
     };
+    if s.human {
+        let confirmed = (|| -> Result<()> {
+            h.db()?.confirm_human_turn(
+                &CommitAuthority {
+                    peer_id: id.peer.clone(),
+                    coordinator_epoch: epoch,
+                    now_ms: now(),
+                },
+                &e.to_room,
+                message_id,
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = confirmed {
+            eprintln!(
+                "Sent {message_id}, but relay budget reset failed ({e}). Check the room before sending again."
+            );
+        }
+    }
     receipt["message_id"] = json!(message_id);
     receipt["correlation_id"] = json!(e.correlation_id);
     h.emit(output::send, receipt)

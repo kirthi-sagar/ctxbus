@@ -100,6 +100,123 @@ impl<'a> Draft<'a> {
         }
     }
 }
+// Reserve a namespace in the existing signed retry key. The v2 wire
+// format and canonical serializer remain identical for existing senders.
+const REPLY: &str = "ctxbus.reply:";
+impl Envelope {
+    pub fn set_reply_parent(&mut self, seq: Seq) -> Result<()> {
+        if seq == 0 || self.event_kind != EventKind::UserInput {
+            return Err(Error::Invalid("reply parent"));
+        }
+        self.idempotency_key = format!("{REPLY}{seq}:{}", self.message_id);
+        Ok(())
+    }
+}
+
+fn inherit_reply(
+    tx: &Transaction<'_>,
+    p: &Principal,
+    e: &Envelope,
+    ev: &mut ContextEvent,
+) -> Result<()> {
+    let Some(key) = e.idempotency_key.strip_prefix(REPLY) else {
+        return Ok(());
+    };
+    let (parent, id) = key.split_once(':').ok_or(Error::Invalid("reply parent"))?;
+    let seq = parent
+        .parse::<Seq>()
+        .map_err(|_| Error::Invalid("reply parent"))?;
+    if id != e.message_id.to_string()
+        || e.event_kind != EventKind::UserInput
+        || seq <= channels::joined(tx, &p.peer_id, &e.to_room)?
+    {
+        return Err(Error::Denied);
+    }
+    let access = policy(tx, p, &e.to_room)?;
+    let (id, hops, limit, tier): (String, u16, u16, u8) = tx
+        .query_row(
+            "SELECT event_id,hop_count,max_hops,visibility_tier FROM context_events
+        WHERE workspace_id=?1 AND room_id=?2 AND seq=?3 AND event_kind IN ('user_input','reply')",
+            params![e.workspace_id.as_str(), e.to_room.canonical(), seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or(Error::Denied)?;
+    let tier = AccessTier::try_from(tier)?;
+    if !access.readable(&e.to_room, tier) {
+        return Err(Error::Denied);
+    }
+    ev.visibility_tier = ev.visibility_tier.min(tier);
+    ev.hop_count = ev.hop_count.max(hops + 1);
+    ev.max_hops = ev.max_hops.min(limit);
+    if ev.hop_count > ev.max_hops {
+        return Err(Error::HopLimit);
+    }
+    let parent = EventId(Uuid::parse_str(&id).map_err(|_| Error::Schema)?);
+    if !ev.causal_parents.contains(&parent) {
+        ev.causal_parents.push(parent);
+    }
+    Ok(())
+}
+
+// Charge even unmarked Auto sends. Omitting a parent or restarting the
+// relay must not restart a conversation. Persist the reset boundary too.
+fn exchange(tx: &Transaction<'_>, auth: &CommitAuthority, e: &Envelope, seq: Seq) -> Result<()> {
+    let key = format!("exchange:{}", e.to_room.canonical());
+    let reset = e.delivery_mode == DeliveryMode::Manual
+        || (auth.peer_id.as_str() == "T0"
+            && e.hop_count == 0
+            && e.relation.is_none()
+            && !e.idempotency_key.starts_with(REPLY)
+            && !e.idempotency_key.starts_with("ctxbus.auto:"));
+    if reset {
+        reset_exchange(tx, auth, &e.to_room, seq)?;
+    } else {
+        tx.execute("INSERT INTO cluster_meta VALUES(?1,'1',?2) ON CONFLICT(meta_key) DO UPDATE SET meta_value=min(6,CAST(meta_value AS INTEGER)+1),updated_at_ms=?2",params![key,auth.now_ms])?;
+    }
+    Ok(())
+}
+
+fn reset_exchange(
+    tx: &Transaction<'_>,
+    auth: &CommitAuthority,
+    room: &RoomId,
+    seq: Seq,
+) -> Result<()> {
+    let key = format!("exchange:{}", room.canonical());
+    let exhausted:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key=?1 AND CAST(meta_value AS INTEGER)>=6)",[&key],|r|r.get(0))?;
+    set_meta(tx, &key, 0, auth.now_ms)?;
+    if exhausted {
+        set_meta(
+            tx,
+            &format!("exchange_floor:{}", room.canonical()),
+            seq - 1,
+            auth.now_ms,
+        )?;
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Trusted local terminal confirmation only. No equivalent wire operation.
+    /// Never re-arm an old turn after a newer message has been admitted.
+    pub fn confirm_human_turn(
+        &mut self,
+        auth: &CommitAuthority,
+        room: &RoomId,
+        message: MessageId,
+    ) -> Result<()> {
+        self.write(auth,|tx,p|{
+            if !policy(tx,p,room)?.capabilities.send {return Err(Error::Denied)}
+            let seq:Seq=tx.query_row("SELECT e.seq FROM context_events e JOIN rooms r USING(workspace_id,room_id)
+                WHERE e.room_id=?1 AND e.workspace_id=?2 AND e.message_id=?3 AND e.origin_peer_id=?4
+                AND e.seq=r.head_seq AND e.event_kind='user_input' AND e.hop_count=0 AND e.coordinator_epoch=?5",
+                params![room.canonical(),room.workspace().as_str(),message.to_string(),p.peer_id.as_str(),auth.coordinator_epoch],|r|r.get(0)).optional()?.ok_or(Error::StaleVersion)?;
+            reset_exchange(tx,auth,room,seq)
+        })
+    }
+}
+
 pub(super) fn append(
     tx: &Transaction<'_>,
     auth: &CommitAuthority,
@@ -150,6 +267,12 @@ pub(super) fn append(
         )?;
         ev.causal_parents
             .push(EventId(Uuid::parse_str(&key).map_err(|_| Error::Schema)?));
+    }
+    if let Some(e) = env {
+        inherit_reply(tx, p, e, &mut ev)?;
+        if e.event_kind == EventKind::UserInput {
+            exchange(tx, auth, e, seq)?;
+        }
     }
     ev.payload = object!({"audit":ev.audit(),"data":d.data});
     ev.event_hash = ev.calculate()?;
