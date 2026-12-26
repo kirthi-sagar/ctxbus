@@ -7,7 +7,8 @@ pub(super) fn managed_skill(text: &str) -> bool {
     normalized == SKILL.replace("\r\n", "\n")
         || matches!(
             canonical::digest(normalized).as_str(),
-            "7b1971251715e729ec67eaff66219bd5bf188883b4576363ec6c44d79910f414"
+            "05e82976f81b62e2b38d61baf496b3ac6a6a4a234c576211549cf11efd6f5ce5"
+                | "7b1971251715e729ec67eaff66219bd5bf188883b4576363ec6c44d79910f414"
                 | "978361b7df54a70f8bb4100b563260ee3e1022b7bb4f28b8e071906d1a7e8e83"
                 | "ecaaa4258a270571d0b7b00f167a56f0988d8ebc0d88d7a583594151cc8aa3bd"
         )
@@ -595,4 +596,27 @@ pub async fn setup(h: &Home, display: &display::DisplayArgs, foreground: bool) -
         return show(h, h.address()?, &room);
     }
     daemon::start(h, foreground, true, h.loopback(8787), addr, Some(room)).await
+}
+
+#[test]
+fn managed_skill_accepts_stock_lf_and_crlf_only() {
+    let v041 = include_str!("../tests/fixtures/skill-0.4.1.md").replace("\r\n", "\n");
+    // The thread registration paragraph first appeared in 0.4.1.
+    let mut v040 = v041.replace("0.4.1", "0.4.0");
+    let start = v040.find("Only when the human").unwrap();
+    let end = v040.find("Use the enrolled Auto terminal").unwrap();
+    v040.replace_range(start..end, "");
+    let current = SKILL.replace("\r\n", "\n");
+    for stock in [
+        v040,
+        v041.clone(),
+        v041.replace("0.4.1", "0.5.0"),
+        current.replace("0.6.1", "0.6.0"),
+        current,
+    ] {
+        for text in [stock.replace('\n', "\r\n"), stock] {
+            assert!(managed_skill(&text));
+            assert!(!managed_skill(&format!("{text}edited")));
+        }
+    }
 }

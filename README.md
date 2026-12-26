@@ -20,7 +20,7 @@ $f = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).ps1"; try { Invo
 
 The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
 
-To pin a release, run `export CTXBUS_VERSION=v0.6.0` or `$env:CTXBUS_VERSION = 'v0.6.0'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
+To pin a release, run `export CTXBUS_VERSION=v0.6.1` or `$env:CTXBUS_VERSION = 'v0.6.1'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
 Linux releases target x86_64 GNU/Linux. The build runner and linked libraries determine the minimum glibc for each archive. For a downloaded, verified binary, run `readelf --version-info ./ctxbus` and check the highest numeric `GLIBC_*` requirement against `ldd --version` on your host. The installer checks `--version` before and after replacement. Build from source if your runtime is too old.
 
@@ -37,7 +37,7 @@ Uninstall and update coordinate through a lock beside the executable. If removal
 ```sh
 ctxbus update --check       # Check the latest release without installing
 ctxbus update               # Install a newer release
-ctxbus update --to v0.6.0   # Select an exact tag, including a rollback
+ctxbus update --to v0.6.1   # Select an exact tag, including a rollback
 ctxbus --json update --check
 ```
 
@@ -182,9 +182,9 @@ ctxbus watch --once
 ctxbus send --to shared:general --intent review "Please review the changes"
 ```
 
-**Before upgrading to v0.6.0, stop the hub and back up the entire workspace. Migration 0005 adds the work lease table and indexes and is forward-only. Older binaries cannot reopen an upgraded database. Restore the backup to roll back.** Update both the hub and every client before using work claims or paginated recovery.
+**Before upgrading to v0.6.1, stop the hub and back up the entire workspace. Migration 0005 adds the work lease table and indexes and is forward-only. Older binaries cannot reopen an upgraded database. Restore the backup to roll back.** Update both the hub and every client before using work claims or paginated recovery.
 
-**Upgrading from v0.4.1 or earlier? Back up the workspace before opening it with v0.6.0. Migration 0004 is forward-only.** Upgrade the hub first. Updated clients send stable mutation IDs for group creation, fact publication and conflict resolution. Managed remote profiles keep a pending ID on disk for each of these operations. If the result is uncertain, retry with the same peer and identical arguments, including member order, channel and version. The hub checks access again and can return the original receipt. Changing the arguments starts a different operation. Inspect current state before doing that.
+**Upgrading from v0.4.1 or earlier? Back up the workspace before opening it with v0.6.1. Migration 0004 is forward-only.** Upgrade the hub first. Updated clients send stable mutation IDs for group creation, fact publication and conflict resolution. Managed remote profiles keep a pending ID on disk for each of these operations. If the result is uncertain, retry with the same peer and identical arguments, including member order, channel and version. The hub checks access again and can return the original receipt. Changing the arguments starts a different operation. Inspect current state before doing that.
 
 Joined clients renew 24-hour certificates with eight hours left during use. Keep a client such as `ctxbus mcp` or `ctxbus watch` active for idle renewal. The running hub refreshes both listeners automatically. `ctxbus doctor` reports leaf lifetimes. A temporary renewal outage produces a warning while the leaf is valid. After expiry, ask the operator for a fresh invite, re-enroll with `ctxbus join <addr> --token-stdin` and retire the old identity.
 
@@ -274,7 +274,7 @@ Use a distinct registration and CTXBUS_PEER in each terminal. The default identi
 
 A successful send records admission. The bus does not run an arbitrary command from a message. The receiving CLI polls and publishes findings. Holds block ordinary claims and new outbound dispatches while retaining history and control access. They do not undo running effects. In the operator TUI, Tab selects the room, w filters waiting terminals, h toggles room hold, H toggles global hold, n cycles conflict versions, Enter keeps the selected sibling, and q exits. Stuck means a running task has had no update for two minutes or a terminal explicitly reported that state. Hardware rows are sorted by sequence, cores, CPU score, RAM and disk. Registration alone does not establish a fresh heartbeat.
 
-### Assigning executable work in v0.6.0
+### Assigning executable work in v0.6.1
 
 A normal broadcast stays a message. The sender can explicitly mark an accepted Auto message as work. Use its returned sequence, for example 42. Add `--channel <room>` to each work command for a DM or group.
 
@@ -305,7 +305,7 @@ Large events and facts have explicit `oversized` markers. Continue paging to ins
 
 ### Experimental tmux relay
 
-Use v0.6.0 on both the hub and client for relay notifications. Preview with an Auto identity on any OS. Live keyboard input requires tmux on Unix (Linux or macOS). Windows supports preview only.
+Use v0.6.1 on both the hub and client for relay notifications. Preview with an Auto identity on any OS. Live keyboard input requires tmux on Unix (Linux or macOS). Windows supports preview only.
 
 ```sh
 ctxbus --as-peer T1 relay --dry-run
@@ -347,7 +347,7 @@ For v0.4.0, the workspace passed **263 tests** on instabox-gfg (4 AMD EPYC vCPUs
 
 - Embedded voters share a process. Cross-host Raft RPC is absent. Replicating sparse database images increases disk and memory use with history size.
 - Virtual disks can report Unknown. Override the tier only with reliable storage information.
-- The v0.6.0 relay is opt-in and experimental. Without a supported tmux pane, use `ctxbus watch --once` or `ctxbus_poll` to check for messages.
+- The v0.6.1 relay is opt-in and experimental. Without a supported tmux pane, use `ctxbus watch --once` or `ctxbus_poll` to check for messages.
 - On the local VM, timestamp counter skew can trip OpenRaft debug assertions. Pin affected tests to one CPU with `taskset -c 0`.
 
 ## LAN and recovery
