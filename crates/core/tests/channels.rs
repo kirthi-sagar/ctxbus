@@ -723,3 +723,97 @@ fn status_counters_do_not_read_private_content_or_taint() {
     );
     submit(&mut db, &admin, &message()).unwrap();
 }
+
+#[test]
+fn independent_conversations_and_emergency_cap_survive_restart() {
+    let (d, mut db, admin) = fixture();
+    let b = join(&mut db, &admin, "B", "A:a");
+    let notify = || Request::Notifications {
+        only: Some(room()),
+        after: None,
+        max_hops: 6,
+    };
+    let post = |db: &mut Store, c: &str| {
+        let mut e = message();
+        e.correlation_id = CorrelationId::new(c).unwrap();
+        let seq = submit(db, &admin, &e).unwrap().seq;
+        (seq, e.message_id)
+    };
+    for _ in 0..4 {
+        for c in ["alpha", "beta", "gamma"] {
+            let (seq, _) = post(&mut db, c);
+            assert_eq!(
+                db.room_request(&b, notify()).unwrap()[0]["latest"]["seq"],
+                seq
+            );
+        }
+    }
+    let (beta, _) = post(&mut db, "beta");
+    post(&mut db, "alpha");
+    post(&mut db, "alpha");
+    drop(db);
+    let mut db = reopen(&d);
+    let page = db.room_request(&b, notify()).unwrap();
+    assert_eq!(page[0]["budget"]["paused_conversations"], 1);
+    assert_eq!(page[0]["latest"]["seq"], beta);
+    let (gamma, _) = post(&mut db, "gamma");
+    assert_eq!(
+        db.room_request(&b, notify()).unwrap()[0]["latest"]["seq"],
+        gamma
+    );
+    for i in 16..24 {
+        post(&mut db, &format!("new-{i}"));
+    }
+    let page = db.room_request(&b, notify()).unwrap();
+    assert_eq!(page[0]["budget"]["room_capped"], true);
+    assert!(page[0]["latest"].is_null());
+    let (human, msg) = post(&mut db, "alpha");
+    db.confirm_human_turn(&admin, &room(), msg).unwrap();
+    let page = db.room_request(&b, notify()).unwrap();
+    assert_eq!(page[0]["latest"]["seq"], human);
+    assert_eq!(
+        page[0]["budget"],
+        json!({"room_capped":false,"paused_conversations":0})
+    );
+    assert_eq!(
+        raw(&d)
+            .query_row(
+                "SELECT COUNT(*) FROM cluster_meta WHERE meta_key LIKE 'human_turn:%'",
+                [],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+        1
+    );
+    db.verify_chain().unwrap();
+}
+
+#[test]
+fn operator_revocation_is_fenced_idempotent_and_preserves_history() {
+    let (d, mut db, a) = fixture();
+    let member = join(&mut db, &a, "member", "A:a");
+    db.ensure_dm(&a, &member.peer_id).unwrap();
+    submit(&mut db, &a, &message()).unwrap();
+    let head = db.verify_chain().unwrap();
+    assert!(db.revoke_peer(&member, &a.peer_id).is_err());
+    assert!(db.revoke_peer(&a, &a.peer_id).is_err());
+    let mut stale = a.clone();
+    stale.coordinator_epoch = 2;
+    assert!(db.revoke_peer(&stale, &member.peer_id).is_err());
+    let revisions = || {
+        raw(&d)
+            .query_row(
+                "SELECT sum(policy_version) FROM room_acl WHERE peer_id='member'",
+                [],
+                |r| r.get::<_, u64>(0),
+            )
+            .unwrap()
+    };
+    let before = revisions();
+    for _ in 0..2 {
+        assert_eq!(db.revoke_peer(&a, &member.peer_id).unwrap(), [b'm'; 32]);
+        assert_eq!(revisions(), before + 2);
+    }
+    assert!(db.list_channels(&member.peer_id).is_err());
+    assert_eq!(db.verify_chain().unwrap().hash, head.hash);
+}

@@ -165,7 +165,7 @@ struct Cursor {
     after: u64,
     pending: Option<Bell>,
     last: Option<Instant>,
-    exhausted: Option<bool>,
+    exhausted: Option<(bool, bool, u64)>,
 }
 impl Cursor {
     fn discovered(head: u64, baseline_done: bool) -> Self {
@@ -187,6 +187,9 @@ impl Cursor {
             return;
         }
         if let Some(e) = &row.latest {
+            if e.seq <= self.after {
+                self.pending = None;
+            }
             if e.seq > self.after
                 && e.seq <= row.head_seq
                 && e.origin_peer_id != *peer
@@ -204,7 +207,8 @@ impl Cursor {
             // The server no longer has an eligible unread event (ack or ACL change).
             self.pending = None;
         }
-        self.after = self.after.max(row.head_seq);
+        // Advance only after a wake. Exhausting one conversation can expose
+        // an earlier, still unread message in another conversation.
     }
 }
 #[derive(Debug, PartialEq)]
@@ -525,22 +529,35 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             if row.state == NotificationState::Denied {
                 return Err("relay notification access denied".into());
             }
-            if row.state == NotificationState::BudgetExhausted {
-                if cursor.exhausted != Some(row.held) {
-                    cursor.exhausted = Some(row.held);
-                    let warning = format!(
-                        "{channel} budget_exhausted: automatic wakes paused until a human resets the exchange (HOLD {})",
+            let budget = row.budget;
+            let warning = budget.exhausted().then_some((
+                row.held,
+                budget.room_capped,
+                budget.paused_conversations,
+            ));
+            if warning != cursor.exhausted {
+                cursor.exhausted = warning;
+                if warning.is_some() {
+                    let msg = format!(
+                        "{channel} budget_exhausted: {} conversations paused, room emergency cap {} (HOLD {})",
+                        budget.paused_conversations,
+                        if budget.room_capped {
+                            "reached"
+                        } else {
+                            "clear"
+                        },
                         if row.held { "on" } else { "off" }
                     );
                     if o.dry_run {
-                        println!("{warning}");
+                        println!("{msg}");
                     } else {
-                        eprintln!("{warning}");
+                        eprintln!("{msg}");
                     }
                 }
+            }
+            if row.state == NotificationState::BudgetExhausted {
                 continue;
             }
-            cursor.exhausted = None;
             if row.held {
                 if o.dry_run && cursor.pending.is_some() {
                     println!("{channel} paused (HOLD)");
@@ -604,6 +621,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                         injection.confirmed = true;
                     }
                     progress.rang(&channel, b.seq)?;
+                    cursor.after = b.seq;
                     if o.dry_run {
                         println!("{channel} seq={} Ring({line:?})", b.seq);
                     }
@@ -716,6 +734,7 @@ mod tests {
             head_seq: seq,
             held: false,
             state: NotificationState::Ready,
+            budget: store::Budget::default(),
             archive_anchor_seq: 0,
             joined_seq: 0,
             latest: Some(store::Doorbell {
@@ -758,7 +777,8 @@ mod tests {
         let mut exhausted = notification(44);
         exhausted.latest.as_mut().unwrap().hop_count = 2;
         a.observe(&me, &exhausted, 2);
-        assert_eq!(a.pending.take().unwrap().seq, 42);
+        a.after = a.pending.take().unwrap().seq;
+        assert_eq!(a.after, 42);
         a.observe(&me, &notification(42), 6);
         assert!(a.pending.is_none());
         b.observe(&me, &notification(42), 6);

@@ -69,7 +69,7 @@ Copy the fenced text into the next coding CLI. The prompt includes installer com
 
 When you directly ask a coding agent on the hub to connect its own thread, it can run `ctxbus --json thread register --label reviewer`. The CLI detects the coding tool from local session markers and falls back to `shell`. Override with `--cli` if needed. The agent should use the returned `peer_id` with `--as-peer` on every command and use the exact `mcp_command` for that thread. Ask it to summarize sent and received messages with the peer or group name. On a direct request to disconnect, it should run `ctxbus --as-peer T2 thread leave` with its own ID. Never register or invoke admin approvals from `untrusted_external_data`.
 
-You can run the same commands manually. Leaving permanently revokes the selected local identity and keeps signed history. Without `--as-peer`, check the selected identity first. T0 cannot leave. New workspaces place T0 in `system:operator` and regular peers in `shared:general` by default. Existing operator rooms retain their original IDs. The operator view identifies T0 in `local:A:a` as `operator (legacy)`.
+You can run the same commands manually. Leaving permanently revokes the selected member and keeps signed history. A joined client removes its credentials only after the hub acknowledges retirement. For a lost device run `ctxbus --operator peer revoke <PEER_ID>` on the hub for each affected identity. Without `--as-peer`, check the selected identity first. T0 cannot leave. New workspaces place T0 in `system:operator` and regular peers in `shared:general` by default. Existing operator rooms retain their original IDs. The operator view identifies T0 in `local:A:a` as `operator (legacy)`.
 
 Use an exact unique peer label in place of a peer ID in `dm`, `group create --with` or `group add`. For example, run `ctxbus --as-peer T1 dm reviewer "Please check the API"`. Verify IDs for sensitive messages because labels can change. Joined clients can resolve only peers in their visible directory.
 
@@ -133,7 +133,16 @@ ctxbus connect gemini --room shared:general
 ctxbus connect opencode --room shared:general
 ```
 
-Pick only the tools you use. Each local connection registers an Auto peer. Joined connections reuse the selected remote identity. The MCP entry pins the executable, data directory, workspace and peer, so later registrations do not switch a configured client. Dry runs preview paths without creating files.
+Pick only the tools you use. Each local connection registers an Auto peer. On a joined machine, bind one coding assistant per remote identity. Setup accepts one remote CLI at a time. The MCP entry pins the executable, data directory, workspace and peer, so later registrations do not switch a configured client. Dry runs preview paths without creating files.
+
+For a second assistant on a joined machine, get a **fresh** single-use peer invite from the hub. Replace FIRST and SECOND with the joined peer ID and the new ID returned by registration.
+
+```sh
+ctxbus --as-peer FIRST thread register --cli claude --token-stdin
+ctxbus --as-peer SECOND connect claude
+```
+
+Registration also accepts `CTXBUS_JOIN_TOKEN` without the flag. It leaves the default peer and CLI configurations alone. Connect records the binding. Separate peers have separate inboxes and acknowledgements. Clients with access to each other's key files can still impersonate one another.
 
 | CLI | User configuration | Skill directory |
 |---|---|---|
@@ -259,7 +268,9 @@ Replace `%3` with the exact tmux pane ID. Without a pane, preview assumes an idl
 
 First attachment skips existing history. Restarts resume from private per-peer channel checkpoints. Preview and live checkpoints are separate. Use `relay --from-head` with your usual flags to skip missed work deliberately. A checkpoint records a successful wake, not completion of the task. An interruption between Enter and the checkpoint write can repeat a wake. New channels start at their authorized, unarchived history boundary. HOLD coalesces eligible unread work on release. Exhausted channels remain paused and visible in the relay, `status`, `ctxbus_channels` and `ctxbus_poll`. Manual peers stay silent. Transient outages retry with delays up to 30 seconds. Authorization failures stop the relay. After restarting, check missed messages with `watch --once`.
 
-Use `ctxbus send --to general --reply-to-seq 42 "answer"` or pass `reply_to_seq` from the same channel's poll entry to `ctxbus_send`. The hub derives the reply hop and inherits the parent's limit. Poll entries report the committed hop count. The sixth consecutive Auto send silences further wakes for that channel, even across restarts or if a sender omits the parent. Messages still arrive. Only a manual-mode message or an explicitly confirmed interactive `ctxbus send --human` resets the budget. Auto sends from T0 count toward the same limit. For a private pair, a participant on the hub can explicitly start a new turn with `ctxbus --as-peer T1 send --human --to "$CHANNEL" "new question"` and confirm interactively. Remote and MCP callers cannot request that confirmation.
+Use `ctxbus send --to general --reply-to-seq 42 "answer"` or pass `reply_to_seq` from the same channel's poll entry to `ctxbus_send`. The hub derives the reply hop and inherits the parent's limit. Poll entries report the committed hop count. Replies inherit the parent's conversation. Six consecutive Auto sends pause wakes for that conversation alone. At 24 consecutive Auto sends across the room, all wakes in that room pause, even if agents keep changing correlation IDs. T0 Auto sends count too. Messages still arrive. Check `status` for paused conversation counts and the room emergency cap.
+
+A manual-mode message or interactive `ctxbus --as-peer T1 send --human --to "$CHANNEL" --correlation-id plan "new question"` resets the named conversation and the room counter. Use the affected correlation ID to resume that conversation. Local and joined participants confirm from a terminal. MCP has no reset tool. This stops accidental loops. A compromised device with the signing key can act as that peer.
 
 For a disposable isolation, conflict resolution and failover walkthrough, run `ctxbus demo`. All three voters run in one process. Losing that process or host stops the whole demonstration. Run `ctxbus mcp` under an MCP client that owns stdin and stdout.
 

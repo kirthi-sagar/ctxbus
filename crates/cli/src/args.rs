@@ -16,7 +16,7 @@ pub struct Options {
     /// Signing terminal (defaults to CTXBUS_PEER or last registration).
     #[arg(long, global = true)]
     pub as_peer: Option<String>,
-    /// Explicit T0 authority for start, watch, peers, status, hold, token and promote.
+    /// Explicit T0 authority for start, watch, peers, status, hold, token, peer revoke and promote.
     #[arg(long, global = true, conflicts_with = "as_peer")]
     pub operator: bool,
     #[command(subcommand)]
@@ -36,7 +36,10 @@ pub enum Command {
     /// Approve or reuse an individual finding on this host.
     #[command(subcommand)]
     Outcome(Outcome),
-    /// Register or retire a local coding CLI thread.
+    /// Revoke a peer on this hub (requires explicit T0).
+    #[command(subcommand)]
+    Peer(Peer),
+    /// Register or retire a local or joined coding CLI thread.
     #[command(subcommand)]
     Thread(Thread),
     /// Check for or install a verified GitHub release.
@@ -218,7 +221,7 @@ pub enum TokenAction {
 }
 #[derive(Args)]
 pub struct Send {
-    /// Confirm a fresh human turn at the local hub terminal and reset the relay budget.
+    /// Interactively confirm a human turn. Use --correlation-id to reset a particular conversation.
     #[arg(long,conflicts_with_all=["auto_lww","reply_to_seq","relation","message_id"])]
     pub human: bool,
     /// Sequence of the same-channel message being answered.
@@ -273,8 +276,13 @@ pub enum Outcome {
     },
 }
 #[derive(Subcommand)]
+pub enum Peer {
+    /// Revoke the peer, its memberships and all of its leaf certificates.
+    Revoke { peer_id: String },
+}
+#[derive(Subcommand)]
 pub enum Thread {
-    /// Retire the selected local identity permanently.
+    /// Retire the selected identity permanently.
     Leave,
     /// Create a separate identity without changing defaults or CLI settings.
     Register {
@@ -282,8 +290,12 @@ pub enum Thread {
         cli: Option<String>,
         #[command(flatten)]
         display: crate::display::DisplayArgs,
-        #[arg(long, default_value = "shared:general")]
-        room: String,
+        /// Defaults to the joined room remotely, shared:general locally.
+        #[arg(long)]
+        room: Option<String>,
+        /// Read a fresh single-use enrollment credential for a remote thread.
+        #[arg(long)]
+        token_stdin: bool,
     },
 }
 

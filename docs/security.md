@@ -22,7 +22,9 @@ UntrustedExternal content remains data. The compiler escapes delimiters and labe
 
 Topics admit future readers to existing history. For a history write, the server treats every other ACL-scoped source in the session as restricted, even if the current membership sets are equal. A generic flow override cannot authorize that copy. Review and share a specific outcome version for the destination, then reuse the approval. Pending changelogs remain subject to the source ACL and join floor at delivery. Notification metadata alone does not taint a session.
 
-Relay budgets limit wakes, not admission. Reply metadata uses the signed retry key without changing the v2 envelope format. The server verifies the parent room, join sequence and visibility and records the effective hop in the event audit. A local `send --human` confirmation resets only the sender's current committed turn. If another event wins the race, the send remains committed and the CLI warns that the reset failed. Terminal confirmation assumes a trusted local account.
+Relay budgets limit wakes, not admission. Reply metadata uses the signed retry key without changing the v2 envelope format. The server verifies the parent room, join sequence and visibility and records the effective hop in the event audit. Six Auto sends pause one room and correlation pair. A separate cap of 24 pauses the whole room. Replies inherit the committed parent correlation. Manual messages and confirmed human turns reset the room counter and only their own correlation. The hub records the sequence, room, correlation, sender and epoch in audit metadata.
+
+Local and remote `send --human` require interactive confirmation. The signed remote operation checks membership, send permission, origin, epoch and the current room head for a zero-hop user input. MCP cannot request it. These checks guard against accidental automation loops. A compromised host holding the peer key can sign a confirmation without a human. If another event wins the race, the send remains committed and the CLI warns that the reset failed. Terminal confirmation assumes a trusted local account.
 
 ## Operations
 
@@ -45,3 +47,10 @@ The hub and active clients check 24-hour leaves before use and every 15 minutes.
 The short hostname (`device_name`, corresponding to `host.name`) may reveal a personal name or asset tag. Pass `--no-device-name` at enrollment to omit it or `--device` to supply a public alias. Terminal detection (`terminal_app`, custom `cli.terminal.program`) maps known program names and session indicators to fixed names. It does not collect usernames, paths or raw session variables. Use `--terminal` to override detection.
 
 Room peers, MCP clients, operators and anyone receiving a card may see these hints. Wide listings also expose device IDs. Treat labels as untrusted text, including labels that look like peer IDs or instructions. The CLI can resolve a unique label to a recipient ID for DMs and groups. Verify the ID before sharing sensitive material. Labels never select the signing identity, grant access, or establish epoch authority. An enrolled peer may supply an initial room label. Local operator registration can replace one. Display fields are trimmed, stripped of controls, scrubbed for recognized secrets and limited to 64 characters. Avoid sensitive values. Previously shared cards, backups and replicated database images may retain earlier metadata.
+
+
+## Remote identity lifecycle
+
+Use one single-use peer invite per assistant. Run `thread register --token-stdin` against a joined identity for an additional peer. Separate bindings protect attribution and acknowledgement state. Use separate OS accounts when clients must be unable to read each other's keys.
+
+Disconnect with `ctxbus --as-peer ID thread leave`. Remote members retain local credentials until acknowledgement. If a device is lost or retirement is uncertain, run `ctxbus --operator peer revoke <PEER_ID>` on the hub for each affected ID. The hub revokes membership and ACLs before removing live state and invalidating certificates for that public key. Repeat the command if certificate cleanup was interrupted. Signed history remains. Remove stale MCP configuration separately.

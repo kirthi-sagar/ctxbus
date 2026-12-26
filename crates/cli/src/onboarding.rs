@@ -169,9 +169,19 @@ pub async fn connect(
     if previous.as_deref().is_some_and(|s| !managed_skill(s)) {
         return Err("existing ctxbus skill differs, refusing to overwrite".into());
     }
+    let binding = h.dir.join(format!("connect-{target}"));
+    let bound = read(&binding)?;
     let selected = choice
         .or_else(|| std::env::var("CTXBUS_PEER").ok())
-        .or_else(|| fs::read_to_string(h.dir.join("current")).ok());
+        .or_else(|| bound.clone())
+        .or(read(&h.dir.join("current"))?);
+    if selected.is_none() && !h.path().exists() && h.dir.is_dir() {
+        for entry in fs::read_dir(&h.dir)? {
+            if entry?.path().extension().is_some_and(|ext| ext == "remote") {
+                return Err("select a joined identity with --as-peer".into());
+            }
+        }
+    }
     let remote = if let Some(ref s) = selected {
         let id = PeerId::new(s.trim())?;
         if h.dir.join(format!("{id}.remote")).try_exists()? {
@@ -182,8 +192,6 @@ pub async fn connect(
     } else {
         None
     };
-    let binding = h.dir.join(format!("connect-{target}"));
-    let bound = read(&binding)?;
     let room = match name {
         Some(r) => h.room(r)?,
         None if remote.is_none() && !dry && h.path().is_file() => {
@@ -199,7 +207,19 @@ pub async fn connect(
             .map(|(_, r, _)| r.clone())
             .unwrap_or(h.room("shared:general")?),
     };
+    let joined = remote.is_some();
     let mut peer = if let Some((id, r, _)) = remote {
+        for other in TOOLS {
+            if other != target
+                && read(&h.dir.join(format!("connect-{other}")))?
+                    .is_some_and(|s| s.trim() == id.as_str())
+            {
+                return Err(format!("{id} already belongs to {other}. Each assistant needs its own enrollment token and PeerId. Run thread register --cli {target} --token-stdin then connect with --as-peer.").into());
+            }
+        }
+        if bound.as_ref().is_some_and(|s| s.trim() != id.as_str()) {
+            return Err("target already bound to another peer".into());
+        }
         if r != room {
             return Err("remote identity belongs to another room".into());
         }
@@ -237,9 +257,16 @@ pub async fn connect(
         }
         let id = peer.as_ref().ok_or("registration failed")?;
         let body = merged(target, old.as_deref(), h, id)?;
+        // Reserve before publishing external config so an interruption cannot
+        // leave a reusable remote identity with no record of its first assistant.
+        if joined {
+            install(&binding, bound.as_deref(), id.as_str())?;
+        }
         install(&skill, previous.as_deref(), SKILL)?;
         install(&config, old.as_deref(), &body)?;
-        install(&binding, bound.as_deref(), id.as_str())?;
+        if !joined {
+            install(&binding, bound.as_deref(), id.as_str())?;
+        }
         private_write(&h.dir.join("current"), id.as_str().as_bytes())?;
     }
     let mut result = json!({"dry_run":dry,"cli":target,"room":room.canonical(),"peer_id":peer,"config":config,"skill":skill});
@@ -468,14 +495,30 @@ pub async fn setup(h: &Home, display: &display::DisplayArgs, foreground: bool) -
         hub_address(mode == "lan")?
     };
     let (choices, default) = tool_choices();
+    if mode == "join" {
+        eprintln!(
+            "Select one remote assistant. Each additional assistant needs its own token and PeerId."
+        );
+    }
     let tools = loop {
-        let input = ask(&choices, &default)?.to_ascii_lowercase();
+        let input = ask(
+            &choices,
+            if mode == "join" {
+                default.split(',').next().unwrap_or("codex")
+            } else {
+                &default
+            },
+        )?
+        .to_ascii_lowercase();
         if input.split(',').all(|name| TOOLS.contains(&name.trim())) {
             break input;
         }
         eprintln!("Choose one or more of codex, claude, gemini or opencode, separated by commas.");
     };
     let targets = tools.split(',').map(str::trim).collect::<Vec<_>>();
+    if mode == "join" && targets.len() != 1 {
+        return Err("Choose one remote CLI per join. Each assistant needs its own enrollment token and PeerId.".into());
+    }
     for target in &targets {
         paths(target)?;
     }
@@ -494,7 +537,7 @@ pub async fn setup(h: &Home, display: &display::DisplayArgs, foreground: bool) -
     }
     if mode == "join" {
         let token = secret()?;
-        service::join(h, addr, &token, room.clone(), None, display).await?;
+        service::join(h, addr, &token, room.clone(), None, display, None).await?;
     } else {
         h.init()?;
         if !install {

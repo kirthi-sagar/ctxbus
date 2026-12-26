@@ -202,9 +202,16 @@ fn table(v: &Value, wide: bool) {
 }
 pub fn status(v: &Value) {
     for room in rows(&v["budget_exhausted"]) {
+        let b = &v["budgets"][room.as_str().unwrap_or_default()];
         println!(
-            "Warning: {} exchange budget exhausted. Automatic wakes paused until a human resets the exchange.",
-            text(room)
+            "Warning: {} exchange budget exhausted. {} conversations paused. Room emergency cap {}.",
+            text(room),
+            b["paused_conversations"],
+            if b["room_capped"] == true {
+                "reached"
+            } else {
+                "clear"
+            }
         );
     }
     if v.get("room").is_some() {

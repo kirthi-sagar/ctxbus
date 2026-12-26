@@ -131,6 +131,18 @@ enum Op {
         device: DeviceId,
         room: RoomId,
     },
+    Retire {
+        epoch: u64,
+    },
+    Revoke {
+        epoch: u64,
+        target: PeerId,
+    },
+    ConfirmHuman {
+        epoch: u64,
+        room: RoomId,
+        message: MessageId,
+    },
     Renew,
     Rotate,
     Close,
@@ -203,6 +215,209 @@ mod tests {
         };
         let signature = id.sign(&encode(&body).unwrap());
         encode(&Request { body, signature }).unwrap()
+    }
+
+    async fn enrolled(hub: &Arc<Hub>, name: &str) -> (Identity, Vec<u8>, Token, DeviceId) {
+        let t = hub
+            .token(
+                "127.0.0.1:8788".parse().unwrap(),
+                EnrollmentRole::Peer,
+                60000,
+            )
+            .unwrap();
+        let id = Identity::generate(PeerId::new(name).unwrap()).unwrap();
+        let device = DeviceId::fresh();
+        let mut hw = hardware();
+        hw.cpu_score = 0;
+        hw.cpu_bench_verified = false;
+        let op = Op::Join {
+            token: t.encode().unwrap(),
+            room: room(),
+            device,
+            mode: DeliveryMode::Auto,
+            hardware: hw,
+            display: None,
+        };
+        let Reply::Leaf(cert) = hub
+            .clone()
+            .dispatch(Remote::Network(None), frame(&id, op))
+            .await
+        else {
+            panic!("enrollment failed")
+        };
+        (id, cert, t, device)
+    }
+
+    #[tokio::test]
+    async fn revoke_and_self_retire_invalidate_registered_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = fixtures::reopen(&dir);
+        let mut reg = fixtures::peer("T0", "A:a", AccessTier::Admin);
+        let root = Identity::generate(reg.id.clone()).unwrap();
+        reg.public_key = root.public();
+        db.bootstrap_admin(&reg).unwrap();
+        let path = dir.path().join("ca");
+        let hub = Hub::new(db, Authority::initialize(&path).unwrap(), reg.id);
+        let ca = Authority::open(&path).unwrap();
+        assert!(matches!(
+            hub.clone()
+                .dispatch(Remote::Local, frame(&root, Op::Retire { epoch: 1 }))
+                .await,
+            Reply::Denied
+        ));
+        for (name, self_retire) in [("A", false), ("B", true)] {
+            let (id, cert, t, device) = enrolled(&hub, name).await;
+            let call = |op| {
+                hub.clone()
+                    .dispatch(Remote::Network(Some(cert.clone())), frame(&id, op))
+            };
+            let successor = ca
+                .renew(&cert, id.public(), now() + 18 * 3600 * 1000)
+                .unwrap();
+            let extra = ca.issue(id.public()).unwrap();
+            let mut hw = hardware();
+            hw.cpu_score = 0;
+            hw.cpu_bench_verified = false;
+            let beat = Report {
+                hardware: hw,
+                benchmark: None,
+                ram_avail_mb: 1024,
+                load_pct: 1.,
+                applied_seq: 0,
+                epoch: 1,
+            };
+            assert!(matches!(
+                call(Op::Beat(Box::new(beat))).await,
+                Reply::Beat(_)
+            ));
+            assert!(hub.eligible(&id.peer));
+            let revoke = || Op::Revoke {
+                epoch: 1,
+                target: id.peer.clone(),
+            };
+            assert!(matches!(call(revoke()).await, Reply::Denied));
+            assert!(matches!(call(Op::Retire { epoch: 2 }).await, Reply::Denied));
+            let result = if self_retire {
+                call(Op::Retire { epoch: 1 }).await
+            } else {
+                hub.clone()
+                    .dispatch(Remote::Local, frame(&root, revoke()))
+                    .await
+            };
+            assert!(matches!(result, Reply::Closed));
+            assert!(!hub.eligible(&id.peer));
+            for leaf in [&cert, &successor, &extra] {
+                assert!(ca.check_leaf(leaf, &id.public()).is_err());
+            }
+            for op in [Op::Profile, Op::Rotate, Op::Renew] {
+                assert!(matches!(call(op).await, Reply::Denied));
+            }
+            let op = Op::Recover {
+                token_hash: canonical::digest(t.secret),
+                room: room(),
+                device,
+            };
+            assert!(matches!(
+                hub.clone()
+                    .dispatch(Remote::Network(None), frame(&id, op))
+                    .await,
+                Reply::Denied
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_pair_human_reset_and_outside_read_ack_denial() {
+        use store::RoomRequest as R;
+        let (dir, db, a) = fixture();
+        let hub = Hub::new(
+            db,
+            Authority::initialize(&dir.path().join("ca")).unwrap(),
+            a.peer_id,
+        );
+        let (one, c1, _, _) = enrolled(&hub, "one").await;
+        let (two, c2, _, _) = enrolled(&hub, "two").await;
+        let (third, c3, _, _) = enrolled(&hub, "third").await;
+        let call = |id: &Identity, cert: &Vec<u8>, op| {
+            hub.clone()
+                .dispatch(Remote::Network(Some(cert.clone())), frame(id, op))
+        };
+        let req = |r| Op::Room {
+            epoch: 1,
+            request: Box::new(r),
+        };
+        let Reply::Room(open) = call(
+            &one,
+            &c1,
+            req(R::OpenDm {
+                peer: two.peer.clone(),
+            }),
+        )
+        .await
+        else {
+            panic!("dm")
+        };
+        let dm: RoomId = open["channel"].as_str().unwrap().parse().unwrap();
+        let mut last = None;
+        for _ in 0..6 {
+            let mut e = message();
+            e.origin_peer_id = one.peer.clone();
+            e.access_tier = AccessTier::Member;
+            e.to_room = dm.clone();
+            one.sign_envelope(&mut e).unwrap();
+            let Reply::Ack(ack) = call(&one, &c1, Op::Send(Box::new(e))).await else {
+                panic!("send")
+            };
+            last = Some(ack);
+        }
+        let ack = last.unwrap();
+        let notify = || {
+            req(R::Notifications {
+                only: Some(dm.clone()),
+                after: None,
+                max_hops: 6,
+            })
+        };
+        let Reply::Room(before) = call(&two, &c2, notify()).await else {
+            panic!("notification")
+        };
+        assert_eq!(before[0]["state"], "budget_exhausted");
+        for r in [
+            R::Events {
+                after: 0,
+                limit: 10,
+            },
+            R::Ack {
+                seq: ack.seq,
+                receipt: None,
+            },
+        ] {
+            assert!(matches!(
+                call(
+                    &third,
+                    &c3,
+                    req(R::InChannel {
+                        channel: Some(dm.clone()),
+                        request: Box::new(r)
+                    })
+                )
+                .await,
+                Reply::Denied
+            ));
+        }
+        let confirm = |epoch| Op::ConfirmHuman {
+            epoch,
+            room: dm.clone(),
+            message: ack.message_id,
+        };
+        assert!(matches!(call(&third, &c3, confirm(1)).await, Reply::Denied));
+        assert!(matches!(call(&two, &c2, confirm(1)).await, Reply::Conflict));
+        assert!(matches!(call(&one, &c1, confirm(2)).await, Reply::Denied));
+        assert!(matches!(call(&one, &c1, confirm(1)).await, Reply::Closed));
+        let Reply::Room(after) = call(&two, &c2, notify()).await else {
+            panic!("notification")
+        };
+        assert_eq!(after[0]["latest"]["seq"], ack.seq);
     }
     #[tokio::test]
     async fn signed_poll_cannot_clear_channel_taint_by_changing_request_nonce() {

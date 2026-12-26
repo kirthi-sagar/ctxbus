@@ -912,8 +912,7 @@ fn two_live_relay_previews_stop_at_the_exchange_budget() {
         ])["seq"]
             .to_string();
     }
-    // A brand new request ID without a parent cannot restart automation.
-    h.ok(&["--as-peer", "T2", "send", "--to", "general", "unmarked"]);
+    // A fresh signing ID on each reply must still inherit the causal limit.
     for preview in [&a, &b] {
         assert!(preview.next().contains("budget_exhausted"));
         assert!(matches!(
@@ -921,6 +920,8 @@ fn two_live_relay_previews_stop_at_the_exchange_budget() {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ));
     }
+    let fresh = h.ok(&["--as-peer", "T2", "send", "--to", "general", "independent"]);
+    assert!(a.next().contains(&format!("seq={} Ring(", fresh["seq"])));
 }
 
 #[test]
@@ -998,7 +999,16 @@ fn exhaustion_stays_visible_after_release() {
     h.ok(&["--operator", "hold", "on", "--room", "general"]);
     let p = Preview::start(&h, &[]);
     for _ in 0..6 {
-        h.ok(&["--as-peer", "T2", "send", "--to", "general", "work"]);
+        h.ok(&[
+            "--as-peer",
+            "T2",
+            "send",
+            "--to",
+            "general",
+            "--correlation-id",
+            "batch",
+            "work",
+        ]);
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1034,4 +1044,44 @@ fn doctor_and_start_refuse_partial_ca() {
             assert!(!path.exists());
         }
     }
+}
+
+#[test]
+fn revoke_requires_operator_and_no_target_key() {
+    let h = three_threads();
+    for flags in [
+        &[][..],
+        &["--as-peer", "T1"],
+        &["--operator", "--as-peer", "T1"],
+    ] {
+        assert!(
+            !h.raw(&[flags, &["peer", "revoke", "T2"]].concat())
+                .status
+                .success()
+        );
+    }
+    assert!(
+        !h.raw(&["--operator", "peer", "revoke", "T0"])
+            .status
+            .success()
+    );
+    let o = h.raw(&[
+        "--as-peer",
+        "T1",
+        "send",
+        "--human",
+        "--to",
+        "general",
+        "test",
+    ]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("interactive terminal"));
+    let peers = || {
+        h.ok(&["--as-peer", "T1", "peers"])
+            .to_string()
+            .contains("\"T2\"")
+    };
+    assert!(peers());
+    std::fs::remove_file(h.root().join("local/T2.key")).unwrap();
+    h.ok(&["--operator", "peer", "revoke", "T2"]);
+    assert!(!peers());
 }

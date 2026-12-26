@@ -146,7 +146,7 @@ fn cards_are_public_by_default() {
         "--token",
         "credentials",
         "PRIVATE",
-        "operator",
+        "T0.key",
         "/#",
         "secret",
         "ca.key",
@@ -392,6 +392,54 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
         hub.ok(&["--as-peer", "T2", "changelog"])
             .contains("mcp-response")
     );
+    let first = result["peer_id"].as_str().unwrap();
+    joined.fails(&["connect", "claude"]);
+    let invite = hub.json(&["--as-peer", "T1", "card", "--invite"]);
+    let token = invite["human_only_token"].as_str().unwrap();
+    let out = joined
+        .cmd()
+        .env("CTXBUS_JOIN_TOKEN", token)
+        .args(["--json", "thread", "register", "--cli", "claude"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(token));
+    let thread: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let second = thread["peer_id"].as_str().unwrap();
+    assert_ne!(first, second);
+    assert!(thread["mcp_command"].as_str().unwrap().contains(second));
+    let dir = joined.home().join("bus/local");
+    assert_eq!(fs::read_to_string(dir.join("current")).unwrap(), first);
+    joined.ok(&["--as-peer", second, "connect", "claude"]);
+    joined.ok(&["connect", "codex"]);
+    for (cli, id) in [("codex", first), ("claude", second)] {
+        assert_eq!(
+            fs::read_to_string(dir.join(format!("connect-{cli}"))).unwrap(),
+            id
+        );
+    }
+    assert!(!dir.join("bus.db").exists());
+    hub.ok(&["--as-peer", "T1", "dm", first, "private"]);
+    let channels = joined.json(&["--as-peer", first, "channels"]);
+    let dm = channels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["channel_kind"] == "dm")
+        .unwrap()["room_id"]
+        .as_str()
+        .unwrap();
+    joined.fails(&["--as-peer", second, "watch", "--once", "--room", dm]);
+    joined.ok(&["--as-peer", second, "thread", "leave"]);
+    for ext in ["remote", "key"] {
+        assert!(!dir.join(format!("{second}.{ext}")).exists());
+    }
+    hub.ok(&["--operator", "peer", "revoke", first]);
+    joined.fails(&["--as-peer", first, "status"]);
 }
 
 #[test]
@@ -1206,4 +1254,63 @@ fn purge_preflights_every_workspace_before_removing_integrations() {
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("stop.request"));
     assert_eq!(fs::read(cfg).unwrap(), before);
     assert!(exe.exists() && c.home().join("bus/local/T0.key").exists() && invalid.exists());
+}
+
+#[test]
+fn remote_setup_refuses_shared_assistants_before_consuming_an_invite() {
+    let c = Client::new();
+    let mut child = c
+        .cmd()
+        .arg("setup")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "join\n127.0.0.1:8788\ncodex,claude"
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("own enrollment token"), "{err}");
+    let dir = c.home().join("bus/local");
+    fs::create_dir_all(&dir).unwrap();
+    ctxbus_transport::Identity::load_or_create(
+        &dir.join("T1.key"),
+        ctxbus_core::PeerId::new("T1").unwrap(),
+    )
+    .unwrap();
+    for file in ["current", "connect-codex"] {
+        fs::write(dir.join(file), "T1").unwrap();
+    }
+    fs::write(
+        dir.join("T1.remote"),
+        r#"{"role":"peer","room":"shared:general"}"#,
+    )
+    .unwrap();
+    for args in [
+        ["connect", "claude", "--dry-run"],
+        ["thread", "register", "--token-stdin"],
+    ] {
+        let mut child = c
+            .cmd()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if args[0] == "thread" {
+            writeln!(child.stdin.take().unwrap(), "bad-secret").unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && !err.contains("bad-secret"));
+        if args[0] == "connect" {
+            assert!(err.contains("already belongs to codex"), "{err}");
+        }
+    }
+    c.fails(&["thread", "register"]);
+    assert!(!dir.join("bus.db").exists());
 }

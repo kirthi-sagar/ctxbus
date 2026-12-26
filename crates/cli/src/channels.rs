@@ -17,17 +17,88 @@ pub(super) fn detect_cli() -> String {
     .to_owned()
 }
 
-pub fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<()> {
-    let Thread::Register { cli, display, room } = action else {
+pub async fn revoke(h: &Home, target: PeerId) -> Result<()> {
+    if target == root() {
+        return Err("cannot revoke T0".into());
+    }
+    let mut db = h.db()?;
+    let a = auth(&db)?;
+    if let Ok(_offline) = h.lock("daemon.lock") {
+        let key = db.revoke_peer(&a, &target)?;
+        h.ca()?.revoke_key(&key)?;
+    } else {
+        transport::Transport::default()
+            .local(h.socket(), h.key(root(), false)?)
+            .revoke_peer(a.coordinator_epoch, target.clone())
+            .await?;
+    }
+    h.emit(
+        |v| println!("Revoked {}", v["peer_id"].as_str().unwrap_or_default()),
+        json!({"peer_id":target,"revoked":true}),
+    )
+}
+
+fn joined_profile(h: &Home, choice: Option<String>) -> Result<Option<Value>> {
+    let selected = choice
+        .or_else(|| std::env::var("CTXBUS_PEER").ok())
+        .or(onboarding::read(&h.dir.join("current"))?);
+    if let Some(name) = selected {
+        let peer = PeerId::new(name.trim())?;
+        let path = h.dir.join(format!("{peer}.remote"));
+        if path.try_exists()? {
+            return Ok(Some(canonical::parse(&fs::read(path)?)?));
+        }
+        if h.path().is_file() && h.dir.join(format!("{peer}.key")).is_file() {
+            return Ok(None);
+        }
+        return Err("unknown workspace identity. Select a joined peer with --as-peer".into());
+    }
+    let mut found = None;
+    for entry in fs::read_dir(&h.dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "remote") {
+            if found.is_some() {
+                return Err("multiple remote profiles. Select one with --as-peer".into());
+            }
+            found = Some(canonical::parse(&fs::read(path)?)?);
+        }
+    }
+    Ok(found)
+}
+
+pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<()> {
+    let Thread::Register {
+        cli,
+        display,
+        room,
+        token_stdin,
+    } = action
+    else {
         let _lock = h.lock("init.lock")?;
+        let _binding = h.lock("connect.lock")?;
         let id = h.selected(choice)?;
         if id.peer == root() {
             return Err("cannot retire T0, the workspace operator".into());
         }
-        let (mut db, mut a) = local_operator(h, &id)?;
-        a.peer_id = id.peer.clone();
-        db.retire_member(&a)?;
-        // Keep the key path reserved so this ID is never reassigned.
+        if let Some((mut session, _)) = remote::open(h, &id)? {
+            let (epoch, _) = session.profile().await?;
+            session.retire(epoch).await.map_err(|_|format!("Retirement not acknowledged for {}. Credentials retained. Ask the hub operator to verify revocation.",id.peer))?;
+            // Serialize deletion with background leaf renewal in other clients.
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(h.dir.join(format!("{}.profile-lock", id.peer)))?;
+            lock.lock()?;
+            fs::remove_file(h.dir.join(format!("{}.remote", id.peer)))?;
+            fs::remove_file(h.dir.join(format!("{}.key", id.peer)))?;
+        } else {
+            let (mut db, mut a) = local_operator(h, &id)?;
+            a.peer_id = id.peer.clone();
+            db.retire_member(&a)?;
+        }
+        // Local numbered keys stay reserved. Remote IDs are random.
         for name in [
             "current",
             "connect-codex",
@@ -46,7 +117,42 @@ pub fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<()> {
         );
     };
     let cli = cli.unwrap_or_else(detect_cli);
-    let room = h.room(&room)?;
+    if let Some(profile) = joined_profile(h, choice)? {
+        let token = if token_stdin {
+            onboarding::secret()?
+        } else {
+            std::env::var("CTXBUS_JOIN_TOKEN").map_err(|_|"Remote threads need their own fresh enrollment token via --token-stdin or CTXBUS_JOIN_TOKEN")?
+        };
+        let pin =
+            transport::Token::parse(token.trim()).map_err(|_| "invalid remote thread invite")?;
+        let parent: transport::Credentials =
+            serde_json::from_value(profile["credentials"].clone())?;
+        if parent.root != pin.root || parent.address != pin.address || pin.workspace != h.ws {
+            return Err("invite does not match the joined hub".into());
+        }
+        let room = h.room(
+            room.as_deref()
+                .or(profile["room"].as_str())
+                .ok_or("missing joined room")?,
+        )?;
+        return service::join(
+            h,
+            parent.address,
+            token.trim(),
+            room,
+            None,
+            &display,
+            Some(&cli),
+        )
+        .await;
+    }
+    if token_stdin || std::env::var_os("CTXBUS_JOIN_TOKEN").is_some() {
+        return Err(
+            "join the remote hub first or clear the enrollment credential for local registration"
+                .into(),
+        );
+    }
+    let room = h.room(room.as_deref().unwrap_or("shared:general"))?;
     h.init()?;
     let mut info = h.enroll(
         room.clone(),

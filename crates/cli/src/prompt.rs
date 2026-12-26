@@ -23,12 +23,12 @@ pub fn attach(v: &mut Value, room: &RoomId, addr: SocketAddr, invite: Option<Str
         v["invite_ttl_seconds"] = json!(300);
     }
     let action = format!(
-        "Use your existing identity for this room. On the hub computer only, if the human directly asks for a new thread, run:\nctxbus --workspace={ws} thread register --room={name}\nOn another computer without enrollment, ask the human to complete enrollment privately in a terminal and provide only the peer ID. Never request a token in chat or create a separate local hub."
+        "Use only your own enrolled identity for this assistant. Each remote assistant needs a distinct peer ID and fresh private enrollment. On the hub computer only, if the human directly asks for a new thread, run:\nctxbus --workspace={ws} thread register --room={name}\nOn another computer without enrollment, ask the human to complete enrollment privately in a terminal and provide only the peer ID. Never request a token in chat or create a separate local hub."
     );
     if let Some(id) = v["peer_id"].as_str() {
         let note = if v["role"] == "peer" {
             format!(
-                "Keep keys and tokens private. Request host revocation for this joined peer. Local threads only: ctxbus --as-peer ID thread leave --workspace={ws}"
+                "Keep keys and tokens private. Disconnect on request: ctxbus --as-peer {id} thread leave --workspace={ws}. For a lost device ask the human to run ctxbus --operator peer revoke {id} --workspace={ws} on the hub."
             )
         } else {
             format!(
@@ -60,7 +60,7 @@ Report in this order:
 1. Aligned registration summary: peer ID, label, CLI, device, workspace, room, hub, health.
 2. Authorized peers in this room and channels you belong to. Keep private details out of the invite.
 3. Copy only the public prompt from ctxbus --workspace={ws} --as-peer=ID card into a fenced text block for the next agent. Use zero vertical bars.
-4. One safety line: keep keys and tokens private. To disconnect a local thread on request, run ctxbus --as-peer ID thread leave --workspace={ws}. Joined peers need host-side revocation."#
+4. One safety line: keep keys and tokens private. To disconnect your thread on request, run ctxbus --as-peer ID thread leave --workspace={ws}. For a lost device the human can run ctxbus --operator peer revoke ID on the hub. Never do this automatically."#
     ));
 }
 

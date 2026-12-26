@@ -70,7 +70,7 @@ async fn run(mut o: Options) -> Result<()> {
     }
     let administrative = matches!(
         o.command,
-        Command::Hold { .. } | Command::Token { .. } | Command::Promote { .. }
+        Command::Peer(_) | Command::Hold { .. } | Command::Token { .. } | Command::Promote { .. }
     );
     if o.operator {
         if o.as_peer.is_some() || std::env::var_os("CTXBUS_PEER").is_some_and(|p| p != "T0") {
@@ -86,7 +86,7 @@ async fn run(mut o: Options) -> Result<()> {
             )
         {
             return Err(
-                "--operator applies to start, watch, peers, status, hold, token or promote".into(),
+                "--operator applies to start, watch, peers, status, hold, token, peer revoke or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());
@@ -126,7 +126,10 @@ async fn run(mut o: Options) -> Result<()> {
     } else {
         Home::new(ws, o.json)?
     };
-    if matches!(o.command, Command::Hold { .. } | Command::Token { .. }) {
+    if matches!(
+        o.command,
+        Command::Peer(_) | Command::Hold { .. } | Command::Token { .. }
+    ) {
         h.db()?
             .registered_peer(&root(), &h.key(root(), false)?.public())?;
     }
@@ -152,7 +155,10 @@ async fn run(mut o: Options) -> Result<()> {
     match o.command {
         Command::Uninstall { dry_run, purge } => uninstall::run(&h, dry_run, purge).await,
         Command::Relay(opts) => relay::run(&h, o.as_peer, opts).await,
-        Command::Thread(t) => channels::thread(&h, t, o.as_peer),
+        Command::Thread(t) => channels::thread(&h, t, o.as_peer).await,
+        Command::Peer(args::Peer::Revoke { peer_id }) => {
+            channels::revoke(&h, PeerId::new(&peer_id)?).await
+        }
         Command::Channels | Command::Dm { .. } | Command::Group(_) | Command::Outcome(_) => {
             channels::run(&h, h.selected(o.as_peer)?, o.command).await
         }
@@ -258,7 +264,16 @@ async fn run(mut o: Options) -> Result<()> {
                 None => std::env::var("CTXBUS_JOIN_TOKEN")
                     .map_err(|_| "use --token-stdin or set CTXBUS_JOIN_TOKEN")?,
             };
-            service::join(&h, addr, token.trim(), h.room(&room)?, disk_tier, &display).await
+            service::join(
+                &h,
+                addr,
+                token.trim(),
+                h.room(&room)?,
+                disk_tier,
+                &display,
+                None,
+            )
+            .await
         }
         Command::Promote {
             fenced_epoch,

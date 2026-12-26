@@ -135,8 +135,9 @@ pub async fn join(
     room: RoomId,
     disk: Option<String>,
     display: &display::DisplayArgs,
+    thread_cli: Option<&str>,
 ) -> Result<()> {
-    let pin = transport::Token::parse(token)?;
+    let pin = transport::Token::parse(token).map_err(|_| "invalid enrollment credential")?;
     if pin.workspace != h.ws || pin.address != addr {
         return Err("token address or workspace mismatch".into());
     }
@@ -154,7 +155,9 @@ pub async fn join(
         let peer = PeerId::new(&format!("T-{}", MessageId::fresh()))?;
         let device = DeviceId::fresh();
         h.key(peer.clone(), true)?;
-        let fields = display.fields(&channels::detect_cli(), None).sanitized();
+        let fields = display
+            .fields(thread_cli.unwrap_or(&channels::detect_cli()), None)
+            .sanitized();
         private_write(
             &pending,
             &serde_json::to_vec(&(&peer, device, &room, &fields))?,
@@ -210,7 +213,9 @@ pub async fn join(
             &h.dir.join(format!("{peer}.remote")),
             &serde_json::to_vec(&profile)?,
         )?;
-        private_write(&h.dir.join("current"), peer.as_str().as_bytes())?;
+        if thread_cli.is_none() {
+            private_write(&h.dir.join("current"), peer.as_str().as_bytes())?;
+        }
         fs::remove_file(&pending)?;
         Ok((client, epoch, role, saved))
     }
@@ -228,6 +233,15 @@ pub async fn join(
         "room_label",
     ] {
         result[key] = saved[key].clone();
+    }
+    if thread_cli.is_some() {
+        if role != EnrollmentRole::Peer {
+            return Err(format!(
+                "Enrolled {peer} is not a terminal. Ask the operator for a peer invite."
+            )
+            .into());
+        }
+        result["mcp_command"] = json!(format!("ctxbus --workspace={} --as-peer={peer} mcp", h.ws));
     }
     if role != EnrollmentRole::Peer {
         return h.emit(output::join, result);
@@ -274,6 +288,10 @@ fn relation(s: &args::Send) -> Result<Option<MessageRelation>> {
     })
 }
 pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
+    use std::io::IsTerminal;
+    if s.human && !std::io::stdin().is_terminal() {
+        return Err("--human requires an interactive terminal".into());
+    }
     let to = h.room(&s.to)?;
     let relation = relation(&s)?;
     let mut remote = None;
@@ -290,10 +308,6 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
         (p.room, p.tier, p.mode, db.epoch()?)
     };
     if s.human {
-        use std::io::IsTerminal;
-        if remote.is_some() || !std::io::stdin().is_terminal() {
-            return Err("--human requires an interactive terminal on the hub".into());
-        }
         eprintln!(
             "Start a new human turn in {} and reset relay wakes? Type yes to send.",
             to.canonical()
@@ -391,7 +405,7 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
     if remote.is_none() && running(h) {
         remote = Some(Transport::default().local(h.socket(), id.clone()))
     }
-    let mut receipt = if let Some(mut client) = remote {
+    let mut receipt = if let Some(client) = remote.as_mut() {
         json!(client.send(&e).await?)
     } else {
         let mut db = h.db()?;
@@ -406,18 +420,25 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
         ))?)
     };
     if s.human {
-        let confirmed = (|| -> Result<()> {
-            h.db()?.confirm_human_turn(
-                &CommitAuthority {
-                    peer_id: id.peer.clone(),
-                    coordinator_epoch: epoch,
-                    now_ms: now(),
-                },
-                &e.to_room,
-                message_id,
-            )?;
+        let confirmed: Result<()> = async {
+            if let Some(client) = remote.as_mut() {
+                client
+                    .confirm_human_turn(epoch, e.to_room.clone(), message_id)
+                    .await?;
+            } else {
+                h.db()?.confirm_human_turn(
+                    &CommitAuthority {
+                        peer_id: id.peer.clone(),
+                        coordinator_epoch: epoch,
+                        now_ms: now(),
+                    },
+                    &e.to_room,
+                    message_id,
+                )?;
+            }
             Ok(())
-        })();
+        }
+        .await;
         if let Err(e) = confirmed {
             eprintln!(
                 "Sent {message_id}, but relay budget reset failed ({e}). Check the room before sending again."

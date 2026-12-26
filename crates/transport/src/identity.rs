@@ -256,6 +256,26 @@ impl Authority {
         replace_private(&path, &leaf)?;
         Ok(leaf)
     }
+    /// Each active issuance (including successors and independent rotations)
+    /// has a digest-named record. Sweep by key even if a predecessor is gone.
+    pub fn revoke_key(&self, key: &[u8; 32]) -> Result<()> {
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.len() != 64 || !name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit) {
+                continue;
+            }
+            if !entry.file_type()?.is_file() {
+                return Err(Failure::Auth);
+            }
+            let path = entry.path();
+            let (stored, _): ([u8; 32], i64) = decode(&fs::read(&path)?)?;
+            if stored == *key {
+                fs::rename(&path, path.with_extension("revoked"))?;
+            }
+        }
+        Ok(())
+    }
     pub fn revoke(&self, cert: &[u8]) -> Result<()> {
         let file = self.dir.join(canonical::digest(cert));
         fs::rename(&file, file.with_extension("revoked"))?;

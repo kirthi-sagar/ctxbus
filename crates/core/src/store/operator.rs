@@ -28,23 +28,23 @@ impl Store {
         Ok(labels)
     }
 
-    /// Revoke a local member without deleting the public key or signed history.
     pub fn retire_member(&mut self, a: &CommitAuthority) -> Result<()> {
         self.write(a, |tx, p| {
-            if p.peer_id.as_str() == "T0" || p.tier != AccessTier::Member {
+            if p.tier != AccessTier::Member {
                 return Err(Error::Denied);
             }
-            let args = params![a.now_ms, p.room.workspace().as_str(), p.peer_id.as_str()];
-            tx.execute(
-                "UPDATE peers SET revoked_at_ms=?1 WHERE workspace_id=?2 AND peer_id=?3",
-                args,
-            )?;
-            tx.execute(
-                "UPDATE room_acl SET revoked_at_ms=?1, policy_version=policy_version+1
-                 WHERE workspace_id=?2 AND peer_id=?3 AND revoked_at_ms IS NULL",
-                args,
-            )?;
-            Ok(())
+            revoke(tx, a, &p.peer_id).map(|_| ())
+        })
+    }
+
+    /// Retain the public key for history and repeatable certificate cleanup.
+    pub fn revoke_peer(&mut self, a: &CommitAuthority, target: &PeerId) -> Result<[u8; 32]> {
+        self.write(a, |tx, p| {
+            admin(p)?;
+            if p.peer_id.as_str() != "T0" {
+                return Err(Error::Denied);
+            }
+            revoke(tx, a, target)
         })
     }
     pub fn operator_hold(
@@ -242,12 +242,12 @@ impl Store {
         }
         let mut held_rooms = Vec::new();
         let mut exhausted = Vec::new();
+        let mut budgets = BTreeMap::new();
         let mut conflicts = 0u64;
         let mut seq = 0u64;
         {
             let mut query=tx.prepare("SELECT a.room_id,r.head_seq,
              EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||a.room_id) AND meta_value='1'),
-             EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='exchange:'||a.room_id AND CAST(meta_value AS INTEGER)>=6),
              (SELECT COUNT(*) FROM shared_blackboard b WHERE b.workspace_id=a.workspace_id AND b.room_id=a.room_id
               AND b.status='conflicted' AND b.updated_by_seq>a.joined_seq AND b.visibility_tier>=max(a.access_tier,?3))
              FROM room_acl a JOIN rooms r USING(workspace_id,room_id)
@@ -264,13 +264,15 @@ impl Store {
                 if row.get(2)? {
                     held_rooms.push(name.clone());
                 }
-                if row.get(3)? {
+                let budget = Budget::read(&tx, &name)?;
+                if budget.exhausted() {
+                    budgets.insert(name.clone(), budget);
                     exhausted.push(name);
                 }
-                conflicts += row.get::<_, u64>(4)?;
+                conflicts += row.get::<_, u64>(3)?;
             }
         }
-        let mut v = object!({"workspace":self.workspace,"peer_id":p.peer_id,"epoch":a.coordinator_epoch,"seq":seq,"held_rooms":held_rooms,"budget_exhausted":exhausted,"conflicts":conflicts,"global_hold":held(&tx,"*")?});
+        let mut v = object!({"workspace":self.workspace,"peer_id":p.peer_id,"epoch":a.coordinator_epoch,"seq":seq,"held_rooms":held_rooms,"budgets":budgets,"budget_exhausted":exhausted,"conflicts":conflicts,"global_hold":held(&tx,"*")?});
         if operator {
             v["seq"] = object!(counter(&tx, "head_seq")?);
             v["mode"] = object!(meta(&tx, "node_role")?);
@@ -282,4 +284,27 @@ impl Store {
         }
         Ok(v)
     }
+}
+
+fn revoke(tx: &Transaction<'_>, a: &CommitAuthority, target: &PeerId) -> Result<[u8; 32]> {
+    if target.as_str() == "T0" {
+        return Err(Error::Denied);
+    }
+    let ws = principal(tx, &a.peer_id)?
+        .room
+        .workspace()
+        .as_str()
+        .to_owned();
+    let key: Vec<u8> = tx
+        .query_row(
+            "SELECT unhex(public_key_ed25519) FROM peers WHERE workspace_id=?1 AND peer_id=?2",
+            params![ws, target.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Denied)?;
+    let args = params![a.now_ms, ws, target.as_str()];
+    tx.execute("UPDATE peers SET revoked_at_ms=?1 WHERE workspace_id=?2 AND peer_id=?3 AND revoked_at_ms IS NULL",args)?;
+    tx.execute("UPDATE room_acl SET revoked_at_ms=?1, policy_version=policy_version+1 WHERE workspace_id=?2 AND peer_id=?3 AND revoked_at_ms IS NULL",args)?;
+    key.try_into().map_err(|_| Error::Schema)
 }

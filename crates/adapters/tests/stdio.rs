@@ -256,8 +256,11 @@ async fn exercise(inline: bool) {
         json!({"channel":group,"key":"group","value":"decision","expected_version":0}),
     )
     .await;
-    c.tool("send", json!({"channel":dm,"text":"private plan"}))
-        .await;
+    c.tool(
+        "send",
+        json!({"channel":dm,"correlation_id":"plan","text":"private plan"}),
+    )
+    .await;
     c.tool(
         "publish",
         json!({"channel":dm,"key":"api","value":"private version","expected_version":0}),
@@ -306,7 +309,7 @@ async fn exercise(inline: bool) {
     for i in 0..5 {
         c.tool(
             "send",
-            json!({"channel":dm,"text":format!("automatic {i}")}),
+            json!({"channel":dm,"correlation_id":"plan","text":format!("automatic {i}")}),
         )
         .await;
     }

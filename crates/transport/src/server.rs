@@ -181,7 +181,12 @@ impl Hub {
         }
         if matches!(
             &b.op,
-            Op::Room { .. } | Op::Beat(_) | Op::Send(_) | Op::Poll { .. }
+            Op::Retire { .. }
+                | Op::ConfirmHuman { .. }
+                | Op::Room { .. }
+                | Op::Beat(_)
+                | Op::Send(_)
+                | Op::Poll { .. }
         ) && db.enrollment_role(&b.peer)? != EnrollmentRole::Peer
         {
             return Err(Failure::Auth);
@@ -276,6 +281,35 @@ impl Hub {
                 );
                 Ok(Reply::Beat(HeartbeatAck { epoch, head, ready }))
             }
+            Op::Revoke {
+                epoch: expected,
+                target,
+            } => {
+                if !matches!(remote, Remote::Local) || b.peer != self.operator || expected != epoch
+                {
+                    return Err(Failure::Auth);
+                }
+                let key = db.revoke_peer(&auth, &target)?;
+                self.forget(&target, &key)
+            }
+            Op::Retire { epoch: expected } => {
+                if expected != epoch {
+                    return Err(Failure::Auth);
+                }
+                db.retire_member(&auth)?;
+                self.forget(&b.peer, &b.key)
+            }
+            Op::ConfirmHuman {
+                epoch: expected,
+                room,
+                message,
+            } => {
+                if expected != epoch {
+                    return Err(Failure::Auth);
+                }
+                db.confirm_human_turn(&auth, &room, message)?;
+                Ok(Reply::Closed)
+            }
             Op::Renew => {
                 let Remote::Network(Some(cert)) = remote else {
                     return Err(Failure::Auth);
@@ -299,6 +333,17 @@ impl Hub {
             }
             Op::Join { .. } | Op::Recover { .. } => Err(Failure::Auth),
         }
+    }
+    // Called under the same store lock as heartbeat, issuance and rotation.
+    // Membership is durably revoked before filesystem cleanup. An operator
+    // can repeat the sweep after a crash without needing the peer secret.
+    fn forget(&self, target: &PeerId, key: &[u8; 32]) -> Result<Reply> {
+        self.live
+            .lock()
+            .map_err(|_| Failure::Offline)?
+            .remove(target);
+        self.ca.revoke_key(key)?;
+        Ok(Reply::Closed)
     }
     pub(crate) async fn dispatch(self: Arc<Self>, remote: Remote, data: Vec<u8>) -> Reply {
         tokio::task::spawn_blocking(move || {

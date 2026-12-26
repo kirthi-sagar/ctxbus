@@ -472,6 +472,9 @@ impl Session {
         let mutation = match &op {
             Op::Room { request, .. } => mutation_id(request),
             Op::Send(e) => Some(e.message_id.to_string()),
+            Op::Retire { .. } => Some("retirement".into()),
+            Op::Revoke { target, .. } => Some(format!("revoke {target}")),
+            Op::ConfirmHuman { message, .. } => Some(message.to_string()),
             Op::Rotate => Some("rotation".into()),
             _ => None,
         };
@@ -573,6 +576,31 @@ impl Session {
             room,
             after_seq,
         }
+    }
+    async fn control(&mut self, op: Op) -> Result<()> {
+        match self.call(op).await? {
+            Reply::Closed => Ok(()),
+            _ => Err(Failure::Protocol),
+        }
+    }
+    pub async fn retire(mut self, epoch: u64) -> Result<()> {
+        self.control(Op::Retire { epoch }).await
+    }
+    pub async fn revoke_peer(&mut self, epoch: u64, target: PeerId) -> Result<()> {
+        self.control(Op::Revoke { epoch, target }).await
+    }
+    pub async fn confirm_human_turn(
+        &mut self,
+        epoch: u64,
+        room: RoomId,
+        message: MessageId,
+    ) -> Result<()> {
+        self.control(Op::ConfirmHuman {
+            epoch,
+            room,
+            message,
+        })
+        .await
     }
     pub async fn close(mut self) -> Result<()> {
         self.call(Op::Close).await?;

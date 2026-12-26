@@ -9,6 +9,7 @@ pub struct ChannelInfo {
     pub member_count: u64,
     pub unread_count: u64,
     pub budget_exhausted: bool,
+    pub budget: Budget,
 }
 
 /// Only the trusted embedding can mint or bind sessions. Unbound connections
@@ -228,8 +229,7 @@ impl Store {
             AND e.seq>max(a.joined_seq,coalesce(c.applied_seq,0)) AND e.visibility_tier>=max(a.access_tier,?3)
             AND e.origin_peer_id<>a.peer_id),
           CASE WHEN r.channel_kind='dm' THEN (SELECT coalesce(b.label,b.peer_id) FROM room_acl m JOIN peers b USING(workspace_id,peer_id)
-            WHERE m.workspace_id=a.workspace_id AND m.room_id=a.room_id AND m.peer_id<>a.peer_id) END,
-          EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='exchange:'||r.room_id AND CAST(meta_value AS INTEGER)>=6)
+            WHERE m.workspace_id=a.workspace_id AND m.room_id=a.room_id AND m.peer_id<>a.peer_id) END
           FROM room_acl a JOIN rooms r USING(workspace_id,room_id)
           LEFT JOIN sync_cursors c USING(workspace_id,room_id,peer_id)
           WHERE a.workspace_id=?1 AND a.peer_id=?2 AND a.revoked_at_ms IS NULL AND json_extract(a.capabilities_json,'$.read')
@@ -243,13 +243,15 @@ impl Store {
                 .map(str::to_owned)
                 .or(r.get::<_, Option<String>>(5)?)
                 .unwrap_or(r.get(2)?);
+            let budget = Budget::read(&tx, &name)?;
             out.push(ChannelInfo {
                 room_id,
                 channel_kind: parse_kind(&r.get::<_, String>(1)?)?,
                 label,
                 member_count: r.get(3)?,
                 unread_count: r.get(4)?,
-                budget_exhausted: r.get(6)?,
+                budget_exhausted: budget.exhausted(),
+                budget,
             });
         }
         Ok(out)

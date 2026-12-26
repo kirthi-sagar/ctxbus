@@ -319,7 +319,7 @@ impl Server {
         annotations(read_only_hint=true, destructive_hint=false, idempotent_hint=true, open_world_hint=false),
         output_schema=schema(json!({"channels":{"type":"array","items":{"type":"object","required":["channel","kind","label","member_count","unread_count"],"properties":{
             "channel":{"type":"string"},"kind":{"type":"string","enum":["topic","dm","group"]},"label":{"type":"string"},
-            "budget_exhausted":{"type":"boolean"},"member_count":{"type":"integer","minimum":1},"unread_count":{"type":"integer","minimum":0}
+            "budget":{"type":"object","properties":{"room_capped":{"type":"boolean"},"paused_conversations":{"type":"integer"}}},"budget_exhausted":{"type":"boolean"},"member_count":{"type":"integer","minimum":1},"unread_count":{"type":"integer","minimum":0}
         }}}}))
     )]
     async fn ctxbus_channels(&self) -> Output {
@@ -334,7 +334,7 @@ impl Server {
                         "channel": room.canonical(),
                         "kind": row["channel_kind"],
                         "label": row["label"],
-                        "budget_exhausted":row["budget_exhausted"]==true,
+                        "budget":row["budget"],"budget_exhausted":row["budget_exhausted"]==true,
                         "member_count": row["member_count"],
                         "unread_count": row["unread_count"]
                     }));
@@ -428,7 +428,7 @@ impl Server {
     #[tool(
         title="Read room events",
         annotations(read_only_hint=true, destructive_hint=false, idempotent_hint=true, open_world_hint=false),
-        output_schema=schema(json!({"warning":{"type":["string","null"]},"through_seq":{"type":"integer"},"confidence":{"type":"string","enum":["supported","related","no_answer"]},"entries":{"type":"array","items":{"type":"object"}}}))
+        output_schema=schema(json!({"budget":{"type":"object"},"warning":{"type":["string","null"]},"through_seq":{"type":"integer"},"confidence":{"type":"string","enum":["supported","related","no_answer"]},"entries":{"type":"array","items":{"type":"object"}}}))
     )]
     async fn ctxbus_poll(&self, Parameters(x): Parameters<Poll>) -> Output {
         let result = async {
@@ -460,7 +460,8 @@ impl Server {
                 "related"
             };
             Ok(json!({
-                "warning":if page["budget_exhausted"]==true {Some("budget_exhausted: automatic wakes paused until a human resets the exchange")}else{None},
+                "budget":page["budget"],
+                "warning":if page["budget"]["room_capped"]==true {Some("budget_exhausted: room emergency cap reached")}else if page["budget_exhausted"]==true{Some("budget_exhausted: conversation limit reached. Other conversations can still wake.")}else{None},
                 "through_seq":page["through_seq"],
                 "confidence":confidence,
                 "entries":entries
@@ -593,4 +594,9 @@ impl Server {
             .await,
         )
     }
+}
+
+#[test]
+fn mcp_cannot_confirm_human_turns() {
+    assert!(serde_json::from_value::<SendArgs>(json!({"text":"test","human":true})).is_err());
 }

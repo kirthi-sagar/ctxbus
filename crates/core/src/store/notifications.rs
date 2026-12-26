@@ -20,6 +20,21 @@ impl NotificationState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Budget {
+    pub room_capped: bool,
+    pub paused_conversations: u64,
+}
+impl Budget {
+    pub fn exhausted(self) -> bool {
+        self.room_capped || self.paused_conversations > 0
+    }
+    pub(super) fn read(db: &Connection, room: &str) -> Result<Self> {
+        Ok(db.query_row("SELECT coalesce((SELECT CAST(meta_value AS INTEGER) FROM cluster_meta WHERE meta_key='exchange:'||?1),0)>=?2,
+        coalesce((SELECT CAST(meta_value AS INTEGER) FROM cluster_meta WHERE meta_key='paused:'||?1),0)",params![room,events::ROOM_CAP],|r|Ok(Self{room_capped:r.get(0)?,paused_conversations:r.get(1)?}))?)
+    }
+}
+
 pub const NOTIFICATION_PAGE: usize = 128;
 
 #[derive(Serialize, Deserialize)]
@@ -38,6 +53,7 @@ pub struct Notification {
     pub head_seq: Seq,
     pub held: bool,
     pub state: NotificationState,
+    pub budget: Budget,
     pub archive_anchor_seq: Seq,
     pub joined_seq: Seq,
     pub latest: Option<Doorbell>,
@@ -67,15 +83,18 @@ impl Store {
             "SELECT a.room_id,r.head_seq,a.joined_seq,
              EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||a.room_id) AND meta_value='1'),
              e.seq,e.origin_peer_id,json_extract(e.payload_json,'$.data.target_peer_id'),
-             e.hop_count,e.max_hops,CAST(coalesce(budget.meta_value,0) AS INTEGER)>=6
+             e.hop_count,e.max_hops,CAST(coalesce(budget.meta_value,0) AS INTEGER)>=?9,CAST(coalesce(paused.meta_value,0) AS INTEGER)
              FROM room_acl a JOIN rooms r USING(workspace_id,room_id)
              LEFT JOIN sync_cursors c USING(workspace_id,room_id,peer_id)
              LEFT JOIN cluster_meta budget ON budget.meta_key='exchange:'||a.room_id
+             LEFT JOIN cluster_meta paused ON paused.meta_key='paused:'||a.room_id
              LEFT JOIN cluster_meta floor ON floor.meta_key='exchange_floor:'||a.room_id
-             LEFT JOIN context_events e ON CAST(coalesce(budget.meta_value,0) AS INTEGER)<6 AND e.seq=(
+             LEFT JOIN context_events e ON CAST(coalesce(budget.meta_value,0) AS INTEGER)<?9 AND e.seq=(
                SELECT m.seq FROM context_events m
                WHERE m.workspace_id=a.workspace_id AND m.room_id=a.room_id
                  AND m.seq>max(a.joined_seq,?3,CAST(coalesce(floor.meta_value,0) AS INTEGER),coalesce(c.applied_seq,0))
+                 AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn:'||m.room_id||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=?10)
+                 AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn_floor:'||m.room_id||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=m.seq)
                  AND m.visibility_tier>=max(a.access_tier,?4)
                  AND m.event_kind='user_input' AND m.origin_peer_id<>a.peer_id
                  AND m.hop_count<min(m.max_hops,?5)
@@ -94,7 +113,9 @@ impl Store {
             max_hops,
             after.map(|r| r.canonical()).unwrap_or_default(),
             only.as_ref().map(RoomId::canonical),
-            NOTIFICATION_PAGE
+            NOTIFICATION_PAGE,
+            events::ROOM_CAP,
+            events::TURNS
         ])?;
         let mut page = Vec::new();
         while let Some(row) = rows.next()? {
@@ -115,7 +136,11 @@ impl Store {
                 None
             };
             let held = row.get(3)?;
-            let state = if row.get(9)? {
+            let budget = Budget {
+                room_capped: row.get(9)?,
+                paused_conversations: row.get(10)?,
+            };
+            let state = if budget.room_capped || (budget.exhausted() && latest.is_none()) {
                 NotificationState::BudgetExhausted
             } else if held {
                 NotificationState::Held
@@ -126,6 +151,7 @@ impl Store {
             };
             page.push(Notification {
                 state,
+                budget,
                 room_id: row.get::<_, String>(0)?.parse()?,
                 head_seq: row.get(1)?,
                 joined_seq: row.get(2)?,

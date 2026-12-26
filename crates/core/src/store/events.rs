@@ -133,18 +133,23 @@ fn inherit_reply(
         return Err(Error::Denied);
     }
     let access = policy(tx, p, &e.to_room)?;
-    let (id, hops, limit, tier): (String, u16, u16, u8) = tx
+    let (id, hops, limit, tier, correlation): (String, u16, u16, u8, Option<String>) = tx
         .query_row(
-            "SELECT event_id,hop_count,max_hops,visibility_tier FROM context_events
+            "SELECT event_id,hop_count,max_hops,visibility_tier,correlation_id FROM context_events
         WHERE workspace_id=?1 AND room_id=?2 AND seq=?3 AND event_kind IN ('user_input','reply')",
             params![e.workspace_id.as_str(), e.to_room.canonical(), seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
         .ok_or(Error::Denied)?;
     let tier = AccessTier::try_from(tier)?;
     if !access.readable(&e.to_room, tier) {
         return Err(Error::Denied);
+    }
+    // Like inherited hops, the effective correlation belongs to the event
+    // audit. Never rewrite the signed envelope or its retry hash.
+    if let Some(parent) = correlation {
+        ev.correlation_id = Some(CorrelationId::new(&parent)?);
     }
     ev.visibility_tier = ev.visibility_tier.min(tier);
     ev.hop_count = ev.hop_count.max(hops + 1);
@@ -159,14 +164,46 @@ fn inherit_reply(
     Ok(())
 }
 
-// Charge even unmarked Auto sends. Omitting a parent or restarting the
-// relay must not restart a conversation. Persist the reset boundary too.
-fn exchange(tx: &Transaction<'_>, auth: &CommitAuthority, e: &Envelope, seq: Seq) -> Result<()> {
-    if e.delivery_mode == DeliveryMode::Manual {
-        reset_exchange(tx, auth, &e.to_room, seq)?;
-    } else {
-        let key = format!("exchange:{}", e.to_room.canonical());
-        tx.execute("INSERT INTO cluster_meta VALUES(?1,'1',?2) ON CONFLICT(meta_key) DO UPDATE SET meta_value=min(6,CAST(meta_value AS INTEGER)+1),updated_at_ms=?2",params![key,auth.now_ms])?;
+pub(super) const TURNS: u64 = 6;
+pub(super) const ROOM_CAP: u64 = 24;
+
+fn count(tx: &Connection, key: &str) -> Result<u64> {
+    Ok(tx
+        .query_row(
+            "SELECT CAST(meta_value AS INTEGER) FROM cluster_meta WHERE meta_key=?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+// Room and correlation slugs cannot contain '/'. Track the number of paused
+// conversations separately so discovery need not scan history or disclose IDs.
+fn exchange(
+    tx: &Transaction<'_>,
+    auth: &CommitAuthority,
+    ev: &ContextEvent,
+    manual: bool,
+) -> Result<()> {
+    let room = ev.room_id.canonical();
+    let correlation = ev.correlation_id.as_ref().ok_or(Error::Schema)?;
+    if manual {
+        return reset_exchange(tx, auth, &room, correlation.as_str(), ev.seq);
+    }
+    let total = format!("exchange:{room}");
+    let n = count(tx, &total)?;
+    if n < ROOM_CAP {
+        set_meta(tx, &total, n + 1, auth.now_ms)?;
+    }
+    let turn = format!("turn:{room}/{correlation}");
+    let old = count(tx, &turn)?;
+    if old < TURNS {
+        set_meta(tx, &turn, old + 1, auth.now_ms)?;
+        if old + 1 == TURNS {
+            let paused = format!("paused:{room}");
+            set_meta(tx, &paused, count(tx, &paused)? + 1, auth.now_ms)?;
+        }
     }
     Ok(())
 }
@@ -174,26 +211,42 @@ fn exchange(tx: &Transaction<'_>, auth: &CommitAuthority, e: &Envelope, seq: Seq
 fn reset_exchange(
     tx: &Transaction<'_>,
     auth: &CommitAuthority,
-    room: &RoomId,
+    room: &str,
+    correlation: &str,
     seq: Seq,
 ) -> Result<()> {
-    let key = format!("exchange:{}", room.canonical());
-    let exhausted:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key=?1 AND CAST(meta_value AS INTEGER)>=6)",[&key],|r|r.get(0))?;
-    set_meta(tx, &key, 0, auth.now_ms)?;
-    if exhausted {
+    let total = format!("exchange:{room}");
+    if count(tx, &total)? >= ROOM_CAP {
+        set_meta(tx, &format!("exchange_floor:{room}"), seq - 1, auth.now_ms)?;
+    }
+    set_meta(tx, &total, 0, auth.now_ms)?;
+    let turn = format!("turn:{room}/{correlation}");
+    if count(tx, &turn)? >= TURNS {
+        let paused = format!("paused:{room}");
         set_meta(
             tx,
-            &format!("exchange_floor:{}", room.canonical()),
+            &paused,
+            count(tx, &paused)?.checked_sub(1).ok_or(Error::Schema)?,
+            auth.now_ms,
+        )?;
+        set_meta(
+            tx,
+            &format!("turn_floor:{room}/{correlation}"),
             seq - 1,
             auth.now_ms,
         )?;
     }
-    Ok(())
+    tx.execute("DELETE FROM cluster_meta WHERE meta_key=?1", [turn])?;
+    set_meta(
+        tx,
+        &format!("human_turn:{seq}"),
+        json(&(room, correlation, &auth.peer_id, auth.coordinator_epoch))?,
+        auth.now_ms,
+    )
 }
 
 impl Store {
-    /// Trusted local terminal confirmation only. No equivalent wire operation.
-    /// Never re-arm an old turn after a newer message has been admitted.
+    /// Called only by trusted local confirmation or the signed terminal operation.
     pub fn confirm_human_turn(
         &mut self,
         auth: &CommitAuthority,
@@ -202,11 +255,11 @@ impl Store {
     ) -> Result<()> {
         self.write(auth,|tx,p|{
             if !policy(tx,p,room)?.capabilities.send {return Err(Error::Denied)}
-            let seq:Seq=tx.query_row("SELECT e.seq FROM context_events e JOIN rooms r USING(workspace_id,room_id)
+            let (seq,correlation):(Seq,String)=tx.query_row("SELECT e.seq,e.correlation_id FROM context_events e JOIN rooms r USING(workspace_id,room_id)
                 WHERE e.room_id=?1 AND e.workspace_id=?2 AND e.message_id=?3 AND e.origin_peer_id=?4
                 AND e.seq=r.head_seq AND e.event_kind='user_input' AND e.hop_count=0 AND e.coordinator_epoch=?5",
-                params![room.canonical(),room.workspace().as_str(),message.to_string(),p.peer_id.as_str(),auth.coordinator_epoch],|r|r.get(0)).optional()?.ok_or(Error::StaleVersion)?;
-            reset_exchange(tx,auth,room,seq)
+                params![room.canonical(),room.workspace().as_str(),message.to_string(),p.peer_id.as_str(),auth.coordinator_epoch],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::StaleVersion)?;
+            reset_exchange(tx,auth,&room.canonical(),&correlation,seq)
         })
     }
 }
@@ -265,7 +318,7 @@ pub(super) fn append(
     if let Some(e) = env {
         inherit_reply(tx, p, e, &mut ev)?;
         if e.event_kind == EventKind::UserInput {
-            exchange(tx, auth, e, seq)?;
+            exchange(tx, auth, &ev, e.delivery_mode == DeliveryMode::Manual)?;
         }
     }
     ev.payload = object!({"audit":ev.audit(),"data":d.data});
