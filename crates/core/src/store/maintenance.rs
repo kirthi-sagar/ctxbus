@@ -126,7 +126,25 @@ impl Store {
         })
     }
     pub fn verify_chain(&self) -> Result<ArchiveAnchor> {
-        self.walk_verified(|_| Ok(()))
+        self.verified_archive.replace(None);
+        let boundary = (self.epoch()?, self.archive_anchor()?);
+        let head = self.walk_verified(|_| Ok(()))?;
+        self.verified_archive.replace(Some(boundary));
+        Ok(head)
+    }
+    /// Only gap recovery can reuse a previously verified immutable prefix.
+    pub fn verified_boundary(&self) -> Result<ArchiveAnchor> {
+        let epoch = self.epoch()?;
+        let anchor = self.archive_anchor()?;
+        if !self
+            .verified_archive
+            .borrow()
+            .as_ref()
+            .is_some_and(|(e, a)| *e == epoch && *a == anchor)
+        {
+            self.verify_chain()?;
+        }
+        Ok(anchor)
     }
     pub(super) fn walk_verified(
         &self,
@@ -307,7 +325,8 @@ impl Store {
             )?;
             Ok(())
         })?;
-        self.verify_chain()?;
+        self.verified_archive.take();
+        self.walk_verified(|_| Ok(()))?;
         Ok(manifest)
     }
     pub fn wal_stats(&self) -> Result<WalStats> {

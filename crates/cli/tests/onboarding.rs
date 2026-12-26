@@ -153,7 +153,8 @@ fn cards_are_public_by_default() {
     ] {
         assert!(!card.contains(secret));
     }
-    let private = cli.ok(&["card", "--invite"]);
+    cli.fails(&["--as-peer", "T1", "card", "--invite"]);
+    let private = cli.ok(&["--operator", "card", "--invite"]);
     let token = private
         .split_once("Human-only token: ")
         .unwrap()
@@ -242,7 +243,7 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
     hub.ok(&["thread", "register", "--label", "local-participant"]);
     hub.ok(&["dm", "T2", "not for the newcomer"]);
     let group = hub.json(&["group", "create", "private planning", "--with", "T2"]);
-    let card = hub.json(&["card", "--invite"]);
+    let card = hub.json(&["--operator", "card", "--invite"]);
     let args = card["invite"]
         .as_str()
         .unwrap()
@@ -311,7 +312,7 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
     hub.ok(&["register", "--cli", "A", "--ctx", "d"]);
     joined.fails(&["peers", "--room", "A:d"]);
     joined.fails(&["send", "--to", "A:d", "denied"]);
-    joined.fails(&["card", "--invite"]);
+    joined.fails(&["--operator", "card", "--invite"]);
     joined.ok(&["status", "--state", "waiting_on_user"]);
     assert_eq!(
         joined
@@ -371,7 +372,7 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
         (
             "publish",
             json!({"key":"answer","value":"confirmed","expected_version":0}),
-            "confirmed",
+            "committed",
         ),
         ("snapshot", json!({}), "confirmed"),
         (
@@ -394,7 +395,8 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
     );
     let first = result["peer_id"].as_str().unwrap();
     joined.fails(&["connect", "claude"]);
-    let invite = hub.json(&["--as-peer", "T1", "card", "--invite"]);
+    hub.fails(&["--as-peer", "T1", "card", "--invite"]);
+    let invite = hub.json(&["--operator", "card", "--invite", "--from-peer", "T1"]);
     let token = invite["human_only_token"].as_str().unwrap();
     let out = joined
         .cmd()
@@ -870,7 +872,13 @@ fn thread_lifecycle_and_display_lookup() {
     c.ok(&["dm", "reviewer", "private review"]);
     let group = c.json(&["group", "create", "Review", "--with", "reviewer"]);
     c.ok(&["thread", "register", "--label", "late"]);
-    c.ok(&["group", "add", group["channel"].as_str().unwrap(), "late"]);
+    c.ok(&[
+        "--operator",
+        "group",
+        "add",
+        group["channel"].as_str().unwrap(),
+        "late",
+    ]);
     c.ok(&["thread", "register", "--label", "reviewer"]);
     for (label, reason) in [("reviewer", "Ambiguous"), ("missing", "No matching")] {
         let out = c.cmd().args(["dm", label, "blocked"]).output().unwrap();
@@ -1096,7 +1104,7 @@ fn chainable_prompts_keep_display_data_and_tokens_out_of_public_text() {
         .unwrap()
     };
     assert_eq!(count(), 0);
-    let private = c.json(&["--as-peer", "T1", "card", "--invite"]);
+    let private = c.json(&["--operator", "card", "--invite", "--from-peer", "T1"]);
     assert_eq!(count(), 1);
     assert_eq!(private["invite_ttl_seconds"], 300);
     let warning = private["invite_warning"].as_str().unwrap();
@@ -1183,7 +1191,7 @@ fn pending_join_survives_a_failed_profile_install() {
     let line = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
     assert!(line.contains("listening at"));
     host.ok(&["register", "--label", "host"]);
-    let card = host.json(&["card", "--invite"]);
+    let card = host.json(&["--operator", "card", "--invite"]);
     let client = Client::new();
     let workspace = client.home().join("bus/local");
     ctxbus_transport::local::private_dir(workspace.parent().unwrap()).unwrap();
@@ -1378,4 +1386,52 @@ fn long_socket_preflight() {
         !out.status.success() && err.contains("bytes") && err.contains("shorter CTXBUS_HOME"),
         "{err}"
     );
+}
+
+#[test]
+fn leave_journal_resumes_after_remote_ack_and_key_deletion() {
+    let c = Client::new();
+    let home = c.home().join("bus/local");
+    let cfg = c.home().join(".claude.json");
+    let original = json!({"mcpServers":{"other":{"command":"other"}}});
+    fs::write(&cfg, original.to_string()).unwrap();
+    c.ok(&["connect", "claude"]);
+    let txn = home.join("T1.leave.txn");
+    fs::write(
+        &txn,
+        json!({"workspace":"local","peer_id":"T1","ack":true}).to_string(),
+    )
+    .unwrap();
+    fs::remove_file(home.join("T1.key")).unwrap();
+    c.ok(&["--as-peer", "T1", "thread", "leave"]);
+    assert!(
+        !txn.exists() && !home.join("connect-claude").exists() && !home.join("current").exists()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(cfg).unwrap()).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn fresh_init_resumes_only_with_journal() {
+    let c = Client::new();
+    let home = c.home().join("bus/local");
+    c.ok(&["init"]);
+    let txn = home.join("init.txn");
+    let key = fs::read(home.join("T0.key")).unwrap();
+    let ca = fs::read(home.join("ca/ca.der")).unwrap();
+    fs::remove_file(home.join("bus.db")).unwrap();
+    c.fails(&["init"]);
+    fs::write(&txn, "local").unwrap();
+    c.ok(&["init"]);
+    assert!(!txn.exists());
+    assert_eq!(key, fs::read(home.join("T0.key")).unwrap());
+    assert_eq!(ca, fs::read(home.join("ca/ca.der")).unwrap());
+    fs::write(&txn, "local").unwrap();
+    c.ok(&["init"]);
+    assert!(!txn.exists());
+    fs::remove_file(home.join("ca/ca.key")).unwrap();
+    c.fails(&["init"]);
+    assert!(!txn.exists());
 }

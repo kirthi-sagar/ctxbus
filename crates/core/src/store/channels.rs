@@ -295,7 +295,14 @@ impl ChannelSession {
         room: &RoomId,
         first: Seq,
         last: Seq,
+        visibility: AccessTier,
     ) -> Result<()> {
+        // Old sessions did not track visibility. Never widen their unknown reads.
+        tx.execute("INSERT INTO cluster_meta VALUES(?1,
+            CASE WHEN EXISTS(SELECT 1 FROM session_taint WHERE workspace_id=?2 AND peer_id=?3 AND session_id=?4 AND source_channel_id=?5)
+            THEN '0' ELSE ?6 END, unixepoch()*1000)
+            ON CONFLICT(meta_key) DO UPDATE SET meta_value=?6,updated_at_ms=excluded.updated_at_ms
+            WHERE meta_value>?6",params![format!("taint_vis:{}:{id}:{}",self.0,room.canonical()),room.workspace().as_str(),id.as_str(),self.0.to_string(),room.canonical(),(visibility as u8).to_string()])?;
         tx.execute("INSERT INTO session_taint VALUES(?1,?2,?3,?4,?5,?6)
             ON CONFLICT DO UPDATE SET first_seq=min(first_seq,excluded.first_seq), last_seq=max(last_seq,excluded.last_seq)
             WHERE first_seq>excluded.first_seq OR last_seq<excluded.last_seq",
@@ -336,7 +343,9 @@ impl ChannelSession {
               AND p.revoked_at_ms IS NULL AND json_extract(d.capabilities_json,'$.read')
               AND NOT EXISTS (SELECT 1 FROM room_acl s WHERE s.workspace_id=t.workspace_id
                 AND s.room_id=t.source_channel_id AND s.peer_id=d.peer_id AND s.revoked_at_ms IS NULL
-                AND json_extract(s.capabilities_json,'$.read') AND s.joined_seq<t.first_seq)))")?;
+                AND json_extract(s.capabilities_json,'$.read') AND s.joined_seq<t.first_seq
+                AND max(s.access_tier,p.access_tier)<=coalesce((SELECT cast(meta_value AS INTEGER) FROM cluster_meta
+                  WHERE meta_key='taint_vis:'||t.session_id||':'||t.peer_id||':'||t.source_channel_id),0))))")?;
         let key = self.0.to_string();
         let mut rows = q.query(params![
             target.workspace().as_str(),

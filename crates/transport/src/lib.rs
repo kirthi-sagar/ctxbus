@@ -133,6 +133,7 @@ enum Op {
         epoch: u64,
         request: Box<store::RoomRequest>,
     },
+    RetirementStatus,
     Profile,
     Join {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -394,6 +395,7 @@ mod tests {
             for leaf in [&cert, &successor, &extra] {
                 assert!(ca.check_leaf(leaf, &id.public()).is_err());
             }
+            assert!(matches!(call(Op::RetirementStatus).await, Reply::Closed));
             for op in [Op::Profile, Op::Rotate, Op::Renew] {
                 assert!(matches!(call(op).await, Reply::Denied));
             }

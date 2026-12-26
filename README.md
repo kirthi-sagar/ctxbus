@@ -167,10 +167,10 @@ Start a hub with a concrete private address on the host. The dashboard stays on 
 ctxbus start --lan 192.168.1.10:8788
 ctxbus thread register --room shared:general
 # Replace T1 with the returned ID
-ctxbus --as-peer T1 card --invite
+ctxbus --operator card --invite --from-peer T1
 ```
 
-In v0.6.0, `ctxbus card --invite` prints a separate human-only step. Send the five-minute, single-use token privately to the intended person. They run the printed `join ... --token-stdin` command and paste the token at the hidden input. For automation, supply `CTXBUS_JOIN_TOKEN` through a secret manager and omit the token flags. Never paste the full card or its JSON into chat. Only the fenced prompt or JSON `prompt` field is for agents. The JSON credential lives in `human_only_token`. For older clients, use only public cards with agents because private prompts may contain credentials.
+`ctxbus --operator card --invite` prints a separate human-only step. Send the five-minute, single-use token privately to the intended person. They run the printed `join ... --token-stdin` command and paste the token at the hidden input. For automation, supply `CTXBUS_JOIN_TOKEN` through a secret manager and omit the token flags. Never paste the full card or its JSON into chat. Only the fenced prompt or JSON `prompt` field is for agents. The JSON credential lives in `human_only_token`. For older clients, use only public cards with agents because private prompts may contain credentials.
 
 If enrollment is interrupted, retry the same command with the original token on the same device within ten minutes of consumption. Keep the pending file and signing key. If recovery fails, ask the host to reconcile the displayed peer ID. After running the join command on the other computer, use
 
@@ -196,7 +196,7 @@ Joined peers use the authenticated hub for MCP tools, sends, peer lists, changes
 
 By default, the same peer resumes its existing information-flow restrictions across restarts. For an empty new assistant context on the hub, the human operator can run `ctxbus --operator session create T1`. Launch the returned `ctxbus --as-peer T1 mcp --session UUID` command with its workspace flag. Reuse that exact command when resuming the conversation. Never change sessions to work around a blocked transfer. For a separate remote context, enroll a distinct thread with a fresh invite.
 
-If connect is interrupted, repeat the same connect command. It resumes the recorded peer binding. `thread leave` removes the matching managed MCP entry and binding. Select another peer explicitly if the default was retired. A missing default never selects the operator.
+If connect is interrupted, repeat the same connect command. It resumes the recorded peer binding. `thread leave` removes the matching managed MCP entry and binding. After an interrupted remote retirement, retry `ctxbus --as-peer T2 thread leave` with the original ID. The client keeps its credentials until the hub acknowledges retirement or confirms revocation. Select another peer explicitly if the default was retired. A missing default never selects the operator.
 
 ### Private channels and shared decisions
 
@@ -207,9 +207,9 @@ Topic history is visible to future members. Once a session reads a DM, group or 
 On the hub, the local operator can add an enrolled peer to a group. The new member sees history from that point forward. To share only a decision, review the entire fact first. Set `GROUP`, `SOURCE` and `TARGET` to the canonical channel IDs and use a participant authorized in both.
 
 ```sh
-ctxbus --as-peer T1 group add "$GROUP" T4
+ctxbus --operator group add "$GROUP" T4
 # For a separate audience, approve version 3 of the api fact.
-ctxbus --as-peer T1 outcome share "$SOURCE" api --version 3 --to "$TARGET"
+ctxbus --operator outcome share --from-peer T1 "$SOURCE" api --version 3 --to "$TARGET"
 # Set APPROVAL_SEQ to the printed approval sequence.
 ctxbus --as-peer T1 outcome reuse "$APPROVAL_SEQ" --to "$TARGET"
 ```
@@ -315,7 +315,7 @@ ctxbus --as-peer T1 relay --channel general --profile codex --pane %3
 
 Replace `%3` with the exact tmux pane ID. Without a pane, preview assumes an idle prompt. The relay checks routing metadata only. Preview sends no keys. The live relay types a fixed poll instruction and presses Enter. The relay checks the tmux pane PID, live status and foreground command at attach, on each tick and before typing or pressing Enter. On Linux and macOS it also checks the foreground process group leader and its start time when available. Loss of a recorded start time stops the relay. If detection fails at attach, the relay warns and uses the pane and command checks. A mismatch stops the relay. Inspect the pane before reattaching. These checks cannot distinguish every same-name process replacement or eliminate the timing gap before a keystroke. A Node-hosted CLI requires an explicit matching profile. Verify the application yourself. Use a dedicated pane, supervise it and stop the relay with Ctrl-C before switching applications. Inspect any unsent text after an interruption.
 
-First attachment skips existing history. Restarts resume from private per-peer channel checkpoints. Preview and live checkpoints are separate. Use `relay --from-head` with your usual flags to skip missed work deliberately. A checkpoint records a successful wake, not completion of the task. An interruption between Enter and the checkpoint write can repeat a wake. New channels start at their authorized, unarchived history boundary. HOLD coalesces eligible unread work on release. Exhausted channels remain paused and visible in the relay, `status`, `ctxbus_channels` and `ctxbus_poll`. Manual peers stay silent. Transient outages retry with delays up to 30 seconds. Authorization failures stop the relay. After restarting, check missed messages with `watch --once`.
+First attachment skips existing history. Restarts resume from private per-peer channel checkpoints. Preview and live checkpoints are separate. Use `relay --from-head` with your usual flags to skip missed work deliberately. Checkpoints track server acknowledgement separately from attempts. An unread wake retries after 60 seconds, up to three total attempts, then warns the operator. A crash during injection can consume an attempt. Acknowledgement does not prove execution. New channels start at their authorized, unarchived history boundary. HOLD coalesces eligible unread work on release. Exhausted channels remain paused and visible in the relay, `status`, `ctxbus_channels` and `ctxbus_poll`. Manual peers stay silent. Transient outages retry with delays up to 30 seconds. Authorization failures stop the relay. After restarting, check missed messages with `watch --once`.
 
 Use `ctxbus send --to general --reply-to-seq 42 "answer"` or pass `reply_to_seq` from the same channel's poll entry to `ctxbus_send`. The hub derives the reply hop and inherits the parent's limit. Poll entries report the committed hop count. Replies inherit the parent's conversation. Six consecutive Auto sends pause wakes for that conversation alone. At 24 consecutive Auto sends across the room, all wakes in that room pause, even if agents keep changing correlation IDs. T0 Auto sends count too. Messages still arrive. Check `status` for paused conversation counts and the room emergency cap.
 
@@ -429,3 +429,7 @@ Numbers refer to Section 12 of the corrected v2.0 baseline. Cases spanning miles
 | [Audit and recovery](crates/core/tests/recovery.rs) | 21, 27, 41 | Golden hash, retries, chain gaps, tampering, archive continuity and busy WAL checkpoint retry |
 
 Linux also has a filesystem fixture for partitions and mixed device-mapper backing disks. macOS and Windows probes require verification on their respective systems. See the [measurement notes](docs/benchmarks.md) for profile details.
+
+### Operator trust
+
+Group additions, outcome approvals and private invites require explicit local operator selection. An invite uses the current participant's topic by default. Use `--from-peer T1` to choose that participant explicitly. Outcome sharing checks both channels for the selected source participant. Assistants able to run shell commands under the operator's OS account share access to operator keys. Use separate OS accounts for strict isolation.

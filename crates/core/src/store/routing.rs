@@ -488,7 +488,7 @@ impl Store {
                 continue;
             }
             self.session
-                .record(&tx, id, &source, first, r.get("last_seq")?)?;
+                .record(&tx, id, &source, first, r.get("last_seq")?, tier)?;
             let reason: String = r.get("reason")?;
             let parse = |k: &str| -> Result<Option<Value>> {
                 Ok(r.get::<_, Option<String>>(k)?

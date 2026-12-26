@@ -71,7 +71,10 @@ async fn run(mut o: Options) -> Result<()> {
     let administrative = matches!(&o.command,Command::Work{action,..} if action=="reconcile")
         || matches!(
             o.command,
-            Command::Console { .. }
+            Command::Group(args::Group::Add { .. })
+                | Command::Outcome(args::Outcome::Share { .. })
+                | Command::Card { invite: true, .. }
+                | Command::Console { .. }
                 | Command::Session { .. }
                 | Command::Peer(_)
                 | Command::Hold { .. }
@@ -92,7 +95,7 @@ async fn run(mut o: Options) -> Result<()> {
             )
         {
             return Err(
-                "--operator applies to start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile or promote".into(),
+                "--operator applies to group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());
@@ -190,7 +193,18 @@ async fn run(mut o: Options) -> Result<()> {
             room,
             dry_run,
         } => onboarding::connect(&h, &target, room.as_deref(), o.as_peer, dry_run, &display).await,
-        Command::Card { invite } => onboarding::card(&h, o.as_peer, invite),
+        Command::Card { invite, from_peer } => {
+            let sender =
+                if invite {
+                    h.db()?
+                        .registered_peer(&root(), &h.key(root(), false)?.public())?;
+                    Some(from_peer.or(onboarding::read(&h.dir.join("current"))?)
+                    .ok_or("Select a local topic participant with --from-peer ID for the invite")?)
+                } else {
+                    o.as_peer
+                };
+            onboarding::card(&h, sender, invite)
+        }
         Command::Init => {
             h.init()?;
             h.emit(output::init, json!({"database":h.path(),"workspace":h.ws}))
@@ -217,7 +231,7 @@ async fn run(mut o: Options) -> Result<()> {
             }
             if invite {
                 eprintln!(
-                    "Printing a public card. Run ctxbus card --invite as the desired room member for a private device invite."
+                    "Printing a public card. Run ctxbus --operator card --invite --from-peer ID for a private device invite."
                 );
             }
             daemon::start(

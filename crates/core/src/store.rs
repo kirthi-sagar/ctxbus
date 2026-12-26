@@ -47,6 +47,7 @@ pub struct Store {
     workspace: WorkspaceId,
     archive_dir: PathBuf,
     session: ChannelSession,
+    verified_archive: std::cell::RefCell<Option<(CoordinatorEpoch, ArchiveAnchor)>>,
     snapshots: BTreeMap<(RoomId, AccessTier, Seq), Arc<RoomSnapshot>>,
     data_version: i64,
     fence: Option<Arc<std::sync::RwLock<CoordinatorEpoch>>>,
@@ -192,6 +193,7 @@ impl Store {
     /// Only call after a fenced promotion or a committed election.
     pub fn advance_epoch(&mut self, auth: &CommitAuthority, epoch: CoordinatorEpoch) -> Result<()> {
         checked(epoch)?;
+        self.verified_archive.take();
         self.write(auth, |tx, p| {
             admin(p)?;
             if epoch <= auth.coordinator_epoch {

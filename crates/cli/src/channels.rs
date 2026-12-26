@@ -76,8 +76,8 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
     else {
         let _lock = h.lock("init.lock")?;
         let _binding = h.lock("connect.lock")?;
-        let id = h.selected(choice)?;
-        if id.peer == root() {
+        let peer = h.selected_peer(choice)?;
+        if peer == root() {
             return Err("cannot retire T0, the workspace operator".into());
         }
         // Reconstruct the exact managed entry before retirement. Never
@@ -89,7 +89,7 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
             let mut paths = Vec::new();
             for path in [binding, journal] {
                 uninstall::check(&path)?;
-                if onboarding::read(&path)?.as_deref() == Some(id.peer.as_str()) {
+                if onboarding::read(&path)?.as_deref() == Some(peer.as_str()) {
                     paths.push(path);
                 }
             }
@@ -99,7 +99,7 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
             let (path, _) = onboarding::paths(target)?;
             uninstall::check(&path)?;
             let edit = if let Some(old) = onboarding::read(&path)? {
-                let new = uninstall::without_server(target, &old, Some((h, &id.peer)))?;
+                let new = uninstall::without_server(target, &old, Some((h, &peer)))?;
                 if new.is_none() {
                     eprintln!(
                         "Leaving unmatched {target} configuration unchanged. Check its MCP entry."
@@ -111,27 +111,63 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
             };
             disconnect.push((paths, edit));
         }
-        if let Some((mut session, _)) = remote::open(h, &id)? {
-            let (epoch, _) = session.profile().await?;
-            session.retire(epoch).await.map_err(|_|format!("Retirement not acknowledged for {}. Credentials retained. Ask the hub operator to verify revocation.",id.peer))?;
+        let journal = h.dir.join(format!("{peer}.leave.txn"));
+        uninstall::check(&journal)?;
+        let profile = h.dir.join(format!("{peer}.remote"));
+        let key = h.dir.join(format!("{peer}.key"));
+        let prior = onboarding::read(&journal)?;
+        let record = |ack| json!({"workspace":h.ws,"peer_id":peer,"ack":ack});
+        if prior.is_some() || profile.try_exists()? {
+            let saved = prior
+                .as_deref()
+                .map(|s| canonical::parse(s.as_bytes()))
+                .transpose()?;
+            if saved
+                .as_ref()
+                .is_some_and(|v| *v != record(true) && *v != record(false))
+            {
+                return Err("Retirement journal does not match this peer and workspace".into());
+            }
+            if saved != Some(record(true)) && (saved.is_none() || key.try_exists()?) {
+                let id = h.key(peer.clone(), false)?;
+                let (mut session, _) = remote::open(h, &id)?
+                    .ok_or("Missing remote profile. Confirm retirement with hub operator.")?;
+                let result = match session.profile().await {
+                    Ok((epoch, _)) => {
+                        private_write(&journal, &serde_json::to_vec(&record(false))?)?;
+                        session.retire(epoch).await
+                    }
+                    Err(transport::Failure::Auth) if saved.is_some() => {
+                        session.confirm_retired().await
+                    }
+                    Err(e) => Err(e),
+                };
+                result.map_err(|e| format!(
+                    "Retirement not acknowledged for {peer}: {e}. Credentials retained. Retry --as-peer {peer} thread leave or contact the operator."
+                ))?;
+                private_write(&journal, &serde_json::to_vec(&record(true))?)?;
+            }
             // Serialize deletion with background leaf renewal in other clients.
+            let lock_path = h.dir.join(format!("{peer}.profile-lock"));
+            uninstall::check(&lock_path)?;
             let lock = fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .read(true)
                 .write(true)
-                .open(h.dir.join(format!("{}.profile-lock", id.peer)))?;
+                .open(lock_path)?;
             lock.lock()?;
-            fs::remove_file(h.dir.join(format!("{}.remote", id.peer)))?;
-            fs::remove_file(h.dir.join(format!("{}.key", id.peer)))?;
+            for path in [profile, key] {
+                uninstall::check(&path)?;
+                if path.try_exists()? {
+                    fs::remove_file(path)?;
+                }
+            }
         } else {
+            let id = h.key(peer.clone(), false)?;
             let (mut db, mut a) = local_operator(h, &id)?;
-            a.peer_id = id.peer.clone();
+            a.peer_id = peer.clone();
             db.retire_member(&a)?;
-        }
-        let current = h.dir.join("current");
-        if onboarding::read(&current)?.as_deref() == Some(id.peer.as_str()) {
-            fs::remove_file(current)?;
         }
         for (paths, edit) in disconnect {
             if let Some((path, old, body)) = edit {
@@ -146,9 +182,16 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
                 fs::remove_file(path)?;
             }
         }
+        let current = h.dir.join("current");
+        if onboarding::read(&current)?.as_deref() == Some(peer.as_str()) {
+            fs::remove_file(current)?;
+        }
+        if prior.is_some() || journal.try_exists()? {
+            fs::remove_file(journal)?;
+        }
         return h.emit(
             |v| println!("Retired {}", v["peer_id"].as_str().unwrap_or_default()),
-            json!({"peer_id":id.peer,"retired":true}),
+            json!({"peer_id":peer,"retired":true}),
         );
     };
     let cli = cli.unwrap_or_else(detect_cli);
@@ -399,13 +442,8 @@ pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
         Command::Group(Group::Add { channel, peer }) => {
             let (mut db, operator) = local_operator(h, &id)?;
             let room = h.room(&channel)?;
-            if id.peer != root()
-                && !db
-                    .list_channels(&id.peer)?
-                    .iter()
-                    .any(|c| c.room_id == room)
-            {
-                return Err("select a group member or the local operator".into());
+            if id.peer != root() {
+                return Err("group add requires --operator".into());
             }
             let member = resolve(h, &id, &[peer]).await?.remove(0);
             db.add_group_member(&operator, &room, &member)?;
@@ -421,12 +459,19 @@ pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
             a.peer_id = id.peer.clone();
             match action {
                 Outcome::Share {
+                    from_peer,
                     source,
                     key,
                     version,
                     to,
                 } => {
                     let target = h.room(&to)?;
+                    if id.peer != root() {
+                        return Err("outcome share requires --operator".into());
+                    }
+                    if let Some(source_peer) = from_peer {
+                        a.peer_id = PeerId::new(&source_peer)?;
+                    }
                     let seq = db.mark_shareable(
                         &a,
                         &h.room(&source)?,

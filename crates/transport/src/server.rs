@@ -9,7 +9,7 @@ use std::{collections::HashMap, sync::Mutex};
 use tokio::net::TcpListener;
 
 use sha2::{Digest, Sha256};
-const HTTPS_LIMIT: usize = 64;
+const ADMISSION_LIMIT: usize = 64;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const NONCE_LIMIT: usize = 65536;
@@ -48,6 +48,7 @@ struct Live {
 }
 type DashboardRotation = Box<dyn Fn() -> Result<String> + Send + Sync>;
 pub struct Hub {
+    slots: Slots,
     dashboard: std::sync::OnceLock<DashboardRotation>,
     db: Mutex<Store>,
     ca: Arc<Authority>,
@@ -63,6 +64,7 @@ pub(crate) enum Remote {
 impl Hub {
     pub fn new(db: Store, ca: Authority, operator: PeerId) -> Arc<Self> {
         Arc::new(Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(ADMISSION_LIMIT)),
             dashboard: Default::default(),
             db: Mutex::new(db),
             ca: Arc::new(ca),
@@ -198,6 +200,10 @@ impl Hub {
             .map_err(|_| Failure::Auth)?;
             return Ok(Reply::Leaf(issued.ok_or(Failure::Auth)?));
         }
+        // A signed probe can only confirm this exact key is already retired.
+        if matches!(b.op, Op::RetirementStatus) && db.retired_key(&b.peer, &b.key)? {
+            return Ok(Reply::Closed);
+        }
         let peer = db
             .registered_peer(&b.peer, &b.key)
             .map_err(|_| Failure::Auth)?;
@@ -277,6 +283,7 @@ impl Hub {
                     Some(digest),
                 )
             }
+            Op::RetirementStatus => Err(Failure::Auth),
             Op::Profile => Ok(Reply::Profile {
                 epoch,
                 role: db.enrollment_role(&b.peer)?,
@@ -301,8 +308,7 @@ impl Hub {
                     return Err(Failure::Protocol);
                 }
                 if after < db.archive_anchor()?.seq {
-                    db.verify_chain()?;
-                    let anchor = db.archive_anchor()?.seq;
+                    let anchor = db.verified_boundary()?.seq;
                     let mut snap = db.snapshot_page(&b.peer, &room, false, None)?;
                     return Ok(Reply::Page(vec![Update::Snapshot {
                         room,
@@ -492,6 +498,13 @@ async fn serve_request(
     )
     .await;
 }
+type Slots = Arc<tokio::sync::Semaphore>;
+fn reserve(slots: &Slots) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+    slots.clone().try_acquire_owned().ok().map(Arc::new)
+}
+async fn quic_deadline<T>(io: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(REQUEST_TIMEOUT, io).await.ok()
+}
 pub struct Listeners {
     pub address: SocketAddr,
     tls: ServerConfig,
@@ -509,22 +522,24 @@ impl Listeners {
         tls.cert_resolver = keys.clone();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls.clone()));
         let backend = hub.clone();
+        let shared = hub.slots.clone();
         let https = tokio::spawn(async move {
-            let slots = Arc::new(tokio::sync::Semaphore::new(HTTPS_LIMIT));
+            // Reserve bounded headroom to deliver Busy without admitting work.
+            let overflow = Arc::new(tokio::sync::Semaphore::new(8));
             let mut refresh = tokio::time::interval(Duration::from_secs(900));
             loop {
                 let (socket, _) = tokio::select! {
                     res=tcp.accept()=>match res {Ok(pair)=>pair,Err(_)=>break},
                     _=refresh.tick()=>{if let Err(e)=keys.refresh(now()){eprintln!("Hub leaf renewal failed: {e}");}continue;}
                 };
-                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                let permit = reserve(&shared);
+                let Some(connection) = permit.clone().or_else(|| reserve(&overflow)) else {
                     continue;
                 };
                 let acceptor = acceptor.clone();
                 let hub = backend.clone();
                 tokio::spawn(async move {
-                    let permit = Arc::new(permit);
-                    let _connection = permit.clone();
+                    let _connection = connection;
                     let Ok(Ok(stream)) =
                         tokio::time::timeout(Duration::from_secs(5), acceptor.accept(socket)).await
                     else {
@@ -541,6 +556,9 @@ impl Listeners {
                     let app = Router::new().route(
                         "/v2",
                         post(move |data: Bytes| async move {
+                            let Some(permit) = permit else {
+                                return axum::Json(Reply::Busy).into_response();
+                            };
                             let reply = hub
                                 .dispatch_reserved(remote, data.to_vec(), Some(permit))
                                 .await;
@@ -591,6 +609,8 @@ impl Listeners {
         let listener = ep.clone();
         let accepting = self.accepting.clone();
         let hub = self.hub.clone();
+        let slots = hub.slots.clone();
+        let connections = Arc::new(tokio::sync::Semaphore::new(ADMISSION_LIMIT * 2));
         tokio::spawn(async move {
             while let Some(incoming) = listener.accept().await {
                 let mut enabled = accepting.subscribe();
@@ -598,9 +618,17 @@ impl Listeners {
                     incoming.ignore();
                     continue;
                 }
+                let Some(connection) = reserve(&connections) else {
+                    incoming.refuse();
+                    continue;
+                };
+                let slots = slots.clone();
                 let hub = hub.clone();
                 tokio::spawn(async move {
-                    let Ok(conn) = incoming.await else { return };
+                    let _connection = connection;
+                    let Ok(Ok(conn)) = tokio::time::timeout(HEADER_TIMEOUT, incoming).await else {
+                        return;
+                    };
                     let cert = conn
                         .peer_identity()
                         .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
@@ -614,14 +642,37 @@ impl Listeners {
                             }
                             result=conn.accept_bi()=>match result{Ok(pair)=>pair,Err(_)=>break}
                         };
+                        let Some(permit) = reserve(&slots) else {
+                            // Drain inline without buffering the body. Stopping recv early
+                            // would interrupt the client's write before it reads Busy.
+                            let drained = quic_deadline(async {
+                                let mut remaining = MAX;
+                                while let Some(chunk) = recv.read_chunk(8192, true).await.ok()? {
+                                    remaining = remaining.checked_sub(chunk.bytes.len())?;
+                                }
+                                Some(())
+                            })
+                            .await;
+                            if drained != Some(Some(())) {
+                                continue;
+                            }
+                            if let Ok(bytes) = encode(&Reply::Busy) {
+                                let _ = quic_deadline(send.write_all(&bytes)).await;
+                                let _ = send.finish();
+                            }
+                            continue;
+                        };
                         let hub = hub.clone();
                         let remote = Remote::Network(cert.clone());
                         tokio::spawn(async move {
-                            let Ok(data) = recv.read_to_end(MAX).await else {
+                            let Some(Ok(data)) = quic_deadline(recv.read_to_end(MAX)).await else {
                                 return;
                             };
-                            if let Ok(bytes) = encode(&hub.dispatch(remote, data).await) {
-                                let _ = send.write_all(&bytes).await;
+                            if let Ok(bytes) = encode(
+                                &hub.dispatch_reserved(remote, data, Some(permit.clone()))
+                                    .await,
+                            ) {
+                                let _ = quic_deadline(send.write_all(&bytes)).await;
                                 let _ = send.finish();
                             }
                         });
@@ -645,11 +696,8 @@ impl Drop for Listeners {
 /// Remote operator access requires a cluster-issued, non-revoked client leaf
 /// in addition to the dashboard session. Reject bare TCP on remote binds.
 pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authority>) -> Result<()> {
-    if listener.local_addr()?.ip().is_loopback() {
-        axum::serve(listener, app).await?;
-        return Ok(());
-    }
-    let slots = Arc::new(tokio::sync::Semaphore::new(HTTPS_LIMIT));
+    let local = listener.local_addr()?.ip().is_loopback();
+    let slots = Arc::new(tokio::sync::Semaphore::new(ADMISSION_LIMIT));
     loop {
         let (socket, _) = listener.accept().await?;
         let Ok(permit) = slots.clone().try_acquire_owned() else {
@@ -659,6 +707,18 @@ pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authori
         let app = app.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            if local {
+                let svc = hyper_util::service::TowerToHyperService::new(app);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(300),
+                    hyper::server::conn::http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(HEADER_TIMEOUT)
+                        .serve_connection(hyper_util::rt::TokioIo::new(socket), svc),
+                )
+                .await;
+                return;
+            }
             let Ok(cfg) = ca.tls() else { return };
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
             let Ok(Ok(stream)) =
@@ -854,14 +914,30 @@ async fn signed_replay_is_denied_even_when_hub_is_busy() {
     ));
 }
 #[tokio::test]
-async fn https_admission_is_bounded() {
-    let s = tokio::sync::Semaphore::new(HTTPS_LIMIT);
-    let _all = s.try_acquire_many(64).unwrap();
-    assert!(s.try_acquire().is_err());
+async fn https_and_quic_share_hub_admission() {
+    let (dir, db, root) = fixtures::fixture();
+    let hub = Hub::new(
+        db,
+        Authority::initialize(&dir.path().join("ca")).unwrap(),
+        root.peer_id,
+    );
+    let https = hub.slots.clone();
+    let quic = hub.slots.clone();
+    let _all = https.try_acquire_many(63).unwrap();
+    let stream = reserve(&quic).unwrap();
+    assert!(reserve(&https).is_none());
+    drop(stream);
+    assert!(reserve(&https).is_some());
     assert_eq!(HEADER_TIMEOUT.as_secs(), 5);
     assert_eq!(REQUEST_TIMEOUT.as_secs(), 15);
 }
 
+#[tokio::test(start_paused = true)]
+async fn stalled_quic_read_expires() {
+    let start = tokio::time::Instant::now();
+    assert!(quic_deadline(std::future::pending::<()>()).await.is_none());
+    assert_eq!(start.elapsed(), REQUEST_TIMEOUT);
+}
 #[tokio::test(start_paused = true)]
 async fn incomplete_headers_and_stalled_bodies_expire() {
     use tokio::io::AsyncWriteExt;

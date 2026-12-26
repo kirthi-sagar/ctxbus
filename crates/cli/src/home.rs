@@ -141,6 +141,9 @@ impl Home {
         Ok(Arc::new(transport::Identity::load_or_create(&path, id)?))
     }
     pub fn selected(&self, choice: Option<String>) -> Result<Arc<transport::Identity>> {
+        self.key(self.selected_peer(choice)?, false)
+    }
+    pub fn selected_peer(&self, choice: Option<String>) -> Result<PeerId> {
         let explicit = choice.or_else(|| std::env::var("CTXBUS_PEER").ok());
         let name=match explicit {
             Some(s)=>s,
@@ -148,7 +151,7 @@ impl Home {
                 .filter(|s|s.trim()!="T0")
                 .ok_or("No selected terminal. Run ctxbus setup or ctxbus connect <cli>, select --as-peer ID, or explicitly select T0 for operator access.")?,
         };
-        self.key(PeerId::new(name.trim())?, false)
+        Ok(PeerId::new(name.trim())?)
     }
     pub fn hardware(&self, disk: Option<String>) -> Result<HardwareProfile> {
         let mut h = HardwareProfile::detect(&ProbeConfig {
@@ -175,17 +178,54 @@ impl Home {
     }
     pub fn init(&self) -> Result<()> {
         let _lock = self.lock("init.lock")?;
-        if self.path().try_exists()? {
+        let dir = self.dir.canonicalize()?;
+        let txn = dir.join("init.txn");
+        let ca = dir.join("ca");
+        let keyfile = dir.join("T0.key");
+        for path in [&txn, &ca, &keyfile, &dir.join("bus.db")] {
+            uninstall::check(path)?;
+        }
+        let db_exists = self.path().try_exists()?;
+        let key_exists = keyfile.try_exists()?;
+        if let Some(record) = onboarding::read(&txn)? {
+            if record != self.ws.as_str()
+                || (db_exists && !key_exists)
+                || (key_exists && !ca.try_exists()?)
+            {
+                return Err(
+                    "Inconsistent initialization. Restore matching workspace files from backup."
+                        .into(),
+                );
+            }
+        } else if db_exists || key_exists || ca.try_exists()? {
+            if !db_exists || !key_exists {
+                return Err("Workspace database or T0.key missing. Restore your database, key and CA from backup before starting.".into());
+            }
             self.ca()?;
-            let db = self.db()?;
-            db.registered_peer(&root(), &self.key(root(), false)?.public())?;
+            self.db()?
+                .registered_peer(&root(), &self.key(root(), false)?.public())?;
+            return Ok(());
+        } else {
+            for entry in fs::read_dir(&self.dir)? {
+                let path = entry?.path();
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext == "key" || ext == "remote")
+                    || path.ends_with("bus.db-wal")
+                    || path.ends_with("bus.db-shm")
+                {
+                    return Err("Workspace contains existing credentials or database remnants. Restore the original workspace or use a new workspace.".into());
+                }
+            }
+            private_write(&txn, self.ws.as_str().as_bytes())?;
+        }
+        transport::Authority::initialize(&ca)?;
+        let key = self.key(root(), !key_exists)?;
+        let mut db = self.open()?;
+        if db.registered_peer(&root(), &key.public()).is_ok() {
+            fs::remove_file(txn)?;
             return Ok(());
         }
-        if self.dir.join("T0.key").try_exists()? {
-            return Err("Workspace database missing. Restore your database and CA from backup before starting.".into());
-        }
-        transport::Authority::initialize(&self.dir.join("ca"))?;
-        let key = self.key(root(), true)?;
         let reg = PeerRegistration {
             id: root(),
             device_id: DeviceId::fresh(),
@@ -195,7 +235,8 @@ impl Home {
             public_key: key.public(),
             hardware: self.hardware(None)?,
         };
-        self.open()?.bootstrap_admin(&reg)?;
+        db.bootstrap_admin(&reg)?;
+        fs::remove_file(txn)?;
         Ok(())
     }
     pub fn lock(&self, name: &str) -> Result<fs::File> {

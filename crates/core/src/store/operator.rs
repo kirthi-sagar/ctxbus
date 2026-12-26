@@ -44,6 +44,10 @@ impl Store {
         Ok(labels)
     }
 
+    /// Confirm only the exact retired identity after a lost retirement reply.
+    pub fn retired_key(&self, peer: &PeerId, key: &[u8; 32]) -> Result<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM peers WHERE workspace_id=?1 AND peer_id=?2 AND unhex(public_key_ed25519)=?3 AND revoked_at_ms IS NOT NULL)",params![self.workspace.as_str(),peer.as_str(),key],|r|r.get(0))?)
+    }
     pub fn retire_member(&mut self, a: &CommitAuthority) -> Result<()> {
         self.write(a, |tx, p| {
             if p.tier != AccessTier::Member {
@@ -161,8 +165,14 @@ impl Store {
                 .is_ok_and(|acl| acl.readable(&e.room_id, e.visibility_tier))
                 && e.seq > channels::joined(&tx, &p.peer_id, &e.room_id)?
             {
-                self.session
-                    .record(&tx, &p.peer_id, &e.room_id, e.seq, e.seq)?;
+                self.session.record(
+                    &tx,
+                    &p.peer_id,
+                    &e.room_id,
+                    e.seq,
+                    e.seq,
+                    e.visibility_tier,
+                )?;
                 feed.push(object!({"seq":e.seq,"room":e.room_id.canonical(),"peer":e.origin_peer_id,"kind":e.event_kind,"data":e.payload["data"]}));
             }
         }

@@ -16,7 +16,7 @@ pub struct Options {
     /// Signing terminal (defaults to CTXBUS_PEER or last registration).
     #[arg(long, global = true)]
     pub as_peer: Option<String>,
-    /// Explicit T0 authority for start, watch, peers, status, hold, token, peer revoke, console, session and promote.
+    /// Explicit T0 authority for administrative commands, approvals and private invites.
     #[arg(long, global = true, conflicts_with = "as_peer")]
     pub operator: bool,
     #[command(subcommand)]
@@ -97,6 +97,10 @@ pub enum Command {
     },
     /// Print connection instructions without credentials unless requested.
     Card {
+        /// Select the local participant whose topic the operator invites into.
+        #[arg(long, requires = "invite")]
+        from_peer: Option<String>,
+        /// Mint a private token (requires explicit local operator approval).
         #[arg(long)]
         invite: bool,
     },
@@ -117,7 +121,7 @@ pub enum Command {
         /// Hub address (local 127.0.0.1:8788, other workspaces use a free loopback port).
         #[arg(long)]
         lan: Option<SocketAddr>,
-        /// Print a public connection card. Use card --invite for a private credential.
+        /// Print a public connection card. Use --operator card --invite for a private credential.
         #[arg(long)]
         invite: bool,
         #[arg(long, default_value = "shared:general")]
@@ -291,7 +295,11 @@ pub enum Group {
 }
 #[derive(Subcommand)]
 pub enum Outcome {
+    /// Requires explicit local operator approval.
     Share {
+        /// Participant authorized in both channels. Requires operator approval.
+        #[arg(long)]
+        from_peer: Option<String>,
         source: String,
         key: String,
         #[arg(long)]

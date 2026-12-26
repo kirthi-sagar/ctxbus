@@ -498,6 +498,9 @@ fn tool_choices() -> (String, String) {
 
 pub async fn setup(h: &Home, display: &display::DisplayArgs, foreground: bool) -> Result<()> {
     eprintln!(
+        "Assistants with shell access under your OS account share access to operator keys. Use separate OS accounts for strict isolation."
+    );
+    eprintln!(
         "Hub options\n  local  Use this computer only\n  lan    Host for other computers on your network\n  join   Connect to another hub"
     );
     let mode = loop {
@@ -551,7 +554,9 @@ pub async fn setup(h: &Home, display: &display::DisplayArgs, foreground: bool) -
     };
     let install = confirm("Configure MCP and install the skill? (yes/no)", "yes")?;
     if mode == "lan" {
-        eprintln!("For a private five-minute device invite, run ctxbus card --invite after setup.");
+        eprintln!(
+            "For a private five-minute device invite, run ctxbus --operator card --invite after setup."
+        );
     }
     if mode == "join" {
         let token = secret()?;

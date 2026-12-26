@@ -859,6 +859,12 @@ pub async fn probe_lanes(
     result
 }
 impl Session {
+    pub async fn confirm_retired(&mut self) -> Result<()> {
+        match self.exchange(Op::RetirementStatus).await? {
+            Reply::Closed => Ok(()),
+            _ => Err(Failure::Protocol),
+        }
+    }
     pub async fn profile(&mut self) -> Result<(u64, EnrollmentRole)> {
         match self.call(Op::Profile).await? {
             Reply::Profile { epoch, role } => Ok((epoch, role)),

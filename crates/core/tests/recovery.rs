@@ -108,7 +108,9 @@ fn multi_segment_archive_continuity_and_exact_file_integrity() {
     let mut bytes = fs::read(&a.path).unwrap();
     bytes.pop();
     fs::write(&a.path, &bytes).unwrap();
+    assert_eq!(db.verified_boundary().unwrap().seq, 4);
     assert!(db.verify_chain().is_err());
+    assert!(db.verified_boundary().is_err());
 }
 #[test]
 fn busy_reader_defers_truncation_without_losing_commits() {
@@ -416,4 +418,17 @@ fn upgrade_v3_preserves_chain_and_replays_group_transaction_after_restart() {
         db.room_request(&admin, request("design")),
         Err(Error::Denied)
     ));
+}
+
+#[test]
+fn advancing_archive_boundary_requires_fresh_verification() {
+    let (_d, mut db, root) = fixture();
+    for i in 0..3 {
+        db.put_fact(&root, fact("x", "value", i)).unwrap();
+    }
+    db.archive(&root, 1).unwrap();
+    assert_eq!(db.verified_boundary().unwrap().seq, 1);
+    let next = db.archive(&root, 2).unwrap();
+    fs::write(next.path, b"invalid").unwrap();
+    assert!(db.verified_boundary().is_err());
 }

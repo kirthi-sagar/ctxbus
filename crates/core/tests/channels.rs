@@ -869,3 +869,45 @@ fn operator_provisions_separate_executions_without_resetting_taint() {
         Err(Error::FlowDenied { .. })
     ));
 }
+
+#[test]
+fn narrowest_read_tier_survives_reopen_and_blocks_plain_dm_to_group_member() {
+    let (dir, mut db, root) = fixture();
+    let reg = peer("privileged", "A:a", AccessTier::RoomOwner);
+    db.register_peer(&root, &reg).unwrap();
+    let privileged = auth(&reg);
+    let ordinary = join(&mut db, &root, "ordinary", "A:a");
+    let group = db
+        .create_group(
+            &root,
+            "team",
+            &[privileged.peer_id.clone(), ordinary.peer_id.clone()],
+        )
+        .unwrap();
+    let dm = db.ensure_dm(&privileged, &ordinary.peer_id).unwrap();
+    let mut restricted = fact("secret", "hidden", 0);
+    restricted.visibility_tier = Some(AccessTier::RoomOwner);
+    db.publish_channel(&root, &group, restricted, None).unwrap();
+    let mut e = message();
+    e.to_room = dm;
+    e.origin_peer_id = privileged.peer_id.clone();
+    e.access_tier = AccessTier::RoomOwner;
+    submit(&mut db, &privileged, &e).unwrap();
+    assert_eq!(
+        db.snapshot(&privileged.peer_id, &group)
+            .unwrap()
+            .facts
+            .len(),
+        1
+    );
+    write(&mut db, &root, &group, "ordinary").unwrap();
+    db.events_after(&privileged.peer_id, &group, 2, 10).unwrap();
+    drop(db);
+    let mut db = reopen(&dir);
+    e.message_id = MessageId::fresh();
+    e.idempotency_key = e.message_id.to_string();
+    assert!(matches!(
+        submit(&mut db, &privileged, &e),
+        Err(Error::FlowDenied { .. })
+    ));
+}

@@ -56,7 +56,7 @@ impl Store {
         let anchor = self.archive_anchor()?.seq;
         let gap = (after < anchor).then_some(anchor);
         if gap.is_some() {
-            self.verify_chain()?;
+            self.verified_boundary()?;
         }
         let head = self.room_head(room)?;
         let page = self.events_after(&p.peer_id, room, after.max(anchor), limit.min(512))?;

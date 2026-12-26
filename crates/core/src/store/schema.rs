@@ -101,6 +101,7 @@ impl Store {
             db,
             workspace: config.workspace,
             archive_dir: archive.into(),
+            verified_archive: Default::default(),
             snapshots: BTreeMap::new(),
             session: ChannelSession(Uuid::nil()),
             data_version: 0,

@@ -215,14 +215,58 @@ struct Bell {
     hops: u64,
     limit: u64,
 }
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Attempts {
+    seq: u64,
+    count: u64,
+    last_ms: u64,
+}
+impl Attempts {
+    fn load(saved: &BTreeMap<String, u64>, room: &str) -> Self {
+        let field = |key| {
+            saved
+                .get(&format!("*{key}:{room}"))
+                .copied()
+                .unwrap_or_default()
+        };
+        Self {
+            seq: field("seq"),
+            count: field("count"),
+            last_ms: field("last"),
+        }
+    }
+    fn save(self, saved: &mut BTreeMap<String, u64>, room: &str) {
+        for (key, value) in [
+            ("seq", self.seq),
+            ("count", self.count),
+            ("last", self.last_ms),
+        ] {
+            saved.insert(format!("*{key}:{room}"), value);
+        }
+    }
+    fn due(self, seq: u64, time: u64) -> bool {
+        seq != self.seq || (self.count < 3 && time.saturating_sub(self.last_ms) >= 60_000)
+    }
+}
 #[derive(Default)]
 struct Cursor {
+    attempts: Attempts,
+    warned_seq: Option<u64>,
     after: u64,
     pending: Option<Bell>,
     last: Option<Instant>,
     exhausted: Option<(bool, bool, u64)>,
 }
 impl Cursor {
+    fn escalation(&mut self, seq: u64) -> Option<String> {
+        if self.attempts.seq != seq || self.attempts.count < 3 || self.warned_seq == Some(seq) {
+            return None;
+        }
+        self.warned_seq = Some(seq);
+        Some(format!(
+            "seq={seq} assistant has not acknowledged after three wake attempts. Retries paused. Check the assistant and inbox manually."
+        ))
+    }
     fn discovered(head: u64, baseline_done: bool) -> Self {
         Self::at(if baseline_done { 0 } else { head })
     }
@@ -234,7 +278,14 @@ impl Cursor {
         }
     }
     fn observe(&mut self, peer: &PeerId, row: &Notification, max_hops: u8) {
-        let floor = row.archive_anchor_seq.max(row.joined_seq);
+        let floor = row
+            .archive_anchor_seq
+            .max(row.joined_seq)
+            .max(row.applied_seq);
+        if self.attempts.seq <= floor {
+            self.attempts = Attempts::default();
+            self.warned_seq = None;
+        }
         self.after = self.after.max(floor);
         self.pending = self.pending.filter(|b| b.seq > floor);
         if row.state == NotificationState::BudgetExhausted {
@@ -262,8 +313,6 @@ impl Cursor {
             // The server no longer has an eligible unread event (ack or ACL change).
             self.pending = None;
         }
-        // Advance only after a wake. Exhausting one conversation can expose
-        // an earlier, still unread message in another conversation.
     }
 }
 #[derive(Debug, PartialEq)]
@@ -425,7 +474,7 @@ pub async fn run(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     }
 }
 
-// A checkpoint records completed doorbells, never merely observed heads.
+// Legacy room keys hold floors. Reserved * keys hold unacknowledged wake attempts.
 // Preview and live progress are independent. Serialize only file updates across
 // simultaneous channel-specific relays, without holding locks during network I/O.
 struct Progress {
@@ -490,15 +539,41 @@ impl Progress {
                     if from_head {
                         *seq = row.head_seq;
                     }
-                    (row.room_id.clone(), Cursor::at(*seq))
+                    let mut cursor = Cursor::at(*seq);
+                    let channel = row.room_id.canonical();
+                    if from_head {
+                        Attempts::default().save(saved, &channel);
+                    }
+                    cursor.attempts = Attempts::load(saved, &channel);
+                    (row.room_id.clone(), cursor)
                 })
                 .collect()
         })
     }
-    fn rang(&self, channel: &str, seq: u64) -> Result<()> {
+    fn acknowledge(&self, channel: &str, floor: u64) -> Result<()> {
         self.update(|saved| {
             let value = saved.entry(channel.to_owned()).or_default();
-            *value = (*value).max(seq);
+            *value = (*value).max(floor);
+            if Attempts::load(saved, channel).seq <= floor {
+                Attempts::default().save(saved, channel);
+            }
+        })
+    }
+    // Reserve before any keystroke. A crash may consume an attempt but
+    // concurrent relays cannot both spend the final attempt.
+    fn reserve(&self, channel: &str, seq: u64, time: u64) -> Result<(Attempts, bool)> {
+        self.update(|saved| {
+            let old = Attempts::load(saved, channel);
+            if seq <= saved.get(channel).copied().unwrap_or_default() || !old.due(seq, time) {
+                return (old, false);
+            }
+            let next = Attempts {
+                seq,
+                count: if old.seq == seq { old.count + 1 } else { 1 },
+                last_ms: time,
+            };
+            next.save(saved, channel);
+            (next, true)
         })
     }
 }
@@ -580,7 +655,11 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             let cursor = cursors
                 .entry(room.clone())
                 .or_insert_with(|| Cursor::discovered(row.head_seq, baseline_done));
+            let previous_floor = cursor.after;
             cursor.observe(source.peer(), &row, o.max_hops);
+            if cursor.after > previous_floor {
+                progress.acknowledge(&channel, cursor.after)?;
+            }
             if row.state == NotificationState::Denied {
                 return Err("relay notification access denied".into());
             }
@@ -623,6 +702,12 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 continue;
             }
             let Some(b) = cursor.pending else { continue };
+            if !cursor.attempts.due(b.seq, now() as u64) {
+                if let Some(reason) = cursor.escalation(b.seq) {
+                    eprintln!("{channel} {reason}");
+                }
+                continue;
+            }
             let action = decide_action(
                 &o,
                 &channel,
@@ -650,12 +735,23 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 }
                 Action::Skip => cursor.pending = None,
                 Action::Ring(line) => {
-                    if !o.dry_run
-                        && let Some(d) = &driver
-                    {
+                    let live = driver.as_ref().filter(|_| !o.dry_run);
+                    if let Some(d) = live {
                         if !retry(async || source.ready(room, b, o.max_hops).await).await? {
                             continue;
                         }
+                        if d.capture_tail()? != tail {
+                            changed = Instant::now();
+                            break;
+                        }
+                    }
+                    let (attempts, granted) = progress.reserve(&channel, b.seq, now() as u64)?;
+                    cursor.attempts = attempts;
+                    if !granted {
+                        continue;
+                    }
+                    cursor.warned_seq = None;
+                    if let Some(d) = live {
                         if d.capture_tail()? != tail {
                             changed = Instant::now();
                             break;
@@ -675,8 +771,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                         d.inject(None)?;
                         injection.confirmed = true;
                     }
-                    progress.rang(&channel, b.seq)?;
-                    cursor.after = b.seq;
+
                     if o.dry_run {
                         println!("{channel} seq={} Ring({line:?})", b.seq);
                     }
@@ -787,6 +882,7 @@ mod tests {
     }
     fn notification(seq: u64) -> Notification {
         Notification {
+            applied_seq: 0,
             room_id: ROOM.parse().unwrap(),
             head_seq: seq,
             held: false,
@@ -803,6 +899,48 @@ mod tests {
                 max_hops: 6,
             }),
         }
+    }
+    #[test]
+    fn durable_attempts_escalate_once_until_new_work_or_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Home {
+            dir: dir.path().to_owned(),
+            ws: WorkspaceId::default(),
+            json: false,
+        };
+        let me = PeerId::new("T1").unwrap();
+        let p = Progress::open(&h, &me, false).unwrap();
+        let mut row = notification(7);
+        let room = row.room_id.canonical();
+        fs::write(&p.path, json!({room.clone():5}).to_string()).unwrap();
+        for n in 0..3 {
+            let time = 10 + n * 60000;
+            let (attempts, ok) = p.reserve(&room, 7, time).unwrap();
+            assert!(ok);
+            assert_eq!(attempts.count, n + 1);
+            assert!(!p.reserve(&room, 7, time + 59999).unwrap().1);
+        }
+        let mut cursor = p
+            .attach(std::slice::from_ref(&row), true, false)
+            .unwrap()
+            .remove(&row.room_id)
+            .unwrap();
+        assert_eq!(cursor.after, 5);
+        assert!(cursor.escalation(7).unwrap().contains("not acknowledged"));
+        assert!(cursor.escalation(7).is_none());
+        assert!(!p.reserve(&room, 7, 999999).unwrap().1);
+        let (next, ok) = p.reserve(&room, 8, 999999).unwrap();
+        assert!(ok && next.count == 1);
+        cursor.attempts = next;
+        cursor.observe(&me, &notification(8), 6);
+        row.head_seq = 8;
+        row.applied_seq = 8;
+        row.latest = None;
+        row.state = NotificationState::NoUnread;
+        cursor.observe(&me, &row, 6);
+        assert!(cursor.pending.is_none() && cursor.attempts.count == 0);
+        p.acknowledge(&room, cursor.after).unwrap();
+        assert!(!p.reserve(&room, 8, 1111111).unwrap().1);
     }
     #[test]
     fn startup_skips_history_but_new_channel_rings_first_message() {

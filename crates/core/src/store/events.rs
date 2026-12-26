@@ -489,7 +489,18 @@ impl Store {
         drop(rows);
         drop(stmt);
         if let (Some(first), Some(last)) = (page.events.first(), page.events.last()) {
-            self.session.record(&tx, id, room, first.seq, last.seq)?;
+            self.session.record(
+                &tx,
+                id,
+                room,
+                first.seq,
+                last.seq,
+                page.events
+                    .iter()
+                    .map(|e| e.visibility_tier)
+                    .min()
+                    .ok_or(Error::Schema)?,
+            )?;
         }
         self.finish_read(tx)?;
         Ok(page)

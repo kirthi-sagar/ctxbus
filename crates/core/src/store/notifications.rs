@@ -56,6 +56,8 @@ pub struct Notification {
     pub budget: Budget,
     pub archive_anchor_seq: Seq,
     pub joined_seq: Seq,
+    #[serde(default)]
+    pub applied_seq: Seq,
     pub latest: Option<Doorbell>,
 }
 
@@ -83,7 +85,7 @@ impl Store {
             "SELECT a.room_id,r.head_seq,a.joined_seq,
              EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||a.room_id) AND meta_value='1'),
              e.seq,e.origin_peer_id,json_extract(e.payload_json,'$.data.target_peer_id'),
-             e.hop_count,e.max_hops,CAST(coalesce(budget.meta_value,0) AS INTEGER)>=?9,CAST(coalesce(paused.meta_value,0) AS INTEGER)
+             e.hop_count,e.max_hops,CAST(coalesce(budget.meta_value,0) AS INTEGER)>=?9,CAST(coalesce(paused.meta_value,0) AS INTEGER),coalesce(c.applied_seq,0)
              FROM room_acl a JOIN rooms r USING(workspace_id,room_id)
              LEFT JOIN sync_cursors c USING(workspace_id,room_id,peer_id)
              LEFT JOIN cluster_meta budget ON budget.meta_key='exchange:'||a.room_id
@@ -155,6 +157,7 @@ impl Store {
                 room_id: row.get::<_, String>(0)?.parse()?,
                 head_seq: row.get(1)?,
                 joined_seq: row.get(2)?,
+                applied_seq: row.get(11)?,
                 held,
                 archive_anchor_seq: anchor,
                 latest,

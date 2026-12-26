@@ -314,8 +314,14 @@ impl Store {
         let floor = channels::joined(&tx, id, room)?;
         let item = item.filter(|v| v.updated_by_seq > floor);
         if let Some(v) = &item {
-            self.session
-                .record(&tx, id, room, v.updated_by_seq, v.updated_by_seq)?;
+            self.session.record(
+                &tx,
+                id,
+                room,
+                v.updated_by_seq,
+                v.updated_by_seq,
+                v.visibility_tier,
+            )?;
         }
         self.finish_read(tx)?;
         Ok(item)
@@ -840,8 +846,18 @@ impl Store {
 
     fn record_snapshot(&self, tx: Transaction<'_>, id: &PeerId, snap: &RoomSnapshot) -> Result<()> {
         if let Some(first) = snap.facts.values().map(|r| r.updated_by_seq).min() {
-            self.session
-                .record(&tx, id, &snap.room_id, first, snap.seq)?;
+            self.session.record(
+                &tx,
+                id,
+                &snap.room_id,
+                first,
+                snap.seq,
+                snap.facts
+                    .values()
+                    .map(|f| f.visibility_tier)
+                    .min()
+                    .ok_or(Error::Schema)?,
+            )?;
         }
         self.finish_read(tx)
     }

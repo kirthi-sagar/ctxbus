@@ -529,7 +529,12 @@ fn direct_and_group_channels_keep_history_private() {
             .status
             .success()
     );
-    h.ok(&["--as-peer", "T1", "group", "add", group, "T3"]);
+    assert!(
+        !h.raw(&["--as-peer", "T1", "group", "add", group, "T3"])
+            .status
+            .success()
+    );
+    h.ok(&["--operator", "group", "add", group, "T3"]);
     h.ok(&["--as-peer", "T1", "send", "--to", group, "after join"]);
     let recent = h
         .ok(&["--as-peer", "T3", "watch", "--once", "--room", group])
@@ -613,11 +618,28 @@ fn operator_shares_only_the_approved_fact() {
             .status
             .success()
     );
+    assert!(
+        !h.raw(&[
+            "--as-peer",
+            "T1",
+            "outcome",
+            "share",
+            source,
+            "api",
+            "--version",
+            "1",
+            "--to",
+            target
+        ])
+        .status
+        .success()
+    );
     let mark = h.ok(&[
-        "--as-peer",
-        "T1",
+        "--operator",
         "outcome",
         "share",
+        "--from-peer",
+        "T1",
         source,
         "api",
         "--version",
