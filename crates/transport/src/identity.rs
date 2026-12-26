@@ -86,18 +86,27 @@ impl Token {
     }
 }
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
+    let mut file = local::private_file(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
 }
+pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(MessageId::fresh().to_string());
+    let mut f = local::private_file(&tmp)?;
+    let result = (|| -> Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 pub struct Authority {
     pub(crate) root: Vec<u8>,
     issuer: Issuer<'static, KeyPair>,
@@ -147,7 +156,10 @@ impl Authority {
         self.root.clone()
     }
     pub(crate) fn issue(&self, key: [u8; 32]) -> Result<Vec<u8>> {
-        let params = self.leaf(false)?;
+        self.issue_at(key, now())
+    }
+    fn issue_at(&self, key: [u8; 32], at: i64) -> Result<Vec<u8>> {
+        let params = self.leaf(false, at)?;
         let expires = params.not_after.unix_timestamp() * 1000;
         let cert = params.signed_by(&Public(key), &self.issuer)?.der().to_vec();
         write_new(
@@ -156,7 +168,7 @@ impl Authority {
         )?;
         Ok(cert)
     }
-    fn leaf(&self, server: bool) -> Result<CertificateParams> {
+    fn leaf(&self, server: bool, at: i64) -> Result<CertificateParams> {
         let names: Vec<String> = if server {
             vec!["ctxbus.internal".into()]
         } else {
@@ -171,7 +183,7 @@ impl Authority {
                 "ctxbus peer"
             },
         );
-        let t = time::OffsetDateTime::now_utc();
+        let t = time::OffsetDateTime::from_unix_timestamp(at / 1000).map_err(|_| Failure::Auth)?;
         p.not_before = t - time::Duration::minutes(1);
         p.not_after = t + time::Duration::hours(24);
         p.extended_key_usages = vec![if server {
@@ -185,21 +197,48 @@ impl Authority {
         Ok(p)
     }
     pub(crate) fn check_leaf(&self, cert: &[u8], key: &[u8; 32]) -> Result<()> {
+        self.check_at(cert, key, now())
+    }
+    fn check_at(&self, cert: &[u8], key: &[u8; 32], at: i64) -> Result<()> {
         let record = fs::read(self.dir.join(canonical::digest(cert))).map_err(|_| Failure::Auth)?;
         let (stored, expires): ([u8; 32], i64) = decode(&record)?;
-        if stored != *key || expires <= now() {
+        if stored != *key || expires <= at {
             return Err(Failure::Auth);
         }
         Ok(())
     }
+    // Hub dispatch serializes renewals. Keep the old credential valid until
+    // expiry so a dropped reply can retrieve the same successor.
+    pub(crate) fn renew(&self, cert: &[u8], key: [u8; 32], at: i64) -> Result<Vec<u8>> {
+        self.check_at(cert, &key, at)?;
+        if leaf_expiry_ms(cert)? - at > RENEW_WINDOW_MS {
+            return Err(Failure::Auth);
+        }
+        let path = self
+            .dir
+            .join(canonical::digest(cert))
+            .with_extension("next");
+        if path.try_exists()? {
+            let leaf = fs::read(path)?;
+            self.check_at(&leaf, &key, at)?;
+            return Ok(leaf);
+        }
+        let leaf = self.issue_at(key, at)?;
+        replace_private(&path, &leaf)?;
+        Ok(leaf)
+    }
     pub fn revoke(&self, cert: &[u8]) -> Result<()> {
         let file = self.dir.join(canonical::digest(cert));
         fs::rename(&file, file.with_extension("revoked"))?;
+        let next = file.with_extension("next");
+        if next.try_exists()? {
+            self.revoke(&fs::read(next)?)?;
+        }
         Ok(())
     }
     pub(crate) fn tls(&self) -> Result<ServerConfig> {
         let key = KeyPair::generate()?;
-        let cert = self.leaf(true)?.signed_by(&key, &self.issuer)?;
+        let cert = self.leaf(true, now())?.signed_by(&key, &self.issuer)?;
         let provider = ring_provider();
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots(&self.root)?),
@@ -248,7 +287,12 @@ impl Identity {
     pub fn load_or_create(path: &Path, peer: PeerId) -> Result<Self> {
         if !path.exists() {
             let identity = Self::generate(peer)?;
-            write_new(path, &identity.key.to_bytes())?;
+            // Publish a complete seed without overwriting a concurrently created identity.
+            let stage = path.with_extension(MessageId::fresh().to_string());
+            write_new(&stage, &identity.key.to_bytes())?;
+            let result = fs::hard_link(&stage, path);
+            fs::remove_file(stage)?;
+            result?;
             return Ok(identity);
         }
         let meta = path.symlink_metadata()?;
@@ -286,58 +330,7 @@ impl Authority {
     /// rustls remains responsible for authenticating connections.
     pub fn expiration(&self) -> Result<String> {
         roots(&self.root)?;
-        fn field<'a>(input: &mut &'a [u8]) -> Result<(u8, &'a [u8])> {
-            let [tag, len, mut_tail @ ..] = *input else {
-                return Err(Failure::Auth);
-            };
-            let mut rest = mut_tail;
-            let size = match *len {
-                0..=127 => *len as usize,
-                129 => {
-                    let (n, data) = rest.split_first().ok_or(Failure::Auth)?;
-                    rest = data;
-                    *n as usize
-                }
-                130 => {
-                    let [a, b, data @ ..] = rest else {
-                        return Err(Failure::Auth);
-                    };
-                    rest = data;
-                    u16::from_be_bytes([*a, *b]) as usize
-                }
-                _ => return Err(Failure::Auth),
-            };
-            let (data, tail) = rest.split_at_checked(size).ok_or(Failure::Auth)?;
-            *input = tail;
-            Ok((*tag, data))
-        }
-        let mut outer = field(&mut self.root.as_slice())?.1;
-        let mut tbs = field(&mut outer)?.1;
-        if tbs.first() == Some(&0xa0) {
-            field(&mut tbs)?;
-        }
-        for _ in 0..3 {
-            field(&mut tbs)?;
-        }
-        let mut validity = field(&mut tbs)?.1;
-        let date = |tag: u8, bytes: &[u8]| -> Result<String> {
-            let raw = std::str::from_utf8(bytes).map_err(|_| Failure::Auth)?;
-            if !raw.ends_with('Z') || !bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit) {
-                return Err(Failure::Auth);
-            }
-            match (tag, raw.len()) {
-                (23, 13) => Ok(format!(
-                    "{}{raw}",
-                    if bytes[0] >= b'5' { "19" } else { "20" }
-                )),
-                (24, 15) => Ok(raw.to_owned()),
-                _ => Err(Failure::Auth),
-            }
-        };
-        let (tag, bytes) = field(&mut validity)?;
-        let start = date(tag, bytes)?;
-        let (tag, bytes) = field(&mut validity)?;
-        let end = date(tag, bytes)?;
+        let (start, end) = validity(&self.root)?;
         let t = time::OffsetDateTime::now_utc();
         let stamp = format!(
             "{:04}{:02}{:02}{:02}{:02}{:02}Z",
@@ -352,6 +345,128 @@ impl Authority {
             return Err(Failure::Auth);
         }
         Ok(end)
+    }
+}
+
+fn validity(der: &[u8]) -> Result<(String, String)> {
+    fn field<'a>(input: &mut &'a [u8]) -> Result<(u8, &'a [u8])> {
+        let [tag, len, mut_tail @ ..] = *input else {
+            return Err(Failure::Auth);
+        };
+        let mut rest = mut_tail;
+        let size = match *len {
+            0..=127 => *len as usize,
+            129 => {
+                let (n, data) = rest.split_first().ok_or(Failure::Auth)?;
+                rest = data;
+                *n as usize
+            }
+            130 => {
+                let [a, b, data @ ..] = rest else {
+                    return Err(Failure::Auth);
+                };
+                rest = data;
+                u16::from_be_bytes([*a, *b]) as usize
+            }
+            _ => return Err(Failure::Auth),
+        };
+        let (data, tail) = rest.split_at_checked(size).ok_or(Failure::Auth)?;
+        *input = tail;
+        Ok((*tag, data))
+    }
+    let mut outer = field(&mut &der[..])?.1;
+    let mut tbs = field(&mut outer)?.1;
+    if tbs.first() == Some(&0xa0) {
+        field(&mut tbs)?;
+    }
+    for _ in 0..3 {
+        field(&mut tbs)?;
+    }
+    let mut validity = field(&mut tbs)?.1;
+    let date = |tag: u8, bytes: &[u8]| -> Result<String> {
+        let raw = std::str::from_utf8(bytes).map_err(|_| Failure::Auth)?;
+        if !raw.ends_with('Z') || !bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit) {
+            return Err(Failure::Auth);
+        }
+        match (tag, raw.len()) {
+            (23, 13) => Ok(format!(
+                "{}{raw}",
+                if bytes[0] >= b'5' { "19" } else { "20" }
+            )),
+            (24, 15) => Ok(raw.to_owned()),
+            _ => Err(Failure::Auth),
+        }
+    };
+    let (tag, bytes) = field(&mut validity)?;
+    let start = date(tag, bytes)?;
+    let (tag, bytes) = field(&mut validity)?;
+    let end = date(tag, bytes)?;
+    Ok((start, end))
+}
+
+pub const RENEW_WINDOW_MS: i64 = 8 * 3600 * 1000;
+pub fn leaf_expiry_ms(der: &[u8]) -> Result<i64> {
+    let (_, end) = validity(der)?;
+    let num = |s: &str| s.parse::<u8>().map_err(|_| Failure::Auth);
+    let date = time::Date::from_calendar_date(
+        end[..4].parse().map_err(|_| Failure::Auth)?,
+        time::Month::try_from(num(&end[4..6])?).map_err(|_| Failure::Auth)?,
+        num(&end[6..8])?,
+    )
+    .map_err(|_| Failure::Auth)?;
+    Ok(date
+        .with_hms(num(&end[8..10])?, num(&end[10..12])?, num(&end[12..14])?)
+        .map_err(|_| Failure::Auth)?
+        .assume_utc()
+        .unix_timestamp()
+        * 1000)
+}
+
+// Both listener lanes resolve the same current key on every new handshake.
+pub(crate) struct ListenerKey {
+    ca: Arc<Authority>,
+    current: std::sync::Mutex<(i64, Arc<rustls::sign::CertifiedKey>)>,
+}
+impl std::fmt::Debug for ListenerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ctxbus listener")
+    }
+}
+impl ListenerKey {
+    fn mint(ca: &Authority, at: i64) -> Result<(i64, Arc<rustls::sign::CertifiedKey>)> {
+        let key = KeyPair::generate()?;
+        let cert = ca.leaf(true, at)?.signed_by(&key, &ca.issuer)?;
+        let der = cert.der();
+        let signed = rustls::sign::CertifiedKey::from_der(
+            vec![der.clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            &ring_provider(),
+        )?;
+        replace_private(&ca.dir.join("listener.der"), der.as_ref())?;
+        Ok((leaf_expiry_ms(der)?, Arc::new(signed)))
+    }
+    pub fn new(ca: Arc<Authority>) -> Result<Arc<Self>> {
+        let current = std::sync::Mutex::new(Self::mint(&ca, now())?);
+        Ok(Arc::new(Self { ca, current }))
+    }
+    pub fn refresh(&self, at: i64) -> Result<Arc<rustls::sign::CertifiedKey>> {
+        let mut current = self.current.lock().map_err(|_| Failure::Auth)?;
+        if current.0 - at <= RENEW_WINDOW_MS {
+            match Self::mint(&self.ca, at) {
+                Ok(pair) => *current = pair,
+                Err(e) if current.0 > at => eprintln!("Hub leaf renewal failed: {e}"),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(current.1.clone())
+    }
+}
+impl rustls::server::ResolvesServerCert for ListenerKey {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.refresh(now()).ok()
     }
 }
 

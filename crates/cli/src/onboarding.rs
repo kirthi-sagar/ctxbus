@@ -280,21 +280,19 @@ fn show_sender(
         .and_then(store::display_label)
         .unwrap_or_else(|| room.context().to_owned());
     let name = room.canonical();
-    let command = if invite {
+    let credential = if invite {
         if addr.ip().is_unspecified() || addr.port() == 0 {
             return Err("supply a reachable LAN address".into());
         }
         let token = transport::Hub::new(h.db()?, h.ca()?, root())
             .scoped_token(addr, EnrollmentRole::Peer, 300000, Some(room))?
             .encode()?;
-        Some(format!(
-            "ctxbus --workspace={ws} join {addr} --room={name} --token={token}"
-        ))
+        Some(token)
     } else {
         None
     };
     let mut card = json!({"room":name,"room_label":sender["room_label"],"sender":sender});
-    prompt::attach(&mut card, room, addr, command);
+    prompt::attach(&mut card, room, addr, credential);
     if h.json {
         println!("{card}");
         return Ok(());
@@ -337,7 +335,7 @@ fn ask(prompt: &str, default: &str) -> Result<String> {
         s.trim().to_owned()
     })
 }
-fn secret() -> Result<String> {
+pub(super) fn secret() -> Result<String> {
     use crossterm::{
         event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
         terminal,

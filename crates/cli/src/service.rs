@@ -140,43 +140,85 @@ pub async fn join(
     if pin.workspace != h.ws || pin.address != addr {
         return Err("token address or workspace mismatch".into());
     }
-    let peer = PeerId::new(&format!("T-{}", MessageId::fresh()))?;
-    let id = h.key(peer.clone(), true)?;
-    let hardware = h.hardware(disk)?;
-    let device = DeviceId::fresh();
-    let fields = display.fields(&channels::detect_cli(), None).sanitized();
-    let mut client = Transport::default()
-        .join_device(
-            token,
-            id,
-            room.clone(),
-            DeliveryMode::Auto,
-            transport::JoinDevice {
-                id: device,
-                hardware,
-                display: Some(fields.clone()),
-            },
-        )
-        .await?;
-    let (epoch, role) = client.profile().await?;
-    let mut saved = serde_json::to_value(fields)?;
-    saved["device_id"] = json!(device);
-    // Enrollment is committed. A failed advisory lookup must not strand
-    // credentials or cause a second attempt with the consumed token.
-    if role == EnrollmentRole::Peer
-        && let Ok(status) = client
-            .room_request(epoch, store::RoomRequest::Status { state: None })
-            .await
-    {
-        saved["room_label"] = json!(status["room_label"].as_str().and_then(store::display_label));
+    let guard = h.lock("enrollment.lock")?;
+    let pending = h.dir.join(format!("{}.pending", canonical::digest(token)));
+    let retry = pending.try_exists()?;
+    let (peer, device, fields) = if retry {
+        let (peer, device, bound, fields): (PeerId, DeviceId, RoomId, store::PeerDisplay) =
+            serde_json::from_slice(&fs::read(&pending)?)?;
+        if bound != room {
+            return Err("retry with the original pending room".into());
+        }
+        (peer, device, fields)
+    } else {
+        let peer = PeerId::new(&format!("T-{}", MessageId::fresh()))?;
+        let device = DeviceId::fresh();
+        h.key(peer.clone(), true)?;
+        let fields = display.fields(&channels::detect_cli(), None).sanitized();
+        private_write(
+            &pending,
+            &serde_json::to_vec(&(&peer, device, &room, &fields))?,
+        )?;
+        (peer, device, fields)
+    };
+    let resume = async {
+        let id = h.key(peer.clone(), false)?;
+        let recovered = if retry {
+            match Transport::default()
+                .recover(&pin, id.clone(), room.clone(), device)
+                .await
+            {
+                Ok(client) => Some(client),
+                Err(transport::Failure::Auth) => None, // Unconsumed tokens may still start the original join.
+                Err(e) => return Err(Box::<dyn std::error::Error>::from(e)),
+            }
+        } else {
+            None
+        };
+        let mut client = match recovered {
+            Some(client) => client,
+            None => {
+                Transport::default()
+                    .join_device(
+                        token,
+                        id,
+                        room.clone(),
+                        DeliveryMode::Auto,
+                        transport::JoinDevice {
+                            id: device,
+                            hardware: h.hardware(disk)?,
+                            display: Some(fields.clone()),
+                        },
+                    )
+                    .await?
+            }
+        };
+        let (epoch, role) = client.profile().await?;
+        let mut saved = serde_json::to_value(fields)?;
+        saved["device_id"] = json!(device);
+        if role == EnrollmentRole::Peer
+            && let Ok(status) = client
+                .room_request(epoch, store::RoomRequest::Status { state: None })
+                .await
+        {
+            saved["room_label"] =
+                json!(status["room_label"].as_str().and_then(store::display_label));
+        }
+        let profile =
+            json!({"credentials":client.credentials(),"room":room,"role":role,"display":saved});
+        private_write(
+            &h.dir.join(format!("{peer}.remote")),
+            &serde_json::to_vec(&profile)?,
+        )?;
+        private_write(&h.dir.join("current"), peer.as_str().as_bytes())?;
+        fs::remove_file(&pending)?;
+        Ok((client, epoch, role, saved))
     }
-    let profile =
-        json!({"credentials":client.credentials(),"room":room,"role":role,"display":saved});
-    private_write(
-        &h.dir.join(format!("{peer}.remote")),
-        &serde_json::to_vec(&profile)?,
-    )?;
-    private_write(&h.dir.join("current"), peer.as_str().as_bytes())?;
+    .await;
+    let (mut client,epoch,role,saved)=resume.map_err(|e| {
+        format!("Pending peer {peer}: {e}. Retry the same join with the original token within 10 minutes. If it still fails, ask the host to reconcile {peer} before issuing another invite.")
+    })?;
+    drop(guard);
     let mut result = json!({"peer_id":peer,"role":role,"device_id":device,"room":room.canonical(),"epoch":epoch,"address":addr,"replication_attached":false});
     for key in [
         "device_name",
@@ -234,25 +276,14 @@ fn relation(s: &args::Send) -> Result<Option<MessageRelation>> {
 pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
     let to = h.room(&s.to)?;
     let relation = relation(&s)?;
-    let path = h.dir.join(format!("{}.remote", id.peer));
     let mut remote = None;
-    let (from, tier, mode, epoch) = if path.exists() {
-        let profile: Value = serde_json::from_slice(&fs::read(path)?)?;
-        let mut session = Transport::default().connect(
-            serde_json::from_value(profile["credentials"].clone())?,
-            id.clone(),
-        )?;
+    let (from, tier, mode, epoch) = if let Some((mut session, room)) = remote::open(h, &id)? {
         let (epoch, role) = session.profile().await?;
         if role != EnrollmentRole::Peer {
             return Err("a replica enrollment is not a terminal".into());
         }
         remote = Some(session);
-        (
-            serde_json::from_value(profile["room"].clone())?,
-            AccessTier::Member,
-            DeliveryMode::Auto,
-            epoch,
-        )
+        (room, AccessTier::Member, DeliveryMode::Auto, epoch)
     } else {
         let db = h.db()?;
         let p = db.registered_peer(&id.peer, &id.public())?;
@@ -391,7 +422,36 @@ pub async fn status(h: &Home, peer: Option<String>, state: Option<String>) -> Re
         json!({"workspace":h.ws,"mode":v["mode"],"epoch":v["epoch"],"seq":v["seq"],"wal_bytes":v["wal_bytes"],"archive_seq":v["archive_seq"],"process_rss_kib":rss(pid),"pid":pid,"daemon_running":daemon,"global_hold":v["global_hold"],"held_rooms":held,"conflicts":v["conflicts"]}),
     )
 }
+fn leaf_status(name: &str, expires: i64, at: i64) -> Value {
+    let remaining = expires - at;
+    let state = if remaining <= 0 {
+        "overdue"
+    } else if remaining <= transport::RENEW_WINDOW_MS {
+        "due soon"
+    } else {
+        "ok"
+    };
+    json!({"identity":name,"expires_ms":expires,"remaining_seconds":remaining.div_euclid(1000),"renewal":state})
+}
+
 pub async fn doctor(h: &Home) -> Result<()> {
+    let mut leaves = Vec::new();
+    for entry in fs::read_dir(&h.dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "remote") && entry.file_type()?.is_file() {
+            let profile = canonical::parse(&fs::read(&path)?)?;
+            let c: transport::Credentials = serde_json::from_value(profile["credentials"].clone())?;
+            leaves.push(leaf_status(
+                &path.file_stem().unwrap_or_default().to_string_lossy(),
+                transport::leaf_expiry_ms(&c.certificate)?,
+                now(),
+            ));
+        }
+    }
+    if !leaves.is_empty() && !h.path().exists() {
+        return h.emit(output::doctor, json!({"leaves":leaves,"remote_only":true}));
+    }
     let db = h.db()?;
     db.integrity_check()?;
     let verified = db.verify_chain()?;
@@ -404,6 +464,16 @@ pub async fn doctor(h: &Home) -> Result<()> {
     let mut lanes = Value::Null;
     let mut reachable = true;
     if online {
+        let listener = h.dir.join("ca/listener.der");
+        if listener.try_exists()? {
+            leaves.push(leaf_status(
+                "hub",
+                transport::leaf_expiry_ms(&fs::read(listener)?)?,
+                now(),
+            ));
+        } else {
+            leaves.push(json!({"identity":"hub","renewal":"unknown"}));
+        }
         let mut local = Transport::default().local(h.socket(), id.clone());
         let ipc = tokio::time::timeout(Duration::from_secs(2), local.profile())
             .await
@@ -417,10 +487,27 @@ pub async fn doctor(h: &Home) -> Result<()> {
     let mut report = json!(hardware);
     report["cpu_description"] = json!(cpu::report(hardware.vcpus));
     h.emit(output::doctor,
-        json!({"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":report,"daemon_running":online,"lanes":lanes}),
+        json!({"leaves":leaves,"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":report,"daemon_running":online,"lanes":lanes}),
     )?;
     if !reachable {
         return Err("transport health check failed".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn doctor_reports_renewal_window_and_overdue() {
+        let expiry = 86_400_000;
+        assert_eq!(leaf_status("hub", expiry, 0)["renewal"], "ok");
+        assert_eq!(
+            leaf_status("hub", expiry, 60_000_000)["renewal"],
+            "due soon"
+        );
+        let expired = leaf_status("T1", expiry, expiry + 60_000);
+        assert_eq!(expired["renewal"], "overdue");
+        assert_eq!(expired["remaining_seconds"], -60);
+    }
 }

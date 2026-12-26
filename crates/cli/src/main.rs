@@ -219,9 +219,18 @@ async fn run(mut o: Options) -> Result<()> {
             display,
             addr,
             token,
+            token_stdin,
             room,
             disk_tier,
-        } => service::join(&h, addr, &token, h.room(&room)?, disk_tier, &display).await,
+        } => {
+            let token = match token {
+                Some(t) => t,
+                None if token_stdin => onboarding::secret()?,
+                None => std::env::var("CTXBUS_JOIN_TOKEN")
+                    .map_err(|_| "use --token-stdin or set CTXBUS_JOIN_TOKEN")?,
+            };
+            service::join(&h, addr, token.trim(), h.room(&room)?, disk_tier, &display).await
+        }
         Command::Promote {
             fenced_epoch,
             standby_db,

@@ -20,6 +20,10 @@ pub enum RoomRequest {
     OpenDm {
         peer: PeerId,
     },
+    Once {
+        request_id: MessageId,
+        request: Box<RoomRequest>,
+    },
     CreateGroup {
         label: String,
         members: Vec<PeerId>,
@@ -60,6 +64,66 @@ pub enum RoomRequest {
         receipt: Option<(RoomId, FactKey)>,
     },
 }
+/// A request receipt contains routing coordinates only. Never replay a
+/// superseded fact or bypass the caller's current visibility and history floor.
+pub(super) struct Mutation {
+    id: MessageId,
+    hash: String,
+}
+impl Mutation {
+    pub fn previous(
+        &self,
+        tx: &Transaction<'_>,
+        p: &Principal,
+    ) -> Result<Option<(RoomId, Option<Seq>)>> {
+        let row:Option<(String,String,Option<Seq>)>=tx.query_row(
+            "SELECT request_hash,room_id,fact_seq FROM remote_requests WHERE peer_id=?1 AND request_id=?2",
+            params![p.peer_id.as_str(),self.id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((hash, name, seq)) = row else {
+            return Ok(None);
+        };
+        if hash != self.hash {
+            return Err(Error::DuplicateMismatch);
+        }
+        let room = name.parse()?;
+        if !policy(tx, p, &room)?.capabilities.read {
+            return Err(Error::Denied);
+        }
+        if let Some(seq) = seq
+            && seq <= channels::joined(tx, &p.peer_id, &room)?
+        {
+            return Err(Error::Denied);
+        }
+        Ok(Some((room, seq)))
+    }
+    pub fn replay_fact(&self, tx: &Transaction<'_>, p: &Principal, seq: Seq) -> Result<bool> {
+        match self.previous(tx, p)? {
+            None => Ok(false),
+            Some((_, Some(stored))) if seq == stored => Ok(true),
+            _ => Err(Error::StaleVersion),
+        }
+    }
+    pub fn record(
+        &self,
+        tx: &Transaction<'_>,
+        p: &Principal,
+        room: &RoomId,
+        seq: Option<Seq>,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO remote_requests VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                p.peer_id.as_str(),
+                self.id.to_string(),
+                self.hash,
+                room.workspace().as_str(),
+                room.canonical(),
+                seq
+            ],
+        )?;
+        Ok(())
+    }
+}
 impl Store {
     pub fn room_request(&mut self, a: &CommitAuthority, request: RoomRequest) -> Result<Value> {
         let p = principal(&self.db, &a.peer_id)?;
@@ -79,6 +143,26 @@ impl Store {
         if !policy(&self.db, &p, room)?.capabilities.read {
             return Err(Error::Denied);
         }
+        let (request, receipt) = match request {
+            Once {
+                request_id,
+                request,
+            } if matches!(
+                *request,
+                CreateGroup { .. } | Publish { .. } | Resolve { .. }
+            ) =>
+            {
+                let hash = canonical::digest(json(&(room, &request))?);
+                (
+                    *request,
+                    Some(Mutation {
+                        id: request_id,
+                        hash,
+                    }),
+                )
+            }
+            other => (other, None),
+        };
         if room != &p.room
             && !matches!(
                 request,
@@ -103,11 +187,12 @@ impl Store {
                 max_hops,
             } => self.notifications(a, only, after, max_hops)?,
             OpenDm { peer } => object!({"channel":self.ensure_dm(a,&peer)?.canonical()}),
+            Once { .. } => return Err(Error::Invalid("invalid mutation request")),
             CreateGroup { label, members } => {
                 if !members.iter().any(|m| m != id) {
                     return Err(Error::Invalid("group members"));
                 }
-                object!({"channel":self.create_group(a,&label,&members)?.canonical()})
+                object!({"channel":self.create_group_once(a,&label,&members,receipt)?.canonical()})
             }
             Status { state } => {
                 if let Some(s) = state {
@@ -185,7 +270,7 @@ impl Store {
                     m,
                     TaintLevel::InternalAgent,
                     &[],
-                    (meta, None)
+                    (meta, None, receipt)
                 )?)
             }
             Subscribe { source, pattern } => {
@@ -197,7 +282,14 @@ impl Store {
                 expected,
                 keep,
             } => {
-                object!(self.resolve_conflict(a, room, &key, &expected, Resolution::Keep(keep))?)
+                object!(self.resolve_once(
+                    a,
+                    room,
+                    &key,
+                    &expected,
+                    Resolution::Keep(keep),
+                    receipt
+                )?)
             }
             Ack { seq, receipt } => Value::Bool(if let Some((source, key)) = receipt {
                 self.receipt_in(a, room, &source, &key, seq)?;

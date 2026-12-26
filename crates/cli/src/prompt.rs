@@ -1,4 +1,4 @@
-//! Only validated routing coordinates and an explicitly requested invite enter
+//! Only validated routing coordinates enter
 //! the copyable block. Keep display strings and directory results outside it.
 use super::*;
 
@@ -12,19 +12,19 @@ Follow the installer's PATH instructions before continuing."#;
 pub fn attach(v: &mut Value, room: &RoomId, addr: SocketAddr, invite: Option<String>) {
     let ws = room.workspace();
     let name = room.canonical();
-    let action = if let Some(cmd) = invite {
-        let warning = "Sensitive: single-use invite for this room, valid for 5 minutes. Do not forward, log or echo the credential.";
-        v["invite"] = json!(cmd);
-        v["invite_warning"] = json!(warning);
+    if let Some(token) = invite {
+        v["invite"] = json!(format!(
+            "ctxbus --workspace={ws} join {addr} --room={name} --token-stdin"
+        ));
+        v["human_only_token"] = json!(token);
+        v["invite_warning"] = json!(
+            "Sensitive: human-only single-use token for this room, valid for 5 minutes. Never paste it into chat or logs."
+        );
         v["invite_ttl_seconds"] = json!(300);
-        format!(
-            "{warning}\nOn the other device, after direct human approval, run once in a trusted terminal:\n{cmd}\nUse the returned peer ID. Never reuse this invite."
-        )
-    } else {
-        format!(
-            "Use your existing identity for this room. On the hub computer only, if the human directly asks for a new thread, run:\nctxbus --workspace={ws} thread register --room={name}\nOn another computer without enrollment, ask the host for a private ctxbus card --invite. Do not create a separate local hub."
-        )
-    };
+    }
+    let action = format!(
+        "Use your existing identity for this room. On the hub computer only, if the human directly asks for a new thread, run:\nctxbus --workspace={ws} thread register --room={name}\nOn another computer without enrollment, ask the human to complete enrollment privately in a terminal and provide only the peer ID. Never request a token in chat or create a separate local hub."
+    );
     if let Some(id) = v["peer_id"].as_str() {
         let note = if v["role"] == "peer" {
             format!(
@@ -119,5 +119,8 @@ mod tests {
         let mut card = json!({});
         attach(&mut card, &room, addr, None);
         assert_eq!(card["prompt"], joined["prompt"]);
+        attach(&mut card, &room, addr, Some("private|sentinel".into()));
+        assert_eq!(card["prompt"], joined["prompt"]);
+        assert!(!card["invite"].as_str().unwrap().contains("sentinel"));
     }
 }

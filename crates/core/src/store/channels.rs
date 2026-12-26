@@ -152,6 +152,15 @@ impl Store {
         label: &str,
         members: &[PeerId],
     ) -> Result<RoomId> {
+        self.create_group_once(auth, label, members, None)
+    }
+    pub(super) fn create_group_once(
+        &mut self,
+        auth: &CommitAuthority,
+        label: &str,
+        members: &[PeerId],
+        receipt: Option<room::Mutation>,
+    ) -> Result<RoomId> {
         let label = display_label(label).ok_or(Error::Invalid("group label"))?;
         let room = RoomId::new(self.workspace.clone(), "grp", &Uuid::now_v7().to_string())?;
         let session = self.session;
@@ -162,6 +171,11 @@ impl Store {
         self.write(auth, |tx, p| {
             if p.tier == AccessTier::Restricted || !policy(tx, p, &p.room)?.capabilities.send {
                 return Err(Error::Denied);
+            }
+            if let Some(receipt) = &receipt
+                && let Some((original, _)) = receipt.previous(tx, p)?
+            {
+                return Ok(original);
             }
             tx.execute(
                 "INSERT INTO rooms(workspace_id,room_id,cli,context,room_label,channel_kind)
@@ -176,6 +190,9 @@ impl Store {
             for id in ids {
                 let tier = principal(tx, id)?.tier;
                 grant(tx, id, &room, tier, caps(tier))?;
+            }
+            if let Some(receipt) = receipt {
+                receipt.record(tx, p, &room, None)?;
             }
             // A group label is also visible to every new member.
             session.guard(tx, auth, &room, None)?;

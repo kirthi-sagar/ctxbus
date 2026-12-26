@@ -1,7 +1,7 @@
 use crate::{
     Home, Result, auth,
     corebus::store::{PeerDisplay, RoomRequest, short_hostname},
-    private_write, remote,
+    remote, transport,
 };
 use ctxbus_core::PeerId;
 use serde_json::{Value, json};
@@ -106,10 +106,11 @@ impl Home {
                 .room_request(epoch, RoomRequest::SetDisplay(fields))
                 .await?;
             let path = self.dir.join(format!("{peer}.remote"));
-            let mut profile = ctxbus_core::canonical::parse(&std::fs::read(&path)?)?;
             let saved = public_fields(&saved);
-            profile["display"] = saved.clone();
-            private_write(&path, &serde_json::to_vec(&profile)?)?;
+            transport::update_profile(&path, |profile| {
+                profile["display"] = saved.clone();
+                Ok(())
+            })?;
             return Ok(saved);
         }
         let mut db = self.db()?;

@@ -151,7 +151,9 @@ ctxbus thread register --room shared:general
 ctxbus --as-peer T1 card --invite
 ```
 
-Only `card --invite` adds a credential to the prompt. Treat the entire result as sensitive, including both `invite` and `prompt` in JSON. Give it only to the intended recipient through a private channel. After joining, forward only the new public prompt. The older `start --invite` flag now prints a public card and guidance. Each invite works once for five minutes in its assigned workspace and room. Prefer the hidden token prompt in `ctxbus setup` on shared machines since command arguments can appear in history. After running the join command on the other computer, use
+On main, `card --invite` prints a separate human-only step. Send the five-minute, single-use token privately to the intended person. They run the printed `join ... --token-stdin` command and paste the token at the hidden input. For automation, supply `CTXBUS_JOIN_TOKEN` through a secret manager and omit the token flags. Never paste the full card or its JSON into chat. Only the fenced prompt or JSON `prompt` field is for agents. The JSON credential lives in `human_only_token`. Published v0.4.1 embeds the token in private prompts, so use a public card for agents on that release.
+
+If enrollment is interrupted, retry the same command with the original token on the same device within ten minutes of consumption. Keep the pending file and signing key. If recovery fails, ask the host to reconcile the displayed peer ID. After running the join command on the other computer, use
 
 ```sh
 ctxbus connect gemini
@@ -160,6 +162,10 @@ ctxbus peers
 ctxbus watch --once
 ctxbus send --to shared:general --intent review "Please review the changes"
 ```
+
+Upgrade the hub first. Migration 0004 is forward-only. Back up the workspace before opening it with this build. Updated clients send stable mutation IDs for group creation, fact publication and conflict resolution. If the result is uncertain, inspect channels or current fact state before issuing a new command.
+
+Joined clients renew 24-hour certificates with eight hours left during use. Keep a client such as `ctxbus mcp` or `ctxbus watch` active for idle renewal. The running hub refreshes both listeners automatically. `ctxbus doctor` reports leaf lifetimes. An offline client that misses the renewal window and expires needs operator-assisted re-enrollment.
 
 Joined peers use the authenticated hub for all thirteen MCP tools, sends, peer lists, changes, conflict inspection and CAS resolution, watch and status. Remote watch prints a room snapshot and recent history, then streams new events until Ctrl-C. The remote status and peer views omit operator diagnostics. MCP room tools default to the enrolled room. Sends, subscriptions and receipts require the corresponding permissions. Use `--workspace NAME` throughout for a non-default workspace. Remote enrollment does not create a replica.
 
@@ -278,7 +284,7 @@ For v0.4.0, the workspace passed **263 tests** on instabox-gfg (4 AMD EPYC vCPUs
 
 ## LAN and recovery
 
-Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token "$TOKEN" --room shared:general`. The joined profile uses the pinned server. Operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
+Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token-stdin --room shared:general`. The joined profile uses the pinned server. Operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
 
 Standby and voter enrollment records the requested role. M3 replication still runs within one process, uses sparse database images and has no cross-host Raft RPC. Enrollment does not start replication. The embedded voters cannot keep the service running through loss of the host or process. Run `ctxbus demo` to exercise local isolation, CAS and actual embedded three-voter failover on disposable data. Dashboard telemetry reflects the attached writer. A standalone server reports no standby or witness.
 

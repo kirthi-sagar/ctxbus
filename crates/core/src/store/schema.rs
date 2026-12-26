@@ -1,5 +1,6 @@
 use super::*;
 use std::time::Duration;
+const REMOTE: &str = include_str!("../../migrations/0004_remote.sql");
 const CHANNELS: &str = include_str!("../../migrations/0003_channels.sql");
 const DISPLAY: &str = include_str!("../../migrations/0002_display.sql");
 const SCHEMA: &str = include_str!("../../migrations/0001_initial.sql");
@@ -50,7 +51,7 @@ impl Store {
                 set_meta(&tx, "cluster_id", Uuid::now_v7(), config.now_ms)?;
                 tx.execute_batch("PRAGMA user_version=1")?;
             }
-            1..=3 => {
+            1..=4 => {
                 let stored: String = tx.query_row(
                     "SELECT checksum FROM schema_migrations WHERE version=1",
                     [],
@@ -65,7 +66,7 @@ impl Store {
             }
             _ => return Err(Error::Schema),
         }
-        for (number, sql) in [(2, DISPLAY), (3, CHANNELS)] {
+        for (number, sql) in [(2, DISPLAY), (3, CHANNELS), (4, REMOTE)] {
             let digest = canonical::digest(sql);
             if version < number {
                 tx.execute_batch(sql)?;

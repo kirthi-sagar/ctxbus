@@ -209,6 +209,20 @@ impl Store {
         reg: &PeerRegistration,
         display: Option<PeerDisplay>,
     ) -> Result<EnrollmentRole> {
+        self.enroll_with_receipt(auth, secret, ca, reg, display, || Ok(None))
+    }
+
+    /// Issue only after the one-time token and registration have passed validation.
+    /// The callback must be local and synchronous, with no network I/O.
+    pub fn enroll_with_receipt(
+        &mut self,
+        auth: &CommitAuthority,
+        secret: &EnrollmentSecret,
+        ca: &Hash256,
+        reg: &PeerRegistration,
+        display: Option<PeerDisplay>,
+        issue: impl FnOnce() -> Result<Option<Vec<u8>>>,
+    ) -> Result<EnrollmentRole> {
         self.write(auth, |tx, p| {
             admin(p)?;
             if reg.tier < AccessTier::Member || reg.hardware.cpu_bench_verified {
@@ -262,8 +276,37 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
+            if let Some(cert) = issue()? {
+                tx.execute(
+                    "INSERT INTO enrollment_receipts VALUES(?1,?2)",
+                    params![hash, cert],
+                )?;
+            }
             role.parse()
         })
+    }
+
+    pub fn enrollment_receipt(
+        &self,
+        a: &CommitAuthority,
+        hash: &str,
+        room: &RoomId,
+        device: DeviceId,
+    ) -> Result<Vec<u8>> {
+        let tx = self.db.unchecked_transaction()?;
+        let p = principal(&tx, &a.peer_id)?;
+        if p.room != *room
+            || !policy(&tx, &p, room)?.capabilities.read
+            || counter(&tx, "coordinator_epoch")? != a.coordinator_epoch
+        {
+            return Err(Error::Denied);
+        }
+        let cert=tx.query_row("SELECT r.certificate FROM enrollment_receipts r JOIN enrollment_tokens t USING(token_hash)
+            JOIN peers p ON p.peer_id=t.consumed_by_peer AND p.workspace_id=t.workspace_id
+            WHERE t.token_hash=?1 AND p.peer_id=?2 AND p.device_id=?3 AND t.used_at_ms BETWEEN ?4 AND ?5",
+            params![hash,a.peer_id.as_str(),device.to_string(),a.now_ms.saturating_sub(600_000),a.now_ms],|r|r.get(0)).optional()?.ok_or(Error::Denied)?;
+        self.finish_read(tx)?;
+        Ok(cert)
     }
     pub fn acquire_leases(
         &mut self,

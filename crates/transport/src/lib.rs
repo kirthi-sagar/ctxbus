@@ -34,6 +34,8 @@ pub enum Failure {
     Auth,
     #[error("transport unavailable")]
     Offline,
+    #[error("mutation outcome uncertain ({0}). Check the channel or state before retrying")]
+    Uncertain(String),
     #[error("invalid protocol frame")]
     Protocol,
     #[error("storage: {0}")]
@@ -124,6 +126,12 @@ enum Op {
         after: Seq,
     },
     Beat(Box<Report>),
+    Recover {
+        token_hash: String,
+        device: DeviceId,
+        room: RoomId,
+    },
+    Renew,
     Rotate,
     Close,
 }
@@ -379,6 +387,87 @@ mod tests {
         assert!(matches!(call(1, R::Peers).await, Reply::Denied));
         assert!(matches!(call(1, notify(None)).await, Reply::Denied));
     }
+    #[tokio::test]
+    async fn lost_enrollment_reply_recovers_once_with_original_key_and_device() {
+        let (dir, db, admin) = fixture();
+        let ca = Authority::open(&dir.path().join("ca")).unwrap();
+        let hub = Hub::new(db, ca, admin.peer_id);
+        let t = hub
+            .token(
+                "127.0.0.1:8788".parse().unwrap(),
+                EnrollmentRole::Peer,
+                60000,
+            )
+            .unwrap();
+        let id = Identity::generate(PeerId::new("remote").unwrap()).unwrap();
+        let device = DeviceId::fresh();
+        let join = || {
+            let mut hw = hardware();
+            hw.cpu_score = 0;
+            hw.cpu_bench_verified = false;
+            frame(
+                &id,
+                Op::Join {
+                    token: t.encode().unwrap(),
+                    room: room(),
+                    device,
+                    mode: DeliveryMode::Auto,
+                    hardware: hw,
+                    display: None,
+                },
+            )
+        };
+        let request = |data| hub.clone().dispatch(Remote::Network(None), data);
+        let Reply::Leaf(lost) = request(join()).await else {
+            panic!("enrollment failed")
+        };
+        assert!(matches!(request(join()).await, Reply::Denied));
+        let recover = |signer: &Identity, device| {
+            frame(
+                signer,
+                Op::Recover {
+                    token_hash: canonical::digest(t.secret),
+                    device,
+                    room: room(),
+                },
+            )
+        };
+        let wrong = Identity::generate(id.peer.clone()).unwrap();
+        assert!(matches!(
+            request(recover(&wrong, device)).await,
+            Reply::Denied
+        ));
+        assert!(matches!(
+            request(recover(&id, DeviceId::fresh())).await,
+            Reply::Denied
+        ));
+        let Reply::Leaf(cert) = request(recover(&id, device)).await else {
+            panic!("receipt missing")
+        };
+        assert_eq!(cert, lost);
+        assert!(matches!(
+            hub.clone()
+                .dispatch(Remote::Network(Some(cert.clone())), frame(&id, Op::Profile))
+                .await,
+            Reply::Profile {
+                role: EnrollmentRole::Peer,
+                ..
+            }
+        ));
+        assert_eq!(
+            fixtures::raw(&dir)
+                .query_row(
+                    "SELECT consumed_by_peer FROM enrollment_tokens",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            id.peer.as_str()
+        );
+        hub.revoke(&cert).unwrap();
+        assert!(matches!(request(recover(&id, device)).await, Reply::Denied));
+    }
+
     #[tokio::test]
     async fn authenticated_dispatch_replay_and_snapshot() {
         let (dir, mut db, root) = fixture();

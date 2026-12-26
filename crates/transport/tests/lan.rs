@@ -248,3 +248,33 @@ async fn joined_room_reads_and_writes_across_fallback() {
     assert_eq!(second.lane(), Lane::Https);
     assert_eq!(first.lane(), Lane::Https);
 }
+
+#[tokio::test]
+async fn group_receipt_survives_real_lane_switch() {
+    use ctxbus_core::{MessageId, store::RoomRequest as R};
+    let (_d, hub) = setup();
+    let mut listeners = listen(hub.clone()).await;
+    let mut peer = join(&token(&hub, &listeners), id("P1")).await.unwrap();
+    let request_id = MessageId::fresh();
+    let request = || R::Once {
+        request_id,
+        request: Box::new(R::CreateGroup {
+            label: "Review".into(),
+            members: vec![PeerId::new("T0").unwrap()],
+        }),
+    };
+    let committed = peer.room_request(1, request()).await.unwrap();
+    assert_eq!(peer.lane(), Lane::Quic);
+    listeners.disable_quic();
+    assert_eq!(peer.room_request(1, request()).await.unwrap(), committed);
+    assert_eq!(peer.lane(), Lane::Https);
+    assert_eq!(
+        peer.room_request(1, R::Channels)
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

@@ -110,13 +110,17 @@ pub enum Command {
         #[command(subcommand)]
         command: TokenAction,
     },
-    /// Join a pinned cluster and save a remote signing profile.
+    /// Join a pinned cluster with --token-stdin or CTXBUS_JOIN_TOKEN. Retry with the same invite after interruption.
     Join {
         #[command(flatten)]
         display: crate::display::DisplayArgs,
         addr: SocketAddr,
+        /// Legacy argument. Prefer --token-stdin to keep tokens out of process listings.
+        #[arg(long, conflicts_with = "token_stdin")]
+        token: Option<String>,
+        /// Read one token from stdin, hiding typed input on a terminal.
         #[arg(long)]
-        token: String,
+        token_stdin: bool,
         #[arg(long, default_value = "shared:general")]
         room: String,
         #[arg(long,value_parser=["nvme","ssd","hdd"])]

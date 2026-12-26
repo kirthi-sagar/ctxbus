@@ -31,8 +31,12 @@ pub struct Session {
     local: Option<PathBuf>,
     network: Option<Network>,
     policy: Transport,
+    profile_path: Option<PathBuf>,
+    renewal: Option<RenewalTask>,
 }
 struct Network {
+    #[cfg(test)]
+    drop_quic_reply: Option<(Arc<Hub>, Option<serde_json::Value>)>,
     credentials: Credentials,
     http: reqwest::Client,
     endpoint: Option<quinn::Endpoint>,
@@ -88,6 +92,8 @@ impl Network {
             quinn::crypto::rustls::QuicClientConfig::try_from(cfg).map_err(|_| Failure::Auth)?;
 
         Ok(Self {
+            #[cfg(test)]
+            drop_quic_reply: None,
             credentials: c,
             http,
             endpoint: None,
@@ -98,6 +104,15 @@ impl Network {
         })
     }
     async fn quic(&mut self, bytes: &[u8]) -> Result<Reply> {
+        #[cfg(test)]
+        if let Some((hub, first)) = &mut self.drop_quic_reply {
+            let remote = Remote::Network(Some(self.credentials.certificate.clone()));
+            let Reply::Room(value) = hub.clone().dispatch(remote, bytes.to_owned()).await else {
+                panic!("expected committed group")
+            };
+            *first = Some(value);
+            return Err(Failure::Offline);
+        }
         if self.connection.is_none() {
             if self.endpoint.is_none() {
                 let bind = if self.credentials.address.is_ipv4() {
@@ -127,6 +142,16 @@ impl Network {
         decode(&data)
     }
     async fn https(&self, bytes: Vec<u8>) -> Result<Reply> {
+        #[cfg(test)]
+        if let Some((hub, _)) = &self.drop_quic_reply {
+            return Ok(hub
+                .clone()
+                .dispatch(
+                    Remote::Network(Some(self.credentials.certificate.clone())),
+                    bytes,
+                )
+                .await);
+        }
         let url = format!(
             "https://ctxbus.internal:{}/v2",
             self.credentials.address.port()
@@ -188,6 +213,8 @@ impl Transport {
             local: Some(path),
             network: None,
             policy: self,
+            profile_path: None,
+            renewal: None,
         }
     }
     pub fn connect(self, c: Credentials, id: Arc<Identity>) -> Result<Session> {
@@ -196,8 +223,43 @@ impl Transport {
             id,
             local: None,
             policy: self,
+            profile_path: None,
+            renewal: None,
         })
     }
+    pub async fn recover(
+        self,
+        t: &Token,
+        id: Arc<Identity>,
+        room: RoomId,
+        device: DeviceId,
+    ) -> Result<Session> {
+        t.pin()?;
+        if room.workspace() != &t.workspace {
+            return Err(Failure::Auth);
+        }
+        let mut session = self.connect(
+            Credentials {
+                address: t.address,
+                root: t.root.clone(),
+                certificate: vec![],
+            },
+            id,
+        )?;
+        let Reply::Leaf(cert) = session
+            .call(Op::Recover {
+                token_hash: canonical::digest(t.secret),
+                room,
+                device,
+            })
+            .await?
+        else {
+            return Err(Failure::Protocol);
+        };
+        session.install(cert)?;
+        Ok(session)
+    }
+
     pub async fn join(
         self,
         token: &str,
@@ -264,7 +326,114 @@ impl Transport {
         Ok(session)
     }
 }
+struct RenewalTask(tokio::task::JoinHandle<()>);
+impl Drop for RenewalTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+// Serialize profile updates from MCP, the relay and one-shot CLI processes.
+// No lock is held during the TLS exchange.
+pub fn update_profile(
+    path: &Path,
+    change: impl FnOnce(&mut serde_json::Value) -> Result<()>,
+) -> Result<()> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("profile-lock"))?;
+    lock.lock()?;
+    let mut profile = canonical::parse(&std::fs::read(path)?)?;
+    change(&mut profile)?;
+    identity::replace_private(path, &encode(&profile)?)
+}
+
+fn stored_credentials(path: &Path, expected: &Credentials) -> Result<Credentials> {
+    let profile = canonical::parse(&std::fs::read(path)?)?;
+    let saved: Credentials = serde_json::from_value(profile["credentials"].clone())?;
+    if saved.address != expected.address || saved.root != expected.root {
+        return Err(Failure::Auth);
+    }
+    Ok(saved)
+}
+
 impl Session {
+    /// Keep a joined profile usable even when the MCP client is idle.
+    pub fn managed(mut self, path: PathBuf) -> Result<Self> {
+        let id = self.id.clone();
+        let initial = self.credentials().ok_or(Failure::Protocol)?.clone();
+        self.profile_path = Some(path.clone());
+        self.renewal = Some(RenewalTask(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(900)).await;
+                let result = async {
+                    let saved = stored_credentials(&path, &initial)?;
+                    if leaf_expiry_ms(&saved.certificate)? - now() > RENEW_WINDOW_MS {
+                        return Ok(());
+                    }
+                    let mut worker = Transport::default().connect(saved, id.clone())?;
+                    worker.profile_path = Some(path.clone());
+                    worker.renew_if_due().await
+                }
+                .await;
+                if let Err(e) = result {
+                    eprintln!("Client certificate renewal failed for {}: {e}", id.peer);
+                    if !matches!(e, Failure::Offline | Failure::Io(_)) {
+                        break;
+                    }
+                }
+            }
+        })));
+        Ok(self)
+    }
+    async fn renew_if_due(&mut self) -> Result<()> {
+        self.renew_at(now(), async |session| session.exchange(Op::Renew).await)
+            .await
+    }
+    async fn renew_at(
+        &mut self,
+        at: i64,
+        issue: impl AsyncFnOnce(&mut Self) -> Result<Reply>,
+    ) -> Result<()> {
+        let Some(current) = self.credentials() else {
+            return Ok(());
+        };
+        if current.certificate.is_empty()
+            || leaf_expiry_ms(&current.certificate)? - at > RENEW_WINDOW_MS
+        {
+            return Ok(());
+        }
+        if let Some(path) = &self.profile_path {
+            let saved = stored_credentials(path, current)?;
+            if saved.certificate != current.certificate {
+                self.install(saved.certificate)?;
+            }
+        }
+        let current = self.credentials().ok_or(Failure::Protocol)?.clone();
+        if leaf_expiry_ms(&current.certificate)? - at > RENEW_WINDOW_MS {
+            return Ok(());
+        }
+        let Reply::Leaf(cert) = issue(self).await? else {
+            return Err(Failure::Protocol);
+        };
+        self.install(cert)?;
+        if let Some(path) = &self.profile_path {
+            update_profile(path, |profile| {
+                let saved: Credentials = serde_json::from_value(profile["credentials"].clone())?;
+                if saved.certificate == current.certificate
+                    && saved.root == current.root
+                    && saved.address == current.address
+                {
+                    profile["credentials"] = serde_json::to_value(self.credentials())?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
     pub fn lane(&self) -> Lane {
         match &self.network {
             None => Lane::Local,
@@ -296,6 +465,28 @@ impl Session {
         self.install(cert)
     }
     async fn call(&mut self, op: Op) -> Result<Reply> {
+        self.renew_if_due().await?;
+        self.exchange(op).await
+    }
+    async fn exchange(&mut self, op: Op) -> Result<Reply> {
+        let mutation = match &op {
+            Op::Room { request, .. } => mutation_id(request),
+            Op::Send(e) => Some(e.message_id.to_string()),
+            Op::Rotate => Some("rotation".into()),
+            _ => None,
+        };
+        let ambiguous = |e: Failure| match (&mutation, e) {
+            (
+                Some(id),
+                Failure::Offline
+                | Failure::Protocol
+                | Failure::Json(_)
+                | Failure::Io(_)
+                | Failure::Store(_),
+            ) => Failure::Uncertain(id.clone()),
+            (_, other) => other,
+        };
+        let mut fallback = false;
         let mut body = Body {
             peer: self.id.peer.clone(),
             key: self.id.public(),
@@ -316,7 +507,7 @@ impl Session {
         } else {
             let n = self.network.as_mut().ok_or(Failure::Protocol)?;
             if n.retry.is_some_and(|t| t > Instant::now()) {
-                n.https(data).await?
+                n.https(data).await.map_err(ambiguous)?
             } else {
                 match timeout(self.policy.deadline, n.quic(&data)).await {
                     Ok(Ok(reply)) => {
@@ -338,9 +529,10 @@ impl Session {
                         // Only the transport challenge changes. The signed envelope is stable.
                         body.nonce = MessageId::fresh();
                         body.at = now();
-                        n.https(sign(&body)?).await?
+                        fallback = true;
+                        n.https(sign(&body)?).await.map_err(ambiguous)?
                     }
-                    Ok(Err(e)) => return Err(e),
+                    Ok(Err(e)) => return Err(ambiguous(e)),
                 }
             }
         };
@@ -353,7 +545,9 @@ impl Session {
                 source_channel,
                 target,
             })),
+            Reply::Conflict if fallback && mutation.is_some() => Err(ambiguous(Failure::Protocol)),
             Reply::Conflict => Err(Failure::Store(ctxbus_core::Error::Conflict)),
+            Reply::Rejected if fallback => Err(ambiguous(Failure::Protocol)),
             Reply::Rejected => Err(Failure::Protocol),
             r => Ok(r),
         }
@@ -490,6 +684,7 @@ impl Session {
         epoch: u64,
         request: store::RoomRequest,
     ) -> Result<serde_json::Value> {
+        let request = key_mutation(request);
         match self
             .call(Op::Room {
                 epoch,
@@ -500,5 +695,168 @@ impl Session {
             Reply::Room(value) => Ok(value),
             _ => Err(Failure::Protocol),
         }
+    }
+}
+
+fn key_mutation(request: store::RoomRequest) -> store::RoomRequest {
+    use store::RoomRequest::*;
+    match request {
+        CreateGroup { .. } | Publish { .. } | Resolve { .. } => Once {
+            request_id: MessageId::fresh(),
+            request: Box::new(request),
+        },
+        InChannel { channel, request } => InChannel {
+            channel,
+            request: Box::new(key_mutation(*request)),
+        },
+        other => other,
+    }
+}
+fn mutation_id(request: &store::RoomRequest) -> Option<String> {
+    use store::RoomRequest::*;
+    match request {
+        Once { request_id, .. } => Some(request_id.to_string()),
+        InChannel { request, .. } => mutation_id(request),
+        Publish { .. }
+        | Resolve { .. }
+        | OpenDm { .. }
+        | Subscribe { .. }
+        | SetDisplay(_)
+        | Ack { .. }
+        | Status { state: Some(_) } => Some("room update".into()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fixtures::{fixture, join};
+    #[tokio::test]
+    async fn dropped_quic_group_result_replays_on_https() {
+        let (dir, mut db, admin) = fixture();
+        let other = join(&mut db, &admin, "other", "A:a");
+        let mut reg = fixtures::peer("owner", "A:a", AccessTier::Member);
+        let id = Arc::new(Identity::generate(reg.id.clone()).unwrap());
+        reg.public_key = id.public();
+        db.register_peer(&admin, &reg).unwrap();
+        let ca = Authority::open(&dir.path().join("ca")).unwrap();
+        let credentials = Credentials {
+            root: ca.root_der(),
+            address: "127.0.0.1:8788".parse().unwrap(),
+            certificate: ca.issue(id.public()).unwrap(),
+        };
+        let mut session = Transport::default().connect(credentials, id).unwrap();
+        session.network.as_mut().unwrap().drop_quic_reply =
+            Some((Hub::new(db, ca, admin.peer_id), None));
+        let result = session
+            .room_request(
+                1,
+                store::RoomRequest::CreateGroup {
+                    label: "test".into(),
+                    members: vec![other.peer_id.clone()],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(session.lane(), Lane::Https);
+        let (_, original) = session.network.unwrap().drop_quic_reply.unwrap();
+        assert_eq!(Some(result), original);
+        assert_eq!(
+            fixtures::reopen(&dir)
+                .list_channels(&other.peer_id)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[derive(Debug)]
+    struct Clock(i64);
+    impl rustls::time_provider::TimeProvider for Clock {
+        fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
+            Some(rustls::pki_types::UnixTime::since_unix_epoch(
+                Duration::from_millis(self.0 as u64),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn same_identity_and_listener_across_three_days() {
+        let (dir, mut db, admin) = fixture();
+        let ca = Arc::new(Authority::open(&dir.path().join("ca")).unwrap());
+        let keys = identity::ListenerKey::new(ca.clone()).unwrap();
+        let mut server = ca.tls().unwrap();
+        server.cert_resolver = keys.clone();
+        let mut reg = fixtures::peer("worker", "A:a", AccessTier::Member);
+        let id = Arc::new(Identity::generate(reg.id.clone()).unwrap());
+        reg.public_key = id.public();
+        db.register_peer(&admin, &reg).unwrap();
+        let original = ca.issue(id.public()).unwrap();
+        let credentials = Credentials {
+            root: ca.root_der(),
+            address: "127.0.0.1:8788".parse().unwrap(),
+            certificate: original.clone(),
+        };
+        let path = dir.path().join("worker.remote");
+        identity::replace_private(
+            &path,
+            &encode(&serde_json::json!({"credentials":credentials,"device":reg.device_id}))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut session = Transport::default()
+            .connect(credentials, id.clone())
+            .unwrap()
+            .managed(path.clone())
+            .unwrap();
+        let start = now();
+        for hour in [0, 15, 17, 25, 34, 51, 68, 73] {
+            let at = start + hour * 3_600_000;
+            session
+                .renew_at(at, async |s| {
+                    let old = &s.credentials().unwrap().certificate;
+                    let cert = ca.renew(old, id.public(), at)?;
+                    assert_eq!(ca.renew(old, id.public(), at)?, cert);
+                    Ok(Reply::Leaf(cert))
+                })
+                .await
+                .unwrap();
+            let saved = canonical::parse(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["device"], serde_json::json!(reg.device_id));
+            let c: Credentials = serde_json::from_value(saved["credentials"].clone()).unwrap();
+            assert_eq!(session.credentials().unwrap().certificate, c.certificate);
+            assert_eq!(original == c.certificate, hour < 16);
+            assert_eq!(
+                db.registered_peer(&id.peer, &id.public()).unwrap().peer_id,
+                reg.id
+            );
+            keys.refresh(at).unwrap();
+            let mut client = identity::tls(&c.root, &id, Some(&c.certificate)).unwrap();
+            client.time_provider = Arc::new(Clock(at));
+            server.time_provider = Arc::new(Clock(at));
+            let accept = tokio_rustls::TlsAcceptor::from(Arc::new(server.clone()));
+            let connect = tokio_rustls::TlsConnector::from(Arc::new(client));
+            let (a, b) = tokio::io::duplex(65536);
+            let (s, c) = tokio::join!(
+                accept.accept(a),
+                connect.connect("ctxbus.internal".try_into().unwrap(), b)
+            );
+            s.unwrap();
+            c.unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        ca.revoke(&original).unwrap();
+        assert!(
+            ca.check_leaf(&session.credentials().unwrap().certificate, &id.public())
+                .is_err()
+        );
     }
 }

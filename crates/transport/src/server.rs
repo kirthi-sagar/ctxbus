@@ -17,7 +17,7 @@ struct Live {
 }
 pub struct Hub {
     db: Mutex<Store>,
-    ca: Authority,
+    ca: Arc<Authority>,
     operator: PeerId,
     seen: Mutex<HashMap<MessageId, Instant>>,
     live: Mutex<HashMap<PeerId, Live>>,
@@ -31,13 +31,14 @@ impl Hub {
     pub fn new(db: Store, ca: Authority, operator: PeerId) -> Arc<Self> {
         Arc::new(Self {
             db: Mutex::new(db),
-            ca,
+            ca: Arc::new(ca),
             operator,
             seen: Mutex::default(),
             live: Mutex::default(),
         })
     }
     pub fn revoke(&self, cert: &[u8]) -> Result<()> {
+        let _lock = self.db.lock().map_err(|_| Failure::Offline)?;
         self.ca.revoke(cert)
     }
     pub fn token(&self, address: SocketAddr, role: EnrollmentRole, ttl_ms: i64) -> Result<Token> {
@@ -139,19 +140,41 @@ impl Hub {
                 public_key: b.key,
                 hardware,
             };
-            db.enroll_with_display(
+            let mut issued = None;
+            db.enroll_with_receipt(
                 &admin,
                 &store::EnrollmentSecret(t.secret),
                 &Sha256::digest(&t.root).into(),
                 &reg,
                 display.map(|d| *d),
+                || {
+                    issued = Some(
+                        self.ca
+                            .issue(b.key)
+                            .map_err(|_| ctxbus_core::Error::Denied)?,
+                    );
+                    Ok(issued.clone())
+                },
             )
             .map_err(|_| Failure::Auth)?;
-            return Ok(Reply::Leaf(self.ca.issue(b.key)?));
+            return Ok(Reply::Leaf(issued.ok_or(Failure::Auth)?));
         }
         let peer = db
             .registered_peer(&b.peer, &b.key)
             .map_err(|_| Failure::Auth)?;
+        if let Op::Recover {
+            token_hash,
+            device,
+            room,
+        } = b.op
+        {
+            if !matches!(remote, Remote::Network(None)) {
+                return Err(Failure::Auth);
+            }
+            let leaf = db.enrollment_receipt(&auth, &token_hash, &room, device)?;
+            self.ca.check_leaf(&leaf, &b.key)?;
+            return Ok(Reply::Leaf(leaf));
+        }
         if let Remote::Network(cert) = &remote {
             let cert = cert.as_ref().ok_or(Failure::Auth)?;
             self.ca.check_leaf(cert, &b.key)?;
@@ -253,6 +276,12 @@ impl Hub {
                 );
                 Ok(Reply::Beat(HeartbeatAck { epoch, head, ready }))
             }
+            Op::Renew => {
+                let Remote::Network(Some(cert)) = remote else {
+                    return Err(Failure::Auth);
+                };
+                Ok(Reply::Leaf(self.ca.renew(&cert, b.key, now())?))
+            }
             Op::Rotate => {
                 let Remote::Network(Some(cert)) = remote else {
                     return Err(Failure::Auth);
@@ -268,7 +297,7 @@ impl Hub {
                     .remove(&b.peer);
                 Ok(Reply::Closed)
             }
-            Op::Join { .. } => Err(Failure::Auth),
+            Op::Join { .. } | Op::Recover { .. } => Err(Failure::Auth),
         }
     }
     pub(crate) async fn dispatch(self: Arc<Self>, remote: Remote, data: Vec<u8>) -> Reply {
@@ -295,6 +324,7 @@ impl Hub {
 }
 pub struct Listeners {
     pub address: SocketAddr,
+    tls: ServerConfig,
     https: tokio::task::JoinHandle<()>,
     udp: Option<quinn::Endpoint>,
     accepting: tokio::sync::watch::Sender<bool>,
@@ -304,10 +334,18 @@ impl Listeners {
     pub async fn bind(hub: Arc<Hub>, addr: SocketAddr) -> Result<Self> {
         let tcp = TcpListener::bind(addr).await?;
         let address = tcp.local_addr()?;
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(hub.ca.tls()?));
+        let keys = identity::ListenerKey::new(hub.ca.clone())?;
+        let mut tls = hub.ca.tls()?;
+        tls.cert_resolver = keys.clone();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls.clone()));
         let backend = hub.clone();
         let https = tokio::spawn(async move {
-            while let Ok((socket, _)) = tcp.accept().await {
+            let mut refresh = tokio::time::interval(Duration::from_secs(900));
+            loop {
+                let (socket, _) = tokio::select! {
+                    res=tcp.accept()=>match res {Ok(pair)=>pair,Err(_)=>break},
+                    _=refresh.tick()=>{if let Err(e)=keys.refresh(now()){eprintln!("Hub leaf renewal failed: {e}");}continue;}
+                };
                 let acceptor = acceptor.clone();
                 let hub = backend.clone();
                 tokio::spawn(async move {
@@ -351,6 +389,7 @@ impl Listeners {
         let mut out = Self {
             address,
             https,
+            tls,
             udp: None,
             accepting: tokio::sync::watch::channel(true).0,
             hub,
@@ -368,7 +407,7 @@ impl Listeners {
             self.accepting.send_replace(true);
             return Ok(());
         }
-        let config = quinn::crypto::rustls::QuicServerConfig::try_from(self.hub.ca.tls()?)
+        let config = quinn::crypto::rustls::QuicServerConfig::try_from(self.tls.clone())
             .map_err(|_| Failure::Auth)?;
         let ep = quinn::Endpoint::server(
             quinn::ServerConfig::with_crypto(Arc::new(config)),

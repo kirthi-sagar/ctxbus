@@ -20,6 +20,7 @@ impl Client {
             .env("USERPROFILE", self.home())
             .env("CTXBUS_HOME", self.home().join("bus"))
             .env_remove("CTXBUS_PEER")
+            .env_remove("CTXBUS_JOIN_TOKEN")
             .env_remove("CODEX_HOME")
             .env_remove("XDG_CONFIG_HOME");
         c
@@ -149,7 +150,7 @@ fn cards_are_public_by_default() {
     }
     let private = cli.ok(&["card", "--invite"]);
     let token = private
-        .split_once("--token=")
+        .split_once("Human-only token: ")
         .unwrap()
         .1
         .split_whitespace()
@@ -157,6 +158,13 @@ fn cards_are_public_by_default() {
         .unwrap();
     assert!(ctxbus_transport::Token::parse(token).is_ok());
     assert!(!cli.ok(&["card"]).contains(token));
+    assert!(
+        !private
+            .split_once("Next-agent prompt")
+            .unwrap()
+            .1
+            .contains(token)
+    );
 }
 #[test]
 fn setup_asks_in_order_and_reuses_locked_hub() {
@@ -237,7 +245,30 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
         .skip(1)
         .collect::<Vec<_>>();
     let joined = Client::new();
-    let result = joined.json(&[&args[..], &["--label", "remote-tab", "--no-device-name"]].concat());
+    let mut join = joined
+        .cmd()
+        .arg("--json")
+        .args(&args)
+        .args(["--label", "remote-tab", "--no-device-name"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        join.stdin.take().unwrap(),
+        "{}",
+        card["human_only_token"].as_str().unwrap()
+    )
+    .unwrap();
+    let out = join.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !result
+            .to_string()
+            .contains(card["human_only_token"].as_str().unwrap())
+    );
+    assert_eq!(joined.json(&["doctor"])["leaves"][0]["renewal"], "ok");
     assert_public_registration(&result);
     assert_eq!(result["health"], "connected");
     assert_eq!(result["prompt"], joined.json(&["card"])["prompt"]);
@@ -250,7 +281,17 @@ fn auto_init_and_two_way_remote_cli_and_mcp() {
         "--room",
         group["channel"].as_str().unwrap(),
     ]);
-    joined.fails(&args);
+    // A different device cannot use the same token even with a fresh identity.
+    let replay = Client::new()
+        .cmd()
+        .env(
+            "CTXBUS_JOIN_TOKEN",
+            card["human_only_token"].as_str().unwrap(),
+        )
+        .args(&args[..args.len() - 1])
+        .output()
+        .unwrap();
+    assert!(!replay.status.success());
     assert!(!joined.home().join("bus/local/bus.db").exists());
     joined.ok(&["connect", "codex"]);
     let peers = joined.json(&["peers", "--wide"]);
@@ -1008,8 +1049,15 @@ fn chainable_prompts_keep_display_data_and_tokens_out_of_public_text() {
     assert!(warning.contains("Sensitive") && warning.contains("single-use"));
     let p = private["prompt"].as_str().unwrap();
     assert_prompt(p);
-    assert!(p.contains(private["invite"].as_str().unwrap()));
-    assert_eq!(p.matches("--token=").count(), 1);
+    assert_eq!(private["prompt"], public["prompt"]);
+    assert!(!p.contains("--token"));
+    assert!(!p.contains(private["human_only_token"].as_str().unwrap()));
+    assert!(
+        private["invite"]
+            .as_str()
+            .unwrap()
+            .ends_with("--token-stdin")
+    );
     assert_eq!(c.json(&["--as-peer", "T1", "card"]), public);
     assert_eq!(count(), 1);
 }
@@ -1053,4 +1101,88 @@ fn setup_marks_only_executable_path_matches_and_prefers_them() {
     );
     assert!(!text.contains("codex (installed)") && !text.contains("gemini (installed)"));
     assert!(text.contains("Room (") && text.contains("setup cancelled"));
+}
+
+#[test]
+fn pending_join_survives_a_failed_profile_install() {
+    let host = Client::new();
+    let mut hub = Daemon(
+        host.cmd()
+            .args([
+                "start",
+                "--foreground",
+                "--no-console",
+                "--lan",
+                "127.0.0.1:0",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = BufReader::new(hub.0.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    assert!(line.contains("listening at"));
+    host.ok(&["register", "--label", "host"]);
+    let card = host.json(&["card", "--invite"]);
+    let client = Client::new();
+    let workspace = client.home().join("bus/local");
+    ctxbus_transport::local::private_dir(workspace.parent().unwrap()).unwrap();
+    ctxbus_transport::local::private_dir(&workspace).unwrap();
+    // Prevent final selection, then discard the returned profile, leaving
+    // exactly the pre-request pending record and signing key for a retry.
+    fs::create_dir(workspace.join("current")).unwrap();
+    let run = || {
+        client
+            .cmd()
+            .args(["--json", "join", card["hub"].as_str().unwrap()])
+            .env(
+                "CTXBUS_JOIN_TOKEN",
+                card["human_only_token"].as_str().unwrap(),
+            )
+            .output()
+            .unwrap()
+    };
+    let failed = run();
+    assert!(!failed.status.success());
+    let pending = fs::read_dir(&workspace)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|s| s == "pending"))
+        .unwrap();
+    let data: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    let peer = data[0].as_str().unwrap();
+    assert!(String::from_utf8_lossy(&failed.stderr).contains(peer));
+    let remote = workspace.join(format!("{peer}.remote"));
+    let key = workspace.join(format!("{peer}.key"));
+    let seed = fs::read(&key).unwrap();
+    let original = fs::read(&remote).unwrap();
+    fs::remove_file(&remote).unwrap();
+    fs::remove_dir(workspace.join("current")).unwrap();
+    let result = run();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["peer_id"], peer);
+    assert_eq!(result["device_id"], data[1]);
+    assert_eq!(fs::read(&key).unwrap(), seed);
+    assert_eq!(fs::read(&remote).unwrap(), original);
+    assert!(!pending.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [key, remote] {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+    client.ok(&["status"]);
 }

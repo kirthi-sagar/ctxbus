@@ -333,7 +333,7 @@ impl Store {
         handoff: Option<HandoffMetadata>,
     ) -> Result<BlackboardEntry> {
         let room = principal(&self.db, &auth.peer_id)?.room;
-        self.publish_in(auth, &room, m, taint, targets, (handoff, None))
+        self.publish_in(auth, &room, m, taint, targets, (handoff, None, None))
     }
     pub fn publish_channel(
         &mut self,
@@ -348,7 +348,7 @@ impl Store {
             m,
             TaintLevel::InternalAgent,
             &[],
-            (None, approval),
+            (None, approval, None),
         )
     }
     pub(super) fn publish_in(
@@ -358,9 +358,13 @@ impl Store {
         m: FactMutation,
         taint: TaintLevel,
         targets: &[RoomId],
-        options: (Option<HandoffMetadata>, Option<FlowApproval>),
+        options: (
+            Option<HandoffMetadata>,
+            Option<FlowApproval>,
+            Option<room::Mutation>,
+        ),
     ) -> Result<BlackboardEntry> {
-        let (handoff, approval) = options;
+        let (handoff, approval, receipt) = options;
         let session = self.session;
         self.write(auth, |tx, p| {
             let acl = policy(tx, p, room)?;
@@ -377,6 +381,11 @@ impl Store {
             acl.check_write(&m.key, row.owner_tier, taint)?;
             if !acl.readable(room, row.visibility_tier) {
                 return Err(Error::Denied);
+            }
+            if let Some(r) = &receipt
+                && r.replay_fact(tx, p, row.updated_by_seq)?
+            {
+                return Ok(row);
             }
             if row.status == FactStatus::Conflicted {
                 return Err(Error::Conflict);
@@ -414,7 +423,7 @@ impl Store {
             row.ttl_expires_ms = m.ttl_expires_ms;
             let edit = next_edit(&row, auth, Some(m.value))?;
             row.apply(edit, None)?;
-            save(
+            let saved = save(
                 tx,
                 auth,
                 p,
@@ -426,7 +435,11 @@ impl Store {
                     targets,
                     taint,
                 },
-            )
+            )?;
+            if let Some(r) = receipt {
+                r.record(tx, p, room, Some(saved.updated_by_seq))?;
+            }
+            Ok(saved)
         })
     }
     pub fn stage_offline_edit(&mut self, auth: &CommitAuthority, edit: &OfflineEdit) -> Result<()> {
@@ -586,6 +599,17 @@ impl Store {
         expected: &BTreeSet<ConflictId>,
         choice: Resolution,
     ) -> Result<BlackboardEntry> {
+        self.resolve_once(auth, room, key, expected, choice, None)
+    }
+    pub(super) fn resolve_once(
+        &mut self,
+        auth: &CommitAuthority,
+        room: &RoomId,
+        key: &FactKey,
+        expected: &BTreeSet<ConflictId>,
+        choice: Resolution,
+        receipt: Option<room::Mutation>,
+    ) -> Result<BlackboardEntry> {
         let session = self.session;
         self.write(auth, |tx, p| {
             session.guard(tx, auth, room, None)?;
@@ -598,11 +622,16 @@ impl Store {
             if before.updated_by_seq <= channels::joined(tx, &auth.peer_id, room)? {
                 return Err(Error::Denied);
             }
+            if let Some(r) = &receipt
+                && r.replay_fact(tx, p, before.updated_by_seq)?
+            {
+                return Ok(before);
+            }
             let value = before.resolve(expected, choice)?;
             let mut row = before.clone();
             let entry = next_edit(&row, auth, value)?;
             row.apply(entry, None)?;
-            save(
+            let saved = save(
                 tx,
                 auth,
                 p,
@@ -614,7 +643,11 @@ impl Store {
                     taint: TaintLevel::Trusted,
                     targets: &[],
                 },
-            )
+            )?;
+            if let Some(r) = receipt {
+                r.record(tx, p, room, Some(saved.updated_by_seq))?;
+            }
+            Ok(saved)
         })
     }
     /// Expire a bounded batch under the same epoch and audit rules as a write.

@@ -137,6 +137,7 @@ fn schema_checksum_and_future_versions_fail_closed() {
         "UPDATE schema_migrations SET checksum=lower(hex(zeroblob(32)))",
         "UPDATE schema_migrations SET checksum=lower(hex(zeroblob(32))) WHERE version=2",
         "UPDATE schema_migrations SET checksum=lower(hex(zeroblob(32))) WHERE version=3",
+        "UPDATE schema_migrations SET checksum=lower(hex(zeroblob(32))) WHERE version=4",
         "PRAGMA user_version=9",
     ] {
         let (d, db, _) = fixture();
@@ -258,6 +259,9 @@ fn legacy_display_migration_preserves_ids_acl_and_chain() {
         raw(&dir)
             .execute_batch(
                 "
+        DROP TABLE remote_requests;
+        DROP TABLE enrollment_receipts;
+        DELETE FROM schema_migrations WHERE version=4;
         ALTER TABLE outbound_deliveries DROP COLUMN origin_session_id;
         DROP TABLE flow_approvals;
         DROP TABLE session_taint;
@@ -278,7 +282,7 @@ fn legacy_display_migration_preserves_ids_acl_and_chain() {
         raw(&dir)
             .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        3
+        4
     );
     drop(migrated);
     rollback_fixture();
@@ -346,4 +350,70 @@ fn display_metadata_scrubbed_and_impersonation_cannot_grant_access() {
     assert_eq!(visible[0]["id"], "T1");
     assert_eq!(visible[0]["room"], "local:B:a");
     assert_eq!(signed, envelope.signing_bytes().unwrap());
+}
+
+#[test]
+fn upgrade_v3_preserves_chain_and_replays_group_transaction_after_restart() {
+    use ctxbus_core::store::RoomRequest;
+    let (dir, mut db, admin) = fixture();
+    let b = join(&mut db, &admin, "B", "A:a");
+    submit(&mut db, &admin, &message()).unwrap();
+    let before = db.verify_chain().unwrap();
+    drop(db);
+    raw(&dir)
+        .execute_batch(
+            "DROP TABLE remote_requests; DROP TABLE enrollment_receipts;
+        DELETE FROM schema_migrations WHERE version=4; PRAGMA user_version=3;",
+        )
+        .unwrap();
+    let mut db = reopen(&dir);
+    assert_eq!(
+        raw(&dir)
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        4
+    );
+    assert_eq!(db.verify_chain().unwrap().seq, before.seq);
+    let request_id = MessageId::fresh();
+    let request = |name: &str| RoomRequest::Once {
+        request_id,
+        request: Box::new(RoomRequest::CreateGroup {
+            label: name.into(),
+            members: vec![b.peer_id.clone()],
+        }),
+    };
+    let publish_id = MessageId::fresh();
+    let publish = || RoomRequest::Once {
+        request_id: publish_id,
+        request: Box::new(RoomRequest::Publish {
+            key: "api".into(),
+            value: serde_json::json!("v3"),
+            version: 0,
+            intent: None,
+            diff_ref: None,
+        }),
+    };
+    let result = db.room_request(&admin, publish()).unwrap();
+    let head = db.head().unwrap();
+    assert_eq!(db.room_request(&admin, publish()).unwrap(), result);
+    assert_eq!(db.head().unwrap(), head);
+    let first = db.room_request(&admin, request("design")).unwrap();
+    drop(db);
+    let mut db = reopen(&dir);
+    assert_eq!(db.room_request(&admin, request("design")).unwrap(), first);
+    assert!(matches!(
+        db.room_request(&admin, request("changed")),
+        Err(Error::DuplicateMismatch)
+    ));
+    assert_eq!(db.list_channels(&b.peer_id).unwrap().len(), 2);
+    db.revoke_room_access(
+        &admin,
+        &admin.peer_id,
+        &first["channel"].as_str().unwrap().parse().unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        db.room_request(&admin, request("design")),
+        Err(Error::Denied)
+    ));
 }

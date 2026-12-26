@@ -246,6 +246,25 @@ pub fn status(v: &Value) {
     }
 }
 pub fn doctor(v: &Value) {
+    for leaf in rows(&v["leaves"]) {
+        let warning = if leaf["renewal"] == "ok" {
+            ""
+        } else {
+            "WARNING "
+        };
+        let lifetime = leaf["remaining_seconds"]
+            .as_i64()
+            .map(|s| format!("{s} seconds remaining"))
+            .unwrap_or_else(|| "lifetime unavailable".into());
+        println!(
+            "{warning}Leaf {}  renewal {}  {lifetime}",
+            text(&leaf["identity"]),
+            text(&leaf["renewal"])
+        );
+    }
+    if v["remote_only"] == true {
+        return;
+    }
     let h = &v["hardware"];
     let expiry = text(&v["ca_expires_utc"]);
     let date = if expiry.len() == 15 && expiry.is_ascii() {
@@ -471,7 +490,11 @@ pub fn reused(v: &Value) {
 
 pub fn invite_prompt(v: &Value) {
     if let Some(warning) = v["invite_warning"].as_str() {
-        println!("{warning}");
+        println!(
+            "{warning}\nRun on the receiving device, then paste the token at the hidden prompt.\n{}\nHuman-only token: {}\n",
+            text(&v["invite"]),
+            text(&v["human_only_token"])
+        );
     }
     println!(
         "Next-agent prompt\n```text\n{}\n```",

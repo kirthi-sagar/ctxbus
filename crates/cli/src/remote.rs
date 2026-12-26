@@ -7,12 +7,14 @@ pub fn open(h: &Home, id: &Arc<Identity>) -> Result<Option<(Session, RoomId)>> {
     if !path.try_exists()? {
         return Ok(None);
     }
-    let profile: Value = canonical::parse(&fs::read(path)?)?;
+    let profile: Value = canonical::parse(&fs::read(&path)?)?;
     let room = h.room(profile["room"].as_str().ok_or("missing room")?)?;
-    let session = Transport::default().connect(
-        serde_json::from_value(profile["credentials"].clone())?,
-        id.clone(),
-    )?;
+    let session = Transport::default()
+        .connect(
+            serde_json::from_value(profile["credentials"].clone())?,
+            id.clone(),
+        )?
+        .managed(path)?;
     Ok(Some((session, room)))
 }
 
