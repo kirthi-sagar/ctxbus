@@ -1243,3 +1243,27 @@ fn changelog_only_reads_requested_room_and_its_pending_items() {
         "{out}"
     );
 }
+
+#[test]
+fn only_operator_can_reconcile_abandoned_work() {
+    let h = three_threads();
+    let n = h.ok(&["--as-peer", "T1", "send", "--to", "general", "check this"])["seq"].to_string();
+    h.ok(&["--as-peer", "T1", "work", "mark", &n]);
+    h.ok(&["--as-peer", "T1", "work", "cancel", &n]);
+    assert!(
+        !h.raw(&[
+            "--as-peer",
+            "T1",
+            "work",
+            "reconcile",
+            &n,
+            "--outcome",
+            "failed"
+        ])
+        .status
+        .success()
+    );
+    let record = h.ok(&["--operator", "work", "reconcile", &n, "--outcome", "failed"]);
+    assert_eq!(record["external_stop_confirmed"], false);
+    assert_eq!(record["actor"], "T0");
+}

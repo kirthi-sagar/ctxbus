@@ -48,6 +48,10 @@ pub fn json<T: Serialize>(v: &T) -> Result<String> {
 /// Parse untrusted wire bytes before converting them to a typed envelope.
 /// Deserializing straight to Value would discard duplicate map entries.
 pub fn parse(input: &[u8]) -> Result<Value> {
+    parse_with_limit(input, 1024 * 1024)
+}
+/// Use a larger bound only after verifying a fragmented response.
+pub fn parse_with_limit(input: &[u8], limit: usize) -> Result<Value> {
     use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
     struct Unique(Value);
     impl<'de> Deserialize<'de> for Unique {
@@ -102,7 +106,7 @@ pub fn parse(input: &[u8]) -> Result<Value> {
             d.deserialize_any(V)
         }
     }
-    if input.len() > 1024 * 1024 {
+    if input.len() > limit {
         return Err(Error::Invalid("frame size"));
     }
     let Unique(v) = serde_json::from_slice(input)?;

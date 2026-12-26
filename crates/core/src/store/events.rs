@@ -29,8 +29,10 @@ pub struct ContextEvent {
     pub prev_hash: String,
     pub event_hash: String,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CommitOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<CorrelationId>,
     pub seq: Seq,
     pub event_id: EventId,
     pub duplicate: bool,
@@ -362,6 +364,7 @@ pub(super) fn append(
         ],
     )?;
     let outcome = CommitOutcome {
+        correlation_id: ev.correlation_id.clone(),
         seq,
         event_id: id,
         duplicate: false,
@@ -538,7 +541,7 @@ impl Store {
             SecretScrubber.safe_identifier(path)?;
         }
         let data = SecretScrubber.scrub_json(&raw)?;
-        self.write(auth, |tx, p| {
+        let mut outcome = self.write(auth, |tx, p| {
             let access = policy(tx, p, &e.to_room)?;
             if !access.capabilities.send
                 || p.room != e.from_room
@@ -559,7 +562,19 @@ impl Store {
                 return Err(Error::Denied);
             }
             // A retry has no new effects, including rate-limit consumption.
-            if let Some(result) = retry(tx, e, &hash)? {
+            if let Some(mut result) = retry(tx, e, &hash)? {
+                // Older receipts did not carry the inherited correlation.
+                if result.correlation_id.is_none() {
+                    let value: Option<String> = tx
+                        .query_row(
+                            "SELECT correlation_id FROM context_events WHERE seq=?1",
+                            [result.seq],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    result.correlation_id = value.map(|s| CorrelationId::new(&s)).transpose()?;
+                }
                 return Ok(result);
             }
             session.guard(tx, auth, &e.to_room, approval.as_ref())?;
@@ -597,7 +612,11 @@ impl Store {
             let out = append(tx, auth, p, draft)?;
             enqueue(tx, auth, e, &body, out.seq, allow_auto)?;
             Ok(out)
-        })
+        })?;
+        if outcome.duplicate && outcome.correlation_id.is_none() {
+            outcome.correlation_id = self.archived_event(outcome.seq)?.correlation_id;
+        }
+        Ok(outcome)
     }
 }
 fn retry(tx: &Transaction<'_>, e: &Envelope, hash: &str) -> Result<Option<CommitOutcome>> {
@@ -708,7 +727,9 @@ fn authorize_payload(
             access.check_write(&f.key, t, e.taint_level)?;
         }
         if let Some(fact) = current {
-            if !access.readable(&e.to_room, fact.visibility_tier) {
+            if fact.updated_by_seq <= channels::joined(tx, &p.peer_id, &e.to_room)?
+                || !access.readable(&e.to_room, fact.visibility_tier)
+            {
                 return Err(Error::Denied);
             }
             visibility = visibility.min(fact.visibility_tier);

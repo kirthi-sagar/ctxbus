@@ -30,7 +30,9 @@ impl Item {
         self.epoch == Some(a.coordinator_epoch) && self.until.is_some_and(|t| t > a.now_ms)
     }
     fn state(&self, a: &CommitAuthority) -> &str {
-        if matches!(self.state.as_str(), "claimed" | "running") && !self.active(a) {
+        if self.state == "cancellation_requested" && (self.owner.is_none() || !self.active(a)) {
+            "reconciliation_required"
+        } else if matches!(self.state.as_str(), "claimed" | "running") && !self.active(a) {
             "expired"
         } else {
             &self.state
@@ -184,7 +186,10 @@ fn transition(
             if matches!(w.state.as_str(), "completed" | "failed") {
                 return Err(Error::Conflict);
             }
-            w.state = "cancellation_requested".into();
+            if w.state != "cancellation_requested" {
+                set_meta(tx, &format!("cancel_at:{n}"), a.now_ms, a.now_ms)?;
+                w.state = "cancellation_requested".into();
+            }
         }
         Renew | Complete | Fail => {
             let key = token.ok_or(Error::Denied)?;
@@ -224,30 +229,118 @@ fn transition(
     Ok(result)
 }
 
-// Limit the alert preview independently of history pages. The work list
-// remains the authoritative, paginated source for details.
+impl Store {
+    /// Local operator only. This records abandonment, never a confirmed external stop.
+    pub fn reconcile_work(&mut self, a: &CommitAuthority, seq: Seq) -> Result<Value> {
+        self.write(a, |tx, p| {
+            admin(p)?;
+            if p.peer_id.as_str() != "T0" {
+                return Err(Error::Denied);
+            }
+            let changed = tx.execute(
+                "UPDATE work_items SET state='failed',token_hash=NULL,until_ms=NULL
+                 WHERE workspace_id=?1 AND seq=?2 AND state='cancellation_requested'
+                 AND (owner IS NULL OR epoch IS NOT ?3 OR until_ms IS NULL OR until_ms<=?4)",
+                params![
+                    p.room.workspace().as_str(),
+                    seq,
+                    a.coordinator_epoch,
+                    a.now_ms
+                ],
+            )?;
+            if changed != 1 {
+                return Err(Error::Conflict);
+            }
+            let record = object!({
+                "seq":seq,"actor":p.peer_id,"epoch":a.coordinator_epoch,
+                "timestamp_ms":a.now_ms,"state":"failed","external_stop_confirmed":false,
+                "note":"External stop was not confirmed"
+            });
+            set_meta(
+                tx,
+                &format!("work_reconciled:{seq}"),
+                json(&record)?,
+                a.now_ms,
+            )?;
+            Ok(record)
+        })
+    }
+}
+
+#[derive(Default)]
+struct Alerts {
+    count: u64,
+    seqs: Vec<Seq>,
+    oldest_ms: Option<i64>,
+    unknown_age: u64,
+}
+impl Alerts {
+    fn add(&mut self, seq: Seq, age: Option<i64>) {
+        self.count += 1;
+        if self.seqs.len() < 64 {
+            self.seqs.push(seq)
+        }
+        if let Some(age) = age {
+            self.oldest_ms = Some(self.oldest_ms.unwrap_or_default().max(age))
+        } else {
+            self.unknown_age += 1
+        }
+    }
+    fn view(self) -> Value {
+        object!({"sequences":self.seqs,"count":self.count,"more":self.count>64,"oldest_age_ms":self.oldest_ms,"unknown_age_count":self.unknown_age})
+    }
+}
+
+// Operator status exposes only sequence and timing metadata, including private
+// channels. Ordinary participants keep their ACL, visibility and join floors.
 pub(super) fn cancellations(
     db: &Connection,
     p: &Principal,
     room: Option<&RoomId>,
+    a: &CommitAuthority,
+    operator: bool,
 ) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT w.seq FROM work_items w JOIN room_acl a USING(workspace_id,room_id)
-    WHERE w.workspace_id=?1 AND a.peer_id=?2 AND a.revoked_at_ms IS NULL AND json_extract(a.capabilities_json,'$.read')
-    AND json_extract(a.capabilities_json,'$.send') AND w.visibility>=max(a.access_tier,?3)
-    AND w.seq>a.joined_seq AND w.state='cancellation_requested' AND (w.owner=?2 OR w.origin=?2)
-    AND (?4 IS NULL OR w.room_id=?4) ORDER BY w.seq DESC LIMIT 65")?;
-    let mut seqs = stmt
-        .query_map(
-            params![
-                p.room.workspace().as_str(),
-                p.peer_id.as_str(),
-                p.tier as u8,
-                room.map(RoomId::canonical)
-            ],
-            |r| r.get::<_, Seq>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let more = seqs.len() > 64;
-    seqs.truncate(64);
-    Ok(object!({"sequences":seqs,"more":more}))
+    if operator {
+        admin(p)?;
+    }
+    let mut stmt = db.prepare(
+        "SELECT w.seq, w.owner IS NOT NULL AND w.epoch IS ?5 AND w.until_ms IS NOT NULL
+            AND w.until_ms>?6, m.updated_at_ms
+         FROM work_items w LEFT JOIN room_acl a
+            ON a.workspace_id=w.workspace_id AND a.room_id=w.room_id AND a.peer_id=?2
+         LEFT JOIN cluster_meta m ON m.meta_key='cancel_at:'||w.seq
+         WHERE w.workspace_id=?1 AND w.state='cancellation_requested'
+            AND (?4 IS NULL OR w.room_id=?4)
+            AND (?7 OR (a.peer_id IS NOT NULL AND a.revoked_at_ms IS NULL
+                AND json_extract(a.capabilities_json,'$.read')
+                AND json_extract(a.capabilities_json,'$.send') AND w.visibility>=max(a.access_tier,?3)
+                AND w.seq>a.joined_seq AND (w.owner=?2 OR w.origin=?2)))
+         ORDER BY w.seq DESC",
+    )?;
+    let mut rows = stmt.query(params![
+        p.room.workspace().as_str(),
+        p.peer_id.as_str(),
+        p.tier as u8,
+        room.map(RoomId::canonical),
+        a.coordinator_epoch,
+        a.now_ms,
+        operator
+    ])?;
+    let mut active = Alerts::default();
+    let mut stale = Alerts::default();
+    while let Some(row) = rows.next()? {
+        let alerts = if row.get::<_, bool>(1)? {
+            &mut active
+        } else {
+            &mut stale
+        };
+        alerts.add(
+            row.get(0)?,
+            row.get::<_, Option<i64>>(2)?
+                .map(|t| a.now_ms.saturating_sub(t).max(0)),
+        );
+    }
+    let mut result = active.view();
+    result["reconciliation_required"] = stale.view();
+    Ok(result)
 }

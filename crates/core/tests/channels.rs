@@ -161,6 +161,18 @@ fn late_join_cache_ack_and_rejoin_obey_room_head() {
         db.events_after(&c.peer_id, &g, 0, 10).unwrap().through_seq,
         floor
     );
+    let overwrite = Request::Publish {
+        key: "before".into(),
+        value: json!("replacement"),
+        version: 1,
+        intent: None,
+        diff_ref: None,
+    };
+    assert!(matches!(
+        db.room_request(&c, scoped(&g, overwrite)),
+        Err(Error::Denied)
+    ));
+    assert_eq!(db.room_head(&g).unwrap(), floor);
     write(&mut db, &a, &g, "after").unwrap();
     assert_eq!(db.snapshot(&b.peer_id, &g).unwrap().facts.len(), 2);
     let snap = db

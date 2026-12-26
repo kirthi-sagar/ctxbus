@@ -288,7 +288,9 @@ impl Server {
         };
         receipt["state"] = json!("accepted");
         receipt["message_id"] = json!(e.message_id);
-        receipt["correlation_id"] = json!(e.correlation_id);
+        if receipt["correlation_id"].is_null() {
+            receipt["correlation_id"] = json!(e.correlation_id);
+        }
         Ok(receipt)
     }
     pub async fn stdio(self) -> BusResult<()> {
@@ -474,7 +476,7 @@ impl Server {
     #[tool(
         title="Publish a versioned finding",
         annotations(read_only_hint=false, destructive_hint=true, idempotent_hint=true, open_world_hint=false),
-        output_schema=schema(json!({"fact_key":{"type":"string"},"version":{"type":"integer"},"room_id":{"type":"string"},"conflict_set":{"type":"array"}}))
+        output_schema=schema(json!({"fact_key":{"type":"string"},"version":{"type":"integer"},"room_id":{"type":"string"},"seq":{"type":"integer"},"committed":{"type":"boolean"},"superseded":{"type":"boolean"}}))
     )]
     async fn ctxbus_publish(&self, Parameters(x): Parameters<Publish>) -> Output {
         output(
@@ -629,7 +631,7 @@ impl Server {
                         },
                     )
                     .await?;
-                Ok(json!({"fact":protected(&v)?}))
+                Ok(json!({"fact":if v["committed"]==true {v} else {protected(&v)?}}))
             }
             .await,
         )

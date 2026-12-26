@@ -197,8 +197,8 @@ impl Store {
             return Err(Error::StaleEpoch);
         }
         let check_work = |db: &Connection| -> Result<()> {
-            if db.query_row("SELECT EXISTS(SELECT 1 FROM work_items WHERE seq<=?1 AND state IN ('accepted','claimed','running'))",[through],|r|r.get::<_,bool>(0))? {
-                return Err(Error::Invalid("finish or cancel outstanding work before archiving"));
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM work_items WHERE seq<=?1 AND state IN ('accepted','claimed','running','cancellation_requested'))",[through],|r|r.get::<_,bool>(0))? {
+                return Err(Error::Invalid("finish or reconcile outstanding work before archiving"));
             }
             Ok(())
         };

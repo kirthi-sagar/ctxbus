@@ -35,7 +35,7 @@ try {
     [IO.Directory]::CreateDirectory($bin) | Out-Null
     $dest = Join-Path $bin 'ctxbus.exe'
     if ([IO.Directory]::Exists($dest)) { throw "$dest is a directory" }
-    $stage = Join-Path $bin ([guid]::NewGuid().ToString())
+    $stage = Join-Path $bin ([guid]::NewGuid().ToString() + '.exe')
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
@@ -43,6 +43,24 @@ try {
         if (!$exe -or !$exe.Length) { throw 'Missing executable' }
         [IO.Compression.ZipFileExtensions]::ExtractToFile($exe, $stage)
     } finally { $zip.Dispose() }
+    $probe = New-Object System.Diagnostics.Process
+    try {
+        $probe.StartInfo.FileName = $stage
+        $probe.StartInfo.Arguments = '--version'
+        $probe.StartInfo.UseShellExecute = $false
+        $probe.StartInfo.RedirectStandardOutput = $true
+        if (!$probe.Start()) { throw 'Cannot start staged ctxbus' }
+        $stdout = $probe.StandardOutput.ReadToEndAsync()
+        if (!$probe.WaitForExit(15000)) {
+            $probe.Kill()
+            $probe.WaitForExit()
+            throw 'Staged ctxbus --version timed out. Existing installation unchanged.'
+        }
+        $expected = 'ctxbus ' + $version.Substring(1)
+        if ($probe.ExitCode -ne 0 -or $stdout.Result.TrimEnd([char[]]"`r`n") -cne $expected) {
+            throw "Staged executable failed --version (expected $expected). Existing installation unchanged."
+        }
+    } finally { $probe.Dispose() }
     Move-Item -LiteralPath $stage -Destination $dest -Force
     Write-Host "Installed ctxbus $version at $dest"
     if (($env:Path -split ';') -notcontains $bin) {

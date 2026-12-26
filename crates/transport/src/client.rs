@@ -380,6 +380,13 @@ fn stored_credentials(path: &Path, expected: &Credentials) -> Result<Credentials
     Ok(saved)
 }
 
+const REASSEMBLY_LIMIT: usize = 16 * MAX;
+pub(super) fn verified_room(bytes: &[u8], digest: &str) -> Result<serde_json::Value> {
+    if canonical::digest(bytes) != digest {
+        return Err(Failure::Protocol);
+    }
+    Ok(canonical::parse_with_limit(bytes, REASSEMBLY_LIMIT)?)
+}
 impl Session {
     /// Keep a joined profile usable even when the MCP client is idle.
     pub fn managed(mut self, path: PathBuf) -> Result<Self> {
@@ -444,7 +451,7 @@ impl Session {
         let cert = match issue(self).await {
             Ok(Reply::Leaf(cert)) => cert,
             Ok(_) => return Err(Failure::Protocol),
-            Err(e @ (Failure::Offline | Failure::Io(_))) => {
+            Err(e @ (Failure::Offline | Failure::Io(_) | Failure::Busy)) => {
                 let left = remaining - start.elapsed().as_millis() as i64;
                 if left <= 0 {
                     return Err(Failure::Expired);
@@ -505,16 +512,47 @@ impl Session {
         }
     }
     pub async fn rotate(&mut self) -> Result<()> {
-        let Reply::Leaf(cert) = self.call(Op::Rotate).await? else {
+        self.renew_if_due().await?;
+        let old = self.credentials().ok_or(Failure::Protocol)?.clone();
+        let Reply::Leaf(cert) = self.exchange(Op::Rotate).await? else {
             return Err(Failure::Protocol);
         };
-        self.install(cert)
+        self.install(cert)?;
+        if let Some(path) = &self.profile_path {
+            update_profile(path, |profile| {
+                let saved: Credentials = serde_json::from_value(profile["credentials"].clone())?;
+                if saved.certificate != old.certificate
+                    || saved.root != old.root
+                    || saved.address != old.address
+                {
+                    return Err(Failure::Auth);
+                }
+                profile["credentials"] = serde_json::to_value(self.credentials())?;
+                Ok(())
+            })
+            .map_err(|_| {
+                Failure::Uncertain(
+                    "rotation committed but profile not saved; reconcile or re-enroll".into(),
+                )
+            })?;
+        }
+        Ok(())
     }
     async fn call(&mut self, op: Op) -> Result<Reply> {
         self.renew_if_due().await?;
         self.exchange(op).await
     }
     async fn exchange(&mut self, op: Op) -> Result<Reply> {
+        // Busy is a definite pre-admission refusal. An ambiguous fallback stays uncertain.
+        for delay in [100, 400] {
+            match self.attempt(op.clone()).await {
+                Err(Failure::Busy) => tokio::time::sleep(Duration::from_millis(delay)).await,
+                result => return result,
+            }
+        }
+        self.attempt(op).await
+    }
+    async fn attempt(&mut self, op: Op) -> Result<Reply> {
         let mutation = match &op {
             Op::Room { request, .. } => mutation_id(request),
             Op::Send(e) => Some(e.message_id.to_string()),
@@ -593,6 +631,7 @@ impl Session {
             && matches!(
                 result,
                 Reply::StaleEpoch
+                    | Reply::Busy
                     | Reply::Denied
                     | Reply::Held
                     | Reply::FlowDenied { .. }
@@ -605,6 +644,7 @@ impl Session {
             Reply::Held => Err(Failure::Store(ctxbus_core::Error::Held)),
             Reply::TooLarge => Err(Failure::TooLarge),
             Reply::StaleEpoch => Err(Failure::StaleEpoch),
+            Reply::Busy => Err(Failure::Busy),
             Reply::Denied => Err(Failure::Auth),
             Reply::FlowDenied {
                 source_channel,
@@ -914,6 +954,9 @@ impl Session {
                     if chunk.is_empty() || chunk.len() > store::PAGE_BYTES {
                         return Err(Failure::Protocol);
                     }
+                    if chunk.len() > REASSEMBLY_LIMIT - bytes.len() {
+                        return Err(Failure::TooLarge);
+                    }
                     bytes.extend(chunk);
                     if let Some(offset) = next_offset {
                         if offset != bytes.len() {
@@ -926,10 +969,7 @@ impl Session {
                             digest,
                         };
                     } else {
-                        if canonical::digest(&bytes) != digest {
-                            return Err(Failure::Protocol);
-                        }
-                        return decode(&bytes);
+                        return verified_room(&bytes, &digest);
                     }
                 }
                 _ => return Err(Failure::Protocol),
@@ -1182,6 +1222,109 @@ mod tests {
             Err(Failure::Auth)
         ));
         assert_eq!(epoch, 1);
+    }
+
+    #[tokio::test]
+    async fn managed_rotation_and_large_superseded_receipt_survive_reopen() {
+        use store::RoomRequest as R;
+        let (dir, mut db, admin) = fixture();
+        let other = join(&mut db, &admin, "other", "A:a");
+        let mut reg = fixtures::peer("owner", "A:a", AccessTier::Member);
+        let id = Arc::new(Identity::generate(reg.id.clone()).unwrap());
+        reg.public_key = id.public();
+        db.register_peer(&admin, &reg).unwrap();
+        let ca = Authority::initialize(&dir.path().join("ca")).unwrap();
+        let initial = Credentials {
+            root: ca.root_der(),
+            address: "127.0.0.1:8788".parse().unwrap(),
+            certificate: ca.issue(id.public()).unwrap(),
+        };
+        let hub = Hub::new(db, ca, admin.peer_id);
+        let path = dir.path().join("owner.remote");
+        identity::replace_private(
+            &path,
+            &encode(&serde_json::json!({"credentials":initial,"label":"keep"})).unwrap(),
+        )
+        .unwrap();
+        let open = || {
+            let credentials = stored_credentials(&path, &initial).unwrap();
+            let mut session = Transport::default()
+                .connect(credentials, id.clone())
+                .unwrap()
+                .managed(path.clone())
+                .unwrap();
+            let n = session.network.as_mut().unwrap();
+            n.drop_quic_reply = Some((hub.clone(), None));
+            n.retry = Some(Instant::now() + Duration::from_secs(300));
+            session
+        };
+        let mut session = open();
+        session.rotate().await.unwrap();
+        let cert = session.credentials().unwrap().certificate.clone();
+        assert_ne!(cert, initial.certificate);
+        drop(session);
+        let mut session = open();
+        assert_eq!(session.credentials().unwrap().certificate, cert);
+        session.profile().await.unwrap();
+        let publish = |version, value| R::Publish {
+            key: "api".into(),
+            value: serde_json::json!(value),
+            version,
+            intent: None,
+            diff_ref: None,
+        };
+        for v in [0, 1] {
+            let result = session
+                .room_request(1, publish(v, "small".to_owned()))
+                .await
+                .unwrap();
+            assert_eq!(result["version"], v + 1);
+        }
+        let req = publish(2, "x".repeat(540_000));
+        let n = session.network.as_mut().unwrap();
+        n.retry = None;
+        n.fallback_denied = Some(false);
+        assert!(matches!(
+            session.room_request(1, req.clone()).await,
+            Err(Failure::Uncertain(_))
+        ));
+        let receipt = session
+            .network
+            .as_ref()
+            .unwrap()
+            .drop_quic_reply
+            .as_ref()
+            .unwrap()
+            .1
+            .clone()
+            .unwrap();
+        assert!(encode(&receipt).unwrap().len() < 1024);
+        assert_eq!(receipt["committed"], true);
+        assert_eq!(receipt["version"], 3);
+        drop(session);
+        let mut db = fixtures::reopen(&dir);
+        db.room_request(&other, publish(3, "v4".to_owned()))
+            .unwrap();
+        let pending = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".pending-")
+                })
+                .count()
+        };
+        assert_eq!(pending(), 1);
+        let mut session = open();
+        let result = session.room_request(1, req).await.unwrap();
+        assert_eq!(result["superseded"], true);
+        assert_eq!(result["seq"], receipt["seq"]);
+        assert_eq!(result["version"], 3);
+        assert!(result.get("value_json").is_none());
+        assert_eq!(pending(), 0);
     }
     #[tokio::test]
     async fn pending_group_survives_client_restart_and_fallback_denial() {

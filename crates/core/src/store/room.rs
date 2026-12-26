@@ -105,11 +105,11 @@ impl Mutation {
         }
         Ok(Some((room, seq)))
     }
-    pub fn replay_fact(&self, tx: &Transaction<'_>, p: &Principal, seq: Seq) -> Result<bool> {
+    pub fn replay_fact(&self, tx: &Transaction<'_>, p: &Principal) -> Result<Option<Seq>> {
         match self.previous(tx, p)? {
-            None => Ok(false),
-            Some((_, Some(stored))) if seq == stored => Ok(true),
-            _ => Err(Error::StaleVersion),
+            None => Ok(None),
+            Some((_, Some(stored))) => Ok(Some(stored)),
+            _ => Err(Error::DuplicateMismatch),
         }
     }
     pub fn record(
@@ -134,6 +134,44 @@ impl Mutation {
     }
 }
 impl Store {
+    // Only metadata crosses the wire. For legacy receipts the committed
+    // version is in the event projection, including verified cold segments.
+    fn fact_receipt(
+        &self,
+        write: blackboard::FactWrite,
+        room: &RoomId,
+        key: &FactKey,
+    ) -> Result<Value> {
+        let (version, seq, superseded) = match write {
+            blackboard::FactWrite::Current(row) => (row.version, row.updated_by_seq, false),
+            blackboard::FactWrite::Superseded(seq) => {
+                let version: Option<u64> = self
+                    .db
+                    .query_row(
+                        "SELECT json_extract(payload_json,'$.data.fact.version')
+                     FROM context_events WHERE seq=?1 AND room_id=?2
+                     AND json_extract(payload_json,'$.data.fact.fact_key')=?3",
+                        params![seq, room.canonical(), key.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let version = if let Some(v) = version {
+                    v
+                } else {
+                    let event = self.archived_event(seq)?;
+                    let fact = &event.payload["data"]["fact"];
+                    if event.room_id != *room || fact["fact_key"] != key.as_str() {
+                        return Err(Error::Integrity(seq));
+                    }
+                    fact["version"].as_u64().ok_or(Error::Integrity(seq))?
+                };
+                (version, seq, true)
+            }
+        };
+        Ok(
+            object!({"committed":true,"superseded":superseded,"fact_key":key,"room_id":room,"version":version,"seq":seq,"updated_by_seq":seq}),
+        )
+    }
     pub fn room_request(&mut self, a: &CommitAuthority, request: RoomRequest) -> Result<Value> {
         let p = principal(&self.db, &a.peer_id)?;
         if self.epoch()? != a.coordinator_epoch {
@@ -204,7 +242,7 @@ impl Store {
                 if !members.iter().any(|m| m != id) {
                     return Err(Error::Invalid("group members"));
                 }
-                object!({"channel":self.create_group_once(a,&label,&members,receipt)?.canonical()})
+                object!({"committed":true,"channel":self.create_group_once(a,&label,&members,receipt)?.canonical()})
             }
             Status { state } => {
                 if let Some(s) = state {
@@ -260,9 +298,15 @@ impl Store {
             } => self.snapshot_page(id, room, conflicts, after_key.as_deref())?,
             Recent => {
                 let before:Option<u64>=self.db.query_row("SELECT seq FROM context_events WHERE workspace_id=?1 AND room_id=?2 ORDER BY seq DESC LIMIT 1 OFFSET 32",params![room.workspace().as_str(),room.canonical()],|r|r.get(0)).optional()?;
-                self.history_page(&p, room, before.unwrap_or(self.archive_anchor()?.seq), 32)?
+                self.history_page(
+                    &p,
+                    a,
+                    room,
+                    before.unwrap_or(self.archive_anchor()?.seq),
+                    32,
+                )?
             }
-            Events { after, limit } => self.history_page(&p, room, after, limit)?,
+            Events { after, limit } => self.history_page(&p, a, room, after, limit)?,
             Changes => object!(self.pending_in(id, room, a.now_ms)?),
             Publish {
                 key,
@@ -274,14 +318,16 @@ impl Store {
                 let m = FactMutation::new(&key, value, Some(version))?;
                 let meta = (intent.is_some() || diff_ref.is_some())
                     .then_some(HandoffMetadata { intent, diff_ref });
-                object!(self.publish_in(
+                let key = m.key.clone();
+                let result = self.publish_in(
                     a,
                     room,
                     m,
                     TaintLevel::InternalAgent,
                     &[],
-                    (meta, None, receipt)
-                )?)
+                    (meta, None, receipt),
+                )?;
+                self.fact_receipt(result, room, &key)?
             }
             Subscribe { source, pattern } => {
                 self.subscribe(a, &source, &pattern)?;
@@ -292,14 +338,9 @@ impl Store {
                 expected,
                 keep,
             } => {
-                object!(self.resolve_once(
-                    a,
-                    room,
-                    &key,
-                    &expected,
-                    Resolution::Keep(keep),
-                    receipt
-                )?)
+                let result =
+                    self.resolve_once(a, room, &key, &expected, Resolution::Keep(keep), receipt)?;
+                self.fact_receipt(result, room, &key)?
             }
             Ack { seq, receipt } => Value::Bool(if let Some((source, key)) = receipt {
                 self.receipt_in(a, room, &source, &key, seq)?;

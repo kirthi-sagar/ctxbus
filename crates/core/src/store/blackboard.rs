@@ -3,6 +3,18 @@ use super::*;
 use crate::conflict::{BlackboardEntry, Clock, ConflictEntry, OfflineEdit, Resolution};
 use std::collections::BTreeSet;
 
+pub(super) enum FactWrite {
+    Current(Box<BlackboardEntry>),
+    Superseded(Seq),
+}
+impl FactWrite {
+    fn entry(self) -> Result<BlackboardEntry> {
+        match self {
+            Self::Current(row) => Ok(*row),
+            Self::Superseded(_) => Err(Error::StaleVersion),
+        }
+    }
+}
 pub(super) fn load(
     db: &Connection,
     room: &RoomId,
@@ -333,7 +345,8 @@ impl Store {
         handoff: Option<HandoffMetadata>,
     ) -> Result<BlackboardEntry> {
         let room = principal(&self.db, &auth.peer_id)?.room;
-        self.publish_in(auth, &room, m, taint, targets, (handoff, None, None))
+        self.publish_in(auth, &room, m, taint, targets, (handoff, None, None))?
+            .entry()
     }
     pub fn publish_channel(
         &mut self,
@@ -349,7 +362,8 @@ impl Store {
             TaintLevel::InternalAgent,
             &[],
             (None, approval, None),
-        )
+        )?
+        .entry()
     }
     pub(super) fn publish_in(
         &mut self,
@@ -363,7 +377,7 @@ impl Store {
             Option<FlowApproval>,
             Option<room::Mutation>,
         ),
-    ) -> Result<BlackboardEntry> {
+    ) -> Result<FactWrite> {
         let (handoff, approval, receipt) = options;
         let session = self.session;
         self.write(auth, |tx, p| {
@@ -375,6 +389,11 @@ impl Store {
                 }
             }
             let before = load(tx, room, &m.key)?;
+            if let Some(existing) = &before
+                && existing.updated_by_seq <= channels::joined(tx, &auth.peer_id, room)?
+            {
+                return Err(Error::Denied);
+            }
             let mut row = before
                 .clone()
                 .unwrap_or_else(|| empty(room, &m.key, &p.peer_id));
@@ -383,9 +402,13 @@ impl Store {
                 return Err(Error::Denied);
             }
             if let Some(r) = &receipt
-                && r.replay_fact(tx, p, row.updated_by_seq)?
+                && let Some(original) = r.replay_fact(tx, p)?
             {
-                return Ok(row);
+                return Ok(if original == row.updated_by_seq {
+                    FactWrite::Current(Box::new(row))
+                } else {
+                    FactWrite::Superseded(original)
+                });
             }
             if row.status == FactStatus::Conflicted {
                 return Err(Error::Conflict);
@@ -439,7 +462,7 @@ impl Store {
             if let Some(r) = receipt {
                 r.record(tx, p, room, Some(saved.updated_by_seq))?;
             }
-            Ok(saved)
+            Ok(FactWrite::Current(Box::new(saved)))
         })
     }
     pub fn stage_offline_edit(&mut self, auth: &CommitAuthority, edit: &OfflineEdit) -> Result<()> {
@@ -599,7 +622,8 @@ impl Store {
         expected: &BTreeSet<ConflictId>,
         choice: Resolution,
     ) -> Result<BlackboardEntry> {
-        self.resolve_once(auth, room, key, expected, choice, None)
+        self.resolve_once(auth, room, key, expected, choice, None)?
+            .entry()
     }
     pub(super) fn resolve_once(
         &mut self,
@@ -609,7 +633,7 @@ impl Store {
         expected: &BTreeSet<ConflictId>,
         choice: Resolution,
         receipt: Option<room::Mutation>,
-    ) -> Result<BlackboardEntry> {
+    ) -> Result<FactWrite> {
         let session = self.session;
         self.write(auth, |tx, p| {
             session.guard(tx, auth, room, None)?;
@@ -623,9 +647,13 @@ impl Store {
                 return Err(Error::Denied);
             }
             if let Some(r) = &receipt
-                && r.replay_fact(tx, p, before.updated_by_seq)?
+                && let Some(original) = r.replay_fact(tx, p)?
             {
-                return Ok(before);
+                return Ok(if original == before.updated_by_seq {
+                    FactWrite::Current(Box::new(before))
+                } else {
+                    FactWrite::Superseded(original)
+                });
             }
             let value = before.resolve(expected, choice)?;
             let mut row = before.clone();
@@ -647,7 +675,7 @@ impl Store {
             if let Some(r) = receipt {
                 r.record(tx, p, room, Some(saved.updated_by_seq))?;
             }
-            Ok(saved)
+            Ok(FactWrite::Current(Box::new(saved)))
         })
     }
     /// Expire a bounded batch under the same epoch and audit rules as a write.

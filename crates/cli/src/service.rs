@@ -456,7 +456,9 @@ pub async fn send(h: &Home, id: Arc<Identity>, s: args::Send) -> Result<()> {
         }
     );
     receipt["message_id"] = json!(message_id);
-    receipt["correlation_id"] = json!(e.correlation_id);
+    if receipt["correlation_id"].is_null() {
+        receipt["correlation_id"] = json!(e.correlation_id);
+    }
     h.emit(output::send, receipt)
 }
 pub fn status(h: &Home, peer: Option<String>, state: Option<String>, operator: bool) -> Result<()> {

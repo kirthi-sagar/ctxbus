@@ -89,11 +89,15 @@ jobs:
           try {
               $env:LOCALAPPDATA = Join-Path $fixture 'local'
               $env:TEMP = $env:TMP = Join-Path $fixture 'tmp'
-              $env:CTXBUS_VERSION = 'v0.0.0'
+              $binary = (Resolve-Path ./target/release/ctxbus.exe).Path
+              $expected = (Get-FileHash $binary).Hash
+              $version = & $binary --version
+              if ($LASTEXITCODE -ne 0 -or $version -cnotmatch '^ctxbus ([0-9.]+)$') { throw 'Invalid build' }
+              $env:CTXBUS_VERSION = "v$($Matches[1])"
               $package = "ctxbus-${env:CTXBUS_VERSION}-x86_64-pc-windows-msvc"
               $source = Join-Path $fixture $package
               New-Item -ItemType Directory -Path $source,$env:TEMP | Out-Null
-              Set-Content "$source/ctxbus.exe" 'fixture' -NoNewline
+              Copy-Item -LiteralPath $binary -Destination "$source/ctxbus.exe"
               $bundle = Join-Path $fixture "$package.zip"
               [IO.Compression.ZipFile]::CreateFromDirectory($source, $bundle, 'Optimal', $true)
               $hash = (Get-FileHash $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -104,7 +108,7 @@ jobs:
               }
               & ./install.ps1
               $installed = Join-Path $env:LOCALAPPDATA 'ctxbus/bin/ctxbus.exe'
-              if ((Get-Content -Raw $installed) -cne 'fixture') { throw 'Incorrect installation' }
+              if ((Get-FileHash $installed).Hash -cne $expected) { throw 'Incorrect installation' }
               Add-Content $bundle 'tamper'
               try {
                   & ./install.ps1
@@ -112,7 +116,20 @@ jobs:
               } catch {
                   if ($_.Exception.Message -notlike 'SHA-256 mismatch*') { throw }
               }
-              if ((Get-Content -Raw $installed) -cne 'fixture') { throw 'Replaced existing installation' }
+              if ((Get-FileHash $installed).Hash -cne $expected) { throw 'Replaced existing installation' }
+              $env:CTXBUS_VERSION = 'v0.0.0'
+              $wrong = Join-Path $fixture 'ctxbus-v0.0.0-x86_64-pc-windows-msvc'
+              Move-Item $source $wrong
+              [IO.Compression.ZipFile]::CreateFromDirectory($wrong, "$wrong.zip", 'Optimal', $true)
+              $hash = (Get-FileHash "$wrong.zip").Hash
+              Set-Content "$fixture/SHA256SUMS" "$hash  $([IO.Path]::GetFileName($wrong)).zip" -Encoding ascii
+              try {
+                  & ./install.ps1
+                  throw 'Accepted wrong version'
+              } catch {
+                  if ($_.Exception.Message -notlike 'Staged executable failed --version*') { throw }
+              }
+              if ((Get-FileHash $installed).Hash -cne $expected) { throw 'Replaced existing installation' }
               if (Get-ChildItem -Force $env:TEMP) { throw 'Temporary files left behind' }
           } finally {
               Remove-Item -LiteralPath $fixture -Recurse -Force

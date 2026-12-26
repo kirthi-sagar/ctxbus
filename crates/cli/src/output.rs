@@ -97,7 +97,12 @@ pub fn send(v: &Value) {
     } else {
         "Accepted"
     };
-    println!("{action} {}  seq {}", text(&v["message_id"]), v["seq"]);
+    println!(
+        "{action} {}  seq {}  conversation {}",
+        text(&v["message_id"]),
+        v["seq"],
+        text(&v["correlation_id"])
+    );
 }
 fn room_name(v: &Value) -> String {
     v["room_label"]
@@ -203,6 +208,16 @@ fn table(v: &Value, wide: bool) {
     }
 }
 pub fn work(v: &Value) {
+    if v["external_stop_confirmed"] == false {
+        println!(
+            "Work {} reconciled as failed. External stop was not confirmed.",
+            v["seq"]
+        );
+        return;
+    }
+    if v["state"] == "reconciliation_required" {
+        println!("External stop unconfirmed. Operator reconciliation required.");
+    }
     if let Some(items) = v["items"].as_array() {
         if items.is_empty() {
             println!("No work items.");
@@ -237,11 +252,25 @@ pub fn status(v: &Value) {
             summary["queued"], summary["running"]
         );
     }
-    for seq in rows(&v["cancellation_requested"]["sequences"]) {
-        println!("Work {seq} cancellation_requested (stop unconfirmed)");
-    }
-    if v["cancellation_requested"]["more"] == true {
-        println!("Additional cancellations pending. Check work list.");
+    let active = &v["cancellation_requested"];
+    for (name, alerts) in [
+        ("cancellation_requested", active),
+        (
+            "reconciliation_required",
+            &active["reconciliation_required"],
+        ),
+    ] {
+        if alerts["count"].as_u64().unwrap_or_default() > 0 {
+            println!(
+                "Work {name}  {}  oldest known age (ms) {}  seq {} (stop unconfirmed)",
+                alerts["count"],
+                text(&alerts["oldest_age_ms"]),
+                text(&alerts["sequences"])
+            );
+            if alerts["more"] == true {
+                println!("Additional cancellations pending. Check work list.");
+            }
+        }
     }
     for room in rows(&v["budget_exhausted"]) {
         let b = &v["budgets"][room.as_str().unwrap_or_default()];
@@ -421,6 +450,20 @@ fn siblings(v: &Value) {
     }
 }
 pub fn fact(v: &Value) {
+    if v["committed"] == true {
+        println!(
+            "{}  v{}  committed at seq {}{}",
+            text(&v["fact_key"]),
+            v["version"],
+            v["seq"],
+            if v["superseded"] == true {
+                " (superseded)"
+            } else {
+                ""
+            }
+        );
+        return;
+    }
     println!(
         "{}  v{}  {}",
         text(&v["fact_key"]),

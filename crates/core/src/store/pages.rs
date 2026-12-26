@@ -48,6 +48,7 @@ impl Store {
     pub(super) fn history_page(
         &self,
         p: &Principal,
+        a: &CommitAuthority,
         room: &RoomId,
         after: Seq,
         limit: usize,
@@ -84,7 +85,7 @@ impl Store {
         }
         let budget = Budget::read(&self.db, &room.canonical())?;
         Ok(
-            object!({"through_seq":through,"next_after_seq":(through<head).then_some(through),"gap_through_seq":gap,"snapshot_required":gap.is_some(),"oversized":oversized,"events":events,"budget_exhausted":budget.exhausted(),"budget":budget,"cancellation_requested":work::cancellations(&self.db,p,Some(room))?}),
+            object!({"through_seq":through,"next_after_seq":(through<head).then_some(through),"gap_through_seq":gap,"snapshot_required":gap.is_some(),"oversized":oversized,"events":events,"budget_exhausted":budget.exhausted(),"budget":budget,"cancellation_requested":work::cancellations(&self.db,p,Some(room),a,false)?}),
         )
     }
 }

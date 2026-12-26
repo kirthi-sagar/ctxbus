@@ -176,3 +176,65 @@ fn scheduler_and_external_owners_are_mutually_exclusive() {
         }
     }
 }
+
+#[test]
+fn abandoned_cancellations_need_operator_reconciliation_before_archive() {
+    let (dir, mut db, mut root) = fixture();
+    let worker = join(&mut db, &root, "worker", "A:a");
+    let request = |action, seq| R::Work {
+        action,
+        seq: Some(seq),
+        token: None,
+    };
+    let first = submit(&mut db, &root, &message()).unwrap().seq;
+    let second = submit(&mut db, &root, &message()).unwrap().seq;
+    for seq in [first, second] {
+        db.room_request(&root, request(Mark, seq)).unwrap();
+    }
+    db.room_request(&worker, request(Claim, second)).unwrap();
+    let unclaimed = db.room_request(&root, request(Cancel, first)).unwrap();
+    assert_eq!(unclaimed["state"], "reconciliation_required");
+    db.room_request(&root, request(Cancel, second)).unwrap();
+    assert!(db.reconcile_work(&worker, first).is_err());
+    assert!(db.reconcile_work(&root, second).is_err());
+    assert!(db.archive(&root, first).is_err());
+    root.now_ms += 100;
+    let status = db.status_metadata(&root, true).unwrap();
+    let alerts = &status["cancellation_requested"];
+    assert_eq!(alerts["count"], 1);
+    assert_eq!(alerts["oldest_age_ms"], 100);
+    assert_eq!(alerts["sequences"], json!([second]));
+    assert_eq!(
+        alerts["reconciliation_required"]["sequences"],
+        json!([first])
+    );
+    db.reconcile_work(&root, first).unwrap();
+    root.now_ms += 60000;
+    let mut db = reopen(&dir);
+    let status = db.status_metadata(&root, true).unwrap();
+    let alerts = &status["cancellation_requested"];
+    assert_eq!(alerts["count"], 0);
+    assert_eq!(alerts["reconciliation_required"]["count"], 1);
+    assert_eq!(alerts["reconciliation_required"]["oldest_age_ms"], 60100);
+    assert!(db.archive(&root, second).is_err());
+    let audit = db.reconcile_work(&root, second).unwrap();
+    assert_eq!(audit["state"], "failed");
+    assert_eq!(audit["external_stop_confirmed"], false);
+    let stored: String = raw(&dir)
+        .query_row(
+            "SELECT meta_value FROM cluster_meta WHERE meta_key=?1",
+            [format!("work_reconciled:{second}")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+        audit
+    );
+    assert_eq!(
+        db.status_metadata(&root, true).unwrap()["cancellation_requested"]["reconciliation_required"]
+            ["count"],
+        0
+    );
+    db.archive(&root, second).unwrap();
+}

@@ -32,6 +32,8 @@ pub type Result<T> = std::result::Result<T, Failure>;
 pub enum Failure {
     #[error("authentication or authorization failed")]
     Auth,
+    #[error("hub temporarily overloaded, retry later")]
+    Busy,
     #[error("coordinator epoch changed. Refresh the authenticated profile before retrying")]
     StaleEpoch,
     #[error(
@@ -102,6 +104,8 @@ impl Report {
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct DeliveryAck {
+    #[serde(default)]
+    pub correlation_id: Option<CorrelationId>,
     pub event_id: EventId,
     pub message_id: MessageId,
     pub idempotency_key: String,
@@ -114,7 +118,7 @@ pub struct HeartbeatAck {
     pub epoch: u64,
     pub ready: bool,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Op {
     RotateDashboard {
         epoch: u64,
@@ -209,6 +213,7 @@ impl Update {
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Busy,
     Dashboard(String),
     Portion {
         data: String,
@@ -840,6 +845,19 @@ mod tests {
         };
         assert_eq!(ack.event_id, retry.event_id);
         assert!(retry.duplicate);
+        let mut reply = message();
+        reply.origin_peer_id = id.peer.clone();
+        reply.access_tier = AccessTier::Member;
+        reply.correlation_id = CorrelationId::new("other").unwrap();
+        reply.set_reply_parent(ack.seq).unwrap();
+        id.sign_envelope(&mut reply).unwrap();
+        for duplicate in [false, true] {
+            let Reply::Ack(receipt) = request(Op::Send(Box::new(reply.clone()))).await else {
+                panic!("missing reply receipt")
+            };
+            assert_eq!(receipt.duplicate, duplicate);
+            assert_eq!(receipt.correlation_id.as_ref(), Some(&e.correlation_id));
+        }
         hub.revoke(&cert).unwrap();
         assert!(matches!(request(poll()).await, Reply::Denied));
     }

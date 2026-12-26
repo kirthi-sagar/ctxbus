@@ -292,9 +292,10 @@ Only the winner receives a private lease token. Use hidden input or supply `CTXB
 - **accepted** means durable admission. **delivered** means returned to a reader. Acknowledging a page records consumption only.
 - **claimed** grants one 60-second lease. Renew before acting and every 20 seconds during work. **running** means the owner renewed. On **expired**, check for prior effects before taking over with a new generation.
 - **cancellation_requested** asks the worker to stop at a safe checkpoint. Check poll, status and renew responses. Stop starting new effects on cancellation, HOLD, timeout or lease loss. A message relation such as `send --relation cancel` records a control request. Use `work cancel` for the separate work lease.
+- **reconciliation_required** means cancellation has no live lease. Check external effects first. On the hub, `ctxbus --operator work reconcile 42 --outcome failed` records an audited failure without confirming an external stop. Active leases cannot be reconciled. Status separates active cancellations from abandoned ones and shows their oldest known request age.
 - **completed** and **failed** are explicit owner reports. The embedded scheduler coordinates its own tasks. It cannot observe or terminate an independent coding CLI. The hub never executes message text. A worker that ignores the lease can still cause external effects.
 
-Marking atomically transfers the queued request out of the internal scheduler. An internal task already claimed cannot be marked. Marking is separate from sending. The first notification can arrive before marking. Check the work list again if necessary. There is no automatic second wake for a mark. Finish or cancel outstanding work before archiving its source events.
+Marking atomically transfers the queued request out of the internal scheduler. An internal task already claimed cannot be marked. Marking is separate from sending. The first notification can arrive before marking. Check the work list again if necessary. There is no automatic second wake for a mark. Finish or reconcile outstanding work before archiving its source events.
 
 ### Recovering a channel
 

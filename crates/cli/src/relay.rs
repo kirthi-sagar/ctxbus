@@ -314,10 +314,10 @@ async fn retry<T>(mut read: impl AsyncFnMut() -> Result<T>) -> Result<T> {
             Err(e)
                 if matches!(
                     e.downcast_ref::<transport::Failure>(),
-                    Some(transport::Failure::Offline)
+                    Some(transport::Failure::Offline | transport::Failure::Busy)
                 ) =>
             {
-                eprintln!("Relay offline. Retrying in {delay}s");
+                eprintln!("Relay offline or hub busy. Retrying in {delay}s");
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 delay = (delay * 2).min(30);
             }
@@ -938,7 +938,9 @@ mod tests {
         let start = tokio::time::Instant::now();
         let result: Result<()> = retry(async || {
             calls += 1;
-            Err(if calls <= 2 {
+            Err(if calls == 1 {
+                transport::Failure::Busy
+            } else if calls == 2 {
                 transport::Failure::Offline
             } else {
                 transport::Failure::Auth

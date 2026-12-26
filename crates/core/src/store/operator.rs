@@ -295,7 +295,7 @@ impl Store {
                 conflicts += row.get::<_, u64>(3)?;
             }
         }
-        let mut v = object!({"cancellation_requested":work::cancellations(&tx,&p,None)?,"workspace":self.workspace,"peer_id":p.peer_id,"epoch":a.coordinator_epoch,"seq":seq,"held_rooms":held_rooms,"budgets":budgets,"budget_exhausted":exhausted,"conflicts":conflicts,"global_hold":held(&tx,"*")?});
+        let mut v = object!({"cancellation_requested":work::cancellations(&tx,&p,None,a,operator)?,"workspace":self.workspace,"peer_id":p.peer_id,"epoch":a.coordinator_epoch,"seq":seq,"held_rooms":held_rooms,"budgets":budgets,"budget_exhausted":exhausted,"conflicts":conflicts,"global_hold":held(&tx,"*")?});
         if operator {
             v["task_summary"] = counts(&tx, &p)?;
             v["seq"] = object!(counter(&tx, "head_seq")?);

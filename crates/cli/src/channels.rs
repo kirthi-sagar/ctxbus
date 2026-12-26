@@ -305,7 +305,28 @@ pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
             seq,
             channel,
             lease_stdin,
+            outcome,
         } => {
+            if action == "reconcile" {
+                if id.peer != root()
+                    || outcome.as_deref() != Some("failed")
+                    || channel.is_some()
+                    || lease_stdin
+                {
+                    return Err(
+                        "use ctxbus --operator work reconcile SEQ --outcome failed on the hub"
+                            .into(),
+                    );
+                }
+                let (mut db, a) = local_operator(h, &id)?;
+                return h.emit(
+                    output::work,
+                    db.reconcile_work(&a, seq.ok_or("work requires a message sequence")?)?,
+                );
+            }
+            if outcome.is_some() {
+                return Err("--outcome is only for work reconcile".into());
+            }
             let action: store::WorkAction = serde_json::from_value(json!(action))?;
             use store::WorkAction::*;
             if action != List && seq.is_none() {

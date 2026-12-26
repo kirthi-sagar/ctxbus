@@ -68,15 +68,16 @@ async fn run(mut o: Options) -> Result<()> {
     {
         return Err("conflicting T0 selection between --as-peer and CTXBUS_PEER".into());
     }
-    let administrative = matches!(
-        o.command,
-        Command::Console { .. }
-            | Command::Session { .. }
-            | Command::Peer(_)
-            | Command::Hold { .. }
-            | Command::Token { .. }
-            | Command::Promote { .. }
-    );
+    let administrative = matches!(&o.command,Command::Work{action,..} if action=="reconcile")
+        || matches!(
+            o.command,
+            Command::Console { .. }
+                | Command::Session { .. }
+                | Command::Peer(_)
+                | Command::Hold { .. }
+                | Command::Token { .. }
+                | Command::Promote { .. }
+        );
     if o.operator {
         if o.as_peer.is_some() || std::env::var_os("CTXBUS_PEER").is_some_and(|p| p != "T0") {
             return Err("--operator conflicts with --as-peer or a non-T0 CTXBUS_PEER".into());
@@ -91,7 +92,7 @@ async fn run(mut o: Options) -> Result<()> {
             )
         {
             return Err(
-                "--operator applies to start, watch, peers, status, hold, token, peer revoke, console, session or promote".into(),
+                "--operator applies to start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());

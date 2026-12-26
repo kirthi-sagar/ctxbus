@@ -19,7 +19,7 @@ struct Nonces {
     fifo: std::collections::VecDeque<(Instant, MessageId)>,
 }
 impl Nonces {
-    fn accept(&mut self, id: MessageId, now: Instant) -> bool {
+    fn accept(&mut self, id: MessageId, now: Instant) -> Result<()> {
         while self
             .fifo
             .front()
@@ -29,11 +29,15 @@ impl Nonces {
                 self.live.remove(&old);
             }
         }
-        if self.live.len() >= NONCE_LIMIT || !self.live.insert(id) {
-            return false;
+        if self.live.contains(&id) {
+            return Err(Failure::Auth);
         }
+        if self.live.len() >= NONCE_LIMIT {
+            return Err(Failure::Busy);
+        }
+        self.live.insert(id);
         self.fifo.push_back((now, id));
-        true
+        Ok(())
     }
 }
 struct Live {
@@ -134,9 +138,7 @@ impl Hub {
         }
         {
             let mut seen = self.seen.lock().map_err(|_| Failure::Offline)?;
-            if !seen.accept(b.nonce, Instant::now()) {
-                return Err(Failure::Auth);
-            }
+            seen.accept(b.nonce, Instant::now())?;
         }
         let mut db = self.db.lock().map_err(|_| Failure::Offline)?;
         let epoch = db.epoch()?;
@@ -285,6 +287,7 @@ impl Hub {
                 }
                 let out = db.commit(&auth, &e, |_, data, sig| verify(&b.key, data, sig))?;
                 Ok(Reply::Ack(DeliveryAck {
+                    correlation_id: out.correlation_id,
                     event_id: out.event_id,
                     message_id: e.message_id,
                     idempotency_key: e.idempotency_key,
@@ -458,6 +461,7 @@ impl Hub {
                     source_channel,
                     target,
                 },
+                Err(Failure::Busy) => Reply::Busy,
                 Err(Failure::Store(ctxbus_core::Error::Held)) => Reply::Held,
                 Err(Failure::StaleEpoch | Failure::Store(ctxbus_core::Error::StaleEpoch)) => {
                     Reply::StaleEpoch
@@ -771,6 +775,15 @@ fn metadata_fragments_bound_frames_and_reject_mixed_revisions() {
         }
     }
     assert_eq!(buffer, expected);
+    assert!(decode::<serde_json::Value>(&buffer).is_err());
+    assert_eq!(
+        client::verified_room(&buffer, &canonical::digest(&expected)).unwrap(),
+        large
+    );
+    assert!(client::verified_room(&buffer, "wrong").is_err());
+    for bad in [r#"{"a":0,"a":1}"#, "9007199254740992"] {
+        assert!(client::verified_room(bad.as_bytes(), &canonical::digest(bad)).is_err());
+    }
     assert!(matches!(
         room_frame(large, false, 0, None).unwrap(),
         Reply::TooLarge
@@ -782,14 +795,63 @@ fn nonce_window_rejects_replay_and_overflow_until_expiry() {
     let mut n = Nonces::default();
     let start = Instant::now();
     let first = MessageId::fresh();
-    assert!(n.accept(first, start));
+    n.accept(first, start).unwrap();
     for _ in 1..NONCE_LIMIT {
-        assert!(n.accept(MessageId::fresh(), start));
+        n.accept(MessageId::fresh(), start).unwrap();
     }
-    assert!(!n.accept(MessageId::fresh(), start));
-    assert!(!n.accept(first, start + Duration::from_secs(121)));
-    assert!(n.accept(first, start + Duration::from_secs(122)));
+    assert!(matches!(
+        n.accept(MessageId::fresh(), start),
+        Err(Failure::Busy)
+    ));
+    assert!(matches!(
+        n.accept(first, start + Duration::from_secs(121)),
+        Err(Failure::Auth)
+    ));
+    n.accept(first, start + Duration::from_secs(122)).unwrap();
     assert_eq!((n.live.len(), n.fifo.len()), (1, 1));
+}
+#[tokio::test]
+async fn signed_replay_is_denied_even_when_hub_is_busy() {
+    let (dir, mut db, root) = fixtures::fixture();
+    let mut reg = fixtures::peer("member", "A:a", AccessTier::Member);
+    let id = Identity::generate(reg.id.clone()).unwrap();
+    reg.public_key = id.public();
+    db.register_peer(&root, &reg).unwrap();
+    let hub = Hub::new(
+        db,
+        Authority::initialize(&dir.path().join("ca")).unwrap(),
+        root.peer_id,
+    );
+    let profile = || {
+        let body = Body {
+            peer: id.peer.clone(),
+            key: id.public(),
+            nonce: MessageId::fresh(),
+            at: now(),
+            op: Op::Profile,
+        };
+        let signature = id.sign(&encode(&body).unwrap());
+        encode(&Request { body, signature }).unwrap()
+    };
+    let frame = profile();
+    assert!(matches!(
+        hub.clone().dispatch(Remote::Local, frame.clone()).await,
+        Reply::Profile { .. }
+    ));
+    {
+        let mut seen = hub.seen.lock().unwrap();
+        for _ in 1..NONCE_LIMIT {
+            seen.accept(MessageId::fresh(), Instant::now()).unwrap();
+        }
+    }
+    assert!(matches!(
+        hub.clone().dispatch(Remote::Local, frame).await,
+        Reply::Denied
+    ));
+    assert!(matches!(
+        hub.dispatch(Remote::Local, profile()).await,
+        Reply::Busy
+    ));
 }
 #[tokio::test]
 async fn https_admission_is_bounded() {

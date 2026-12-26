@@ -144,12 +144,13 @@ async fn exercise(inline: bool) {
     let hit = &page["entries"][0];
     assert_eq!(hit["confidence"], "supported");
     assert_eq!(hit["seq"], sent["seq"]);
-    let reply = c
-        .tool(
-            "send",
-            json!({"text":"causal answer","reply_to_seq":sent["seq"]}),
-        )
-        .await;
+    let args =
+        json!({"text":"causal answer","reply_to_seq":sent["seq"],"message_id":MessageId::fresh()});
+    let reply = c.tool("send", args.clone()).await;
+    assert_eq!(reply["correlation_id"], "job");
+    let duplicate = c.tool("send", args).await;
+    assert_eq!(duplicate["duplicate"], true);
+    assert_eq!(duplicate["correlation_id"], "job");
     let replies = c.tool("poll", json!({"after_seq":sent["seq"]})).await;
     assert_eq!(replies["entries"][0]["seq"], reply["seq"]);
     assert_eq!(replies["entries"][0]["hop_count"], 1);
