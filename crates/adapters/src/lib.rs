@@ -148,8 +148,6 @@ impl Terminal {
         };
         if let Some(seq) = h.reply_to_seq {
             e.set_reply_parent(seq)?;
-        } else if kind == EventKind::UserInput && p.peer_id.as_str() == "T0" {
-            e.idempotency_key = format!("ctxbus.auto:{id}");
         }
         identity.sign_envelope(&mut e)?;
         Ok(e)

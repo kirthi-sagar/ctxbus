@@ -595,7 +595,18 @@ fn alternating_auto_relays_stop_even_with_fresh_ids_and_omitted_parents() {
         after: None,
         max_hops: 6,
     };
-    let mut parent = submit(&mut db, &a, &message()).unwrap().seq;
+    let start = message();
+    let mut parent = submit(&mut db, &a, &start).unwrap().seq;
+    let charged: String = raw(&d)
+        .query_row(
+            "SELECT meta_value FROM cluster_meta WHERE meta_key=?1",
+            [format!("exchange:{}", room().canonical())],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(charged, "1", "unmarked T0 Auto sends consume budget");
+    db.confirm_human_turn(&a, &room(), start.message_id)
+        .unwrap();
     for i in 1..=6 {
         let sender = if i % 2 == 1 { &b } else { &c };
         let wake = db.room_request(sender, notify()).unwrap();
@@ -626,7 +637,10 @@ fn alternating_auto_relays_stop_even_with_fresh_ids_and_omitted_parents() {
     for peer in [&b, &c] {
         assert!(db.room_request(peer, notify()).unwrap()[0]["latest"].is_null());
     }
-    let reset = submit(&mut db, &a, &message()).unwrap().seq;
+    let turn = message();
+    let reset = submit(&mut db, &a, &turn).unwrap().seq;
+    assert!(db.room_request(&b, notify()).unwrap()[0]["latest"].is_null());
+    db.confirm_human_turn(&a, &room(), turn.message_id).unwrap();
     assert_eq!(
         db.room_request(&b, notify()).unwrap()[0]["latest"]["seq"],
         reset

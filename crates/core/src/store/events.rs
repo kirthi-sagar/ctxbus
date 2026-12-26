@@ -162,16 +162,10 @@ fn inherit_reply(
 // Charge even unmarked Auto sends. Omitting a parent or restarting the
 // relay must not restart a conversation. Persist the reset boundary too.
 fn exchange(tx: &Transaction<'_>, auth: &CommitAuthority, e: &Envelope, seq: Seq) -> Result<()> {
-    let key = format!("exchange:{}", e.to_room.canonical());
-    let reset = e.delivery_mode == DeliveryMode::Manual
-        || (auth.peer_id.as_str() == "T0"
-            && e.hop_count == 0
-            && e.relation.is_none()
-            && !e.idempotency_key.starts_with(REPLY)
-            && !e.idempotency_key.starts_with("ctxbus.auto:"));
-    if reset {
+    if e.delivery_mode == DeliveryMode::Manual {
         reset_exchange(tx, auth, &e.to_room, seq)?;
     } else {
+        let key = format!("exchange:{}", e.to_room.canonical());
         tx.execute("INSERT INTO cluster_meta VALUES(?1,'1',?2) ON CONFLICT(meta_key) DO UPDATE SET meta_value=min(6,CAST(meta_value AS INTEGER)+1),updated_at_ms=?2",params![key,auth.now_ms])?;
     }
     Ok(())
