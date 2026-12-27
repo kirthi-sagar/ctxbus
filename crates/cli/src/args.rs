@@ -26,6 +26,15 @@ pub struct Options {
 pub enum Command {
     /// Deliver trusted prompts to an idle coding CLI or use --mode wake for metadata only.
     Relay(Relay),
+    /// Supervise a trusted read-only executable. Unix process groups are not a sandbox.
+    Runner(Runner),
+    /// Recent delivery and execution phases. Use --operator for workspace activity.
+    Activity {
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long)]
+        seq: Option<u64>,
+    },
     /// List this peer's channels and unread counts.
     Channels,
     /// Atomically submit work. Reuse --client-op-id for identical retries.
@@ -397,4 +406,28 @@ pub struct Relay {
     /// Preview without sending keys. Direct mode reads content. Without a pane, preview assuming an idle prompt.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+#[derive(Args)]
+pub struct Runner {
+    #[arg(long)]
+    pub exec: String,
+    #[arg(long, allow_hyphen_values = true)]
+    pub arg: Vec<String>,
+    #[arg(long)]
+    pub channel: Option<String>,
+    #[arg(long,default_value="read-only",value_parser=["read-only"])]
+    pub effect: String,
+    #[arg(long,default_value_t=300,value_parser=clap::value_parser!(u64).range(1..))]
+    pub timeout_secs: u64,
+    #[arg(long,default_value_t=15,value_parser=clap::value_parser!(u64).range(1..=20))]
+    pub renew_secs: u64,
+    #[arg(long)]
+    pub once: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long, value_delimiter = ',')]
+    pub trust_peer: Vec<String>,
+    #[arg(long)]
+    pub trust_all_room_peers: bool,
 }

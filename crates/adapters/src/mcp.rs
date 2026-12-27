@@ -271,15 +271,7 @@ impl Server {
             reply_to_seq: x.reply_to_seq,
             ..Default::default()
         };
-        let kind = crate::EventKind::UserInput;
-        let e = match &self.0 {
-            Backend::Local(t) => t.envelope(h, kind)?,
-            Backend::Remote {
-                actor,
-                identity,
-                session,
-            } => Terminal::signed(actor, identity, session.lock().await.1, h, kind)?,
-        };
+        let e = self.signed_input(h).await?;
         let room = e.to_room.canonical();
         let text = ctxbus_core::scrub::SecretScrubber.scrub_text(&e.payload.text);
         let mut v = self
@@ -351,7 +343,19 @@ impl Server {
         };
         Ok(RoomId::resolve(home.workspace(), name)?)
     }
-    async fn scoped(&self, channel: Option<String>, request: R) -> BusResult<Value> {
+    pub async fn signed_input(&self, h: Handoff) -> BusResult<ctxbus_core::Envelope> {
+        let kind = crate::EventKind::UserInput;
+        let e = match &self.0 {
+            Backend::Local(t) => t.envelope(h, kind)?,
+            Backend::Remote {
+                actor,
+                identity,
+                session,
+            } => Terminal::signed(actor, identity, session.lock().await.1, h, kind)?,
+        };
+        Ok(e)
+    }
+    pub async fn scoped(&self, channel: Option<String>, request: R) -> BusResult<Value> {
         match channel {
             Some(id) => {
                 self.request(R::InChannel {

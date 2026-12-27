@@ -15,6 +15,7 @@ pub enum WorkAction {
 
 const LEASE_MS: i64 = 60_000;
 struct Item {
+    intent: [Option<String>; 4],
     seq: Seq,
     origin: String,
     recipient: Option<String>,
@@ -122,8 +123,8 @@ fn transition(
             return Err(Error::Conflict);
         }
     }
-    let mut stmt=tx.prepare("SELECT seq,origin,recipient,state,owner,generation,token_hash,until_ms,epoch FROM work_items
-            WHERE workspace_id=?1 AND room_id=?2 AND seq>?3 AND visibility>=?4 AND (recipient IS NULL OR recipient=?5 OR origin=?5)
+    let mut stmt=tx.prepare("SELECT seq,w.origin,recipient,state,owner,generation,token_hash,until_ms,epoch,i.delivery_mode,i.effect_class,i.attempt_state,i.process_state FROM work_items w LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
+            WHERE workspace_id=?1 AND room_id=?2 AND seq>?3 AND visibility>=?4 AND (recipient IS NULL OR recipient=?5 OR w.origin=?5)
             AND (?6 OR seq=?7) ORDER BY seq LIMIT 65")?;
     let mut items = stmt
         .query_map(
@@ -147,6 +148,7 @@ fn transition(
                     hash: r.get(6)?,
                     until: r.get(7)?,
                     epoch: r.get(8)?,
+                    intent: [r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?],
                 })
             },
         )?
@@ -160,6 +162,17 @@ fn transition(
             .take(64)
             .map(|w| {
                 let mut item = w.view(a);
+                for (field, val) in [
+                    "delivery_mode",
+                    "effect_class",
+                    "attempt_state",
+                    "process_state",
+                ]
+                .into_iter()
+                .zip(&w.intent)
+                {
+                    item[field] = object!(val);
+                }
                 item["claimable"] = object!(
                     !held
                         && matches!(w.state(a), "accepted" | "expired")
@@ -240,6 +253,19 @@ fn transition(
                 || w.hash != Some(canonical::digest(key))
             {
                 return Err(Error::Denied);
+            }
+            if w.intent[0].as_deref() == Some("runner") && action != Fail {
+                if w.intent[2].as_deref() == Some("effect_uncertain") {
+                    return Err(Error::Conflict);
+                }
+                if action == Complete {
+                    if w.state == "cancellation_requested" {
+                        return Err(Error::Conflict);
+                    }
+                    if operator::held(tx, &name)? {
+                        return Err(Error::Held);
+                    }
+                }
             }
             if action == Renew {
                 if w.state == "cancellation_requested" {

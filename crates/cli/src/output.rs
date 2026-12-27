@@ -245,6 +245,15 @@ pub fn work(v: &Value) {
         v["generation"],
         v["lease_until_ms"]
     );
+    if !v["delivery_mode"].is_null() {
+        println!(
+            "  {} {} attempt={} process={}",
+            text(&v["delivery_mode"]),
+            text(&v["effect_class"]),
+            text(&v["attempt_state"]),
+            text(&v["process_state"])
+        );
+    }
     if let Some(x) = v.get("claimable") {
         println!("  claimable: {x}");
     }
@@ -711,4 +720,25 @@ pub fn registration(v: &Value) {
     }
     invite_prompt(v);
     println!("{}", field("safety_note"));
+}
+
+pub fn activity(v: &Value) {
+    for row in rows(v) {
+        println!(
+            "{} {} seq={} peer={} {} {} attempt={} process={} taint={} {}",
+            text(&row["created_at_ms"]),
+            text(&row["room_id"]),
+            text(&row["seq"]),
+            text(&row["peer_id"]),
+            text(&row["mode"]),
+            text(&row["phase"]),
+            text(&row["attempt_state"]),
+            text(&row["process_state"]),
+            text(&row["taint_level"]),
+            text(&row["detail"])
+        );
+    }
+}
+pub fn runner(v: &Value) {
+    println!("{}", text(v))
 }

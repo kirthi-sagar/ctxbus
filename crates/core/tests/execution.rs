@@ -465,3 +465,106 @@ fn direct_phase_is_authenticated_scoped_bounded_and_scrubbed() {
         assert!(db.room_request(&b, phase("prepared", "direct")).is_err());
     }
 }
+
+#[test]
+fn runner_scope_and_activity() {
+    for effect in ["staged_patch", "external_approval", "read_only"] {
+        let (_dir, mut db, a) = fixture();
+        let b = join(&mut db, &a, "B", "A:a");
+        let mut req = request(message());
+        if let R::Submit {
+            delivery_mode,
+            effect_class,
+            ..
+        } = &mut req
+        {
+            *delivery_mode = "runner".into();
+            *effect_class = effect.into();
+        }
+        let seq = db.room_request_verified(&a, req, |_, _, _| true).unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        let list = db
+            .room_request(
+                &b,
+                R::Work {
+                    action: WorkAction::List,
+                    seq: None,
+                    token: None,
+                },
+            )
+            .unwrap();
+        let item = &list["items"][0];
+        assert_eq!(item["delivery_mode"], "runner");
+        assert_eq!(item["effect_class"], effect);
+        assert_eq!(item["attempt_state"], "submitted");
+        assert_eq!(item["process_state"], "none");
+        let notice = db
+            .room_request(
+                &b,
+                R::Notifications {
+                    only: Some(room()),
+                    after: None,
+                    max_hops: 6,
+                },
+            )
+            .unwrap();
+        assert!(notice[0]["claimable_work_seq"].is_null() && notice[0]["latest"].is_null());
+        let secret = "private-proof";
+        db.room_request(
+            &b,
+            R::ClaimOp {
+                seq,
+                claim_op_id: "op".into(),
+                token_hash: canonical::digest(secret),
+            },
+        )
+        .unwrap();
+        let state = |token: &str, generation, attempt: &str, process: &str| R::RunnerState {
+            seq,
+            token: token.into(),
+            generation,
+            attempt_state: attempt.into(),
+            process_state: process.into(),
+            detail: format!("lease_token={secret}"),
+        };
+        let start = || state(secret, 1, "running", "alive");
+        assert!(db.room_request(&a, start()).is_err());
+        assert!(
+            db.room_request(&b, state("bad", 1, "running", "alive"))
+                .is_err()
+        );
+        assert!(
+            db.room_request(&b, state(secret, 2, "running", "alive"))
+                .is_err()
+        );
+        if effect != "read_only" {
+            assert!(db.room_request(&b, start()).is_err());
+            continue;
+        }
+        for _ in 0..130 {
+            db.room_request(&b, start()).unwrap();
+        }
+        assert!(db.operator_activity(&b, None, None).is_err());
+        let rows = db.operator_activity(&a, None, None).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 128);
+        assert_eq!(rows[0]["mode"], "runner");
+        assert!(!rows.to_string().contains(secret));
+        db.room_request(
+            &a,
+            R::Work {
+                action: WorkAction::Cancel,
+                seq: Some(seq),
+                token: None,
+            },
+        )
+        .unwrap();
+        assert!(db.room_request(&b, start()).is_err());
+        assert!(
+            db.room_request(&b, state(secret, 1, "completed", "exited"))
+                .is_err()
+        );
+        db.room_request(&b, state(secret, 1, "effect_uncertain", "lost"))
+            .unwrap();
+    }
+}

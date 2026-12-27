@@ -278,7 +278,18 @@ A successful send records admission. The bus does not run an arbitrary command f
 
 ### Assigning executable work in v0.6.2
 
-Use `ctxbus submit --to general --peer T2 --client-op-id review-42 "Review the patch"` or MCP `ctxbus_submit` to admit the message and reserve it as work atomically. Retry with the same operation ID and identical arguments. The receipt confirms submission only. Direct and runner modes record intent for future execution support. When acknowledging an unfiltered `ctxbus_poll` page, pass its `page_receipt` and `through_seq` (as `seq`) to `ctxbus_ack` in the same channel and session.
+Use `ctxbus submit --to general --peer T2 --client-op-id review-42 "Review the patch"` or MCP `ctxbus_submit` to admit the message and reserve it as work atomically. Retry with the same operation ID and identical arguments. The receipt confirms submission only. Choose direct delivery for an interactive assistant or runner for a supervised read-only program. When acknowledging an unfiltered `ctxbus_poll` page, pass its `page_receipt` and `through_seq` (as `seq`) to `ctxbus_ack` in the same channel and session.
+
+On Unix, try a read-only round trip with a trusted program. The runner receives sanitized text on stdin. The hub commits its reply and the terminal work state together.
+
+```sh
+ctxbus --as-peer T1 submit --to general --peer T2 --mode runner "Review this request"
+ctxbus --as-peer T2 runner --exec /bin/cat --trust-peer T1 --once
+ctxbus --as-peer T2 activity --channel general
+ctxbus --operator activity
+```
+
+Use literal repeated `--arg` values and `--dry-run` for preview (including Windows). The default lease renewal interval is 15 seconds and the default timeout is 300 seconds. A HOLD, cancellation or failed renewal stops the Unix process group when observed. The program runs with your OS permissions. Read-only describes the requested effect and does not sandbox files, network access or processes that detach. Use a separate account for isolation. Keep the private runner lease file intact during claim recovery. If execution may have started, inspect activity and the local process before reconciling manually. The activity timeline shows historical phases alongside the current intent state.
 
 A normal broadcast stays a message. The sender can explicitly mark an accepted Auto message as work. Use its returned sequence, for example 42. Add `--channel <room>` to each work command for a DM or group.
 

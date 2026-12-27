@@ -559,3 +559,31 @@ fn local_operator(h: &Home, id: &Identity) -> Result<(Store, CommitAuthority)> {
     let operator = auth(&db)?;
     Ok((db, operator))
 }
+
+pub async fn server(h: &Home, id: Arc<Identity>) -> Result<ctxbus_adapters::mcp::Server> {
+    use ctxbus_adapters::mcp::Server;
+    Ok(if let Some((s, room)) = remote::open(h, &id)? {
+        Server::remote(s, id, room).await?
+    } else {
+        Server::new(terminal(h, id, None).await?)?
+    })
+}
+pub async fn activity(
+    h: &Home,
+    id: Arc<Identity>,
+    channel: Option<RoomId>,
+    seq: Option<u64>,
+) -> Result<()> {
+    let rows = if id.peer == root() {
+        let (mut db, a) = local_operator(h, &id)?;
+        db.operator_activity(&a, channel.as_ref(), seq)?
+    } else {
+        let mut v = server(h, id)
+            .await?
+            .scoped(channel.map(|r| r.canonical()), RoomRequest::Journal { seq })
+            .await?;
+        v.as_array_mut().ok_or("invalid activity")?.reverse();
+        v
+    };
+    h.emit(output::activity, rows)
+}

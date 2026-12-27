@@ -33,6 +33,21 @@ pub enum RoomRequest {
         page_receipt: String,
         receipt: Option<(RoomId, FactKey)>,
     },
+    RunnerState {
+        seq: Seq,
+        token: String,
+        generation: u64,
+        attempt_state: String,
+        process_state: String,
+        detail: String,
+    },
+    RunnerFinish {
+        seq: Seq,
+        token: String,
+        generation: u64,
+        success: bool,
+        envelope: Box<Envelope>,
+    },
     RecordPhase {
         seq: Seq,
         mode: String,
@@ -256,6 +271,8 @@ impl Store {
                     | Submit { .. }
                     | ClaimOp { .. }
                     | AckPage { .. }
+                    | RunnerState { .. }
+                    | RunnerFinish { .. }
                     | RecordPhase { .. }
                     | Journal { .. }
                     | Search { .. }
@@ -287,7 +304,7 @@ impl Store {
                 }
                 let intent =
                     execution::Intent::new(client_op_id, delivery_mode, effect_class, allow_slash)?;
-                let result = self.admit(a, &envelope, verify, None, Some(&intent))?;
+                let result = self.admit(a, &envelope, verify, None, Some(&intent), None)?;
                 intent.receipt(&envelope, result)?
             }
             ClaimOp {
@@ -304,6 +321,48 @@ impl Store {
                     return Err(Error::Invalid("fact receipts use Ack"));
                 }
                 object!(self.ack_page(a, room, seq, &page_receipt)?)
+            }
+            RunnerState {
+                seq,
+                token,
+                generation,
+                attempt_state,
+                process_state,
+                detail,
+            } => {
+                let session = self.session;
+                self.write(a, |tx, p| {
+                    execution::Runner {
+                        seq,
+                        token: &token,
+                        generation,
+                        attempt: &attempt_state,
+                        process: &process_state,
+                        detail: &detail,
+                    }
+                    .apply(tx, p, a, room, session, None)
+                })?
+            }
+            RunnerFinish {
+                seq,
+                token,
+                generation,
+                success,
+                envelope,
+            } => {
+                if envelope.to_room != *room {
+                    return Err(Error::Denied);
+                }
+                let runner = execution::Runner {
+                    seq,
+                    token: &token,
+                    generation,
+                    attempt: if success { "completed" } else { "failed" },
+                    process: "exited",
+                    detail: "",
+                };
+                let result = self.admit(a, &envelope, verify, None, None, Some(runner))?;
+                object!({"seq":result.seq})
             }
             RecordPhase {
                 seq,

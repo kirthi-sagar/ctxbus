@@ -1456,3 +1456,239 @@ fn offline_doctor_and_active_client_leave_old_schema_untouched() {
     assert_eq!(Store::file_version(&db).unwrap(), 4);
     assert_eq!(fs::read(db).unwrap(), bytes);
 }
+
+#[cfg(unix)]
+mod supervised {
+    use super::*;
+    use ctxbus_core::{store::*, *};
+    use std::os::unix::fs::PermissionsExt;
+    fn program(h: &Home, body: &str) -> String {
+        let path = h.root().join("worker");
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path.to_str().unwrap().into()
+    }
+    fn submit(h: &Home, effect: &str) -> Value {
+        h.ok(&[
+            "--as-peer",
+            "T1",
+            "submit",
+            "--to",
+            "general",
+            "--peer",
+            "T2",
+            "--mode",
+            "runner",
+            "--effect",
+            effect,
+            "review this",
+        ])
+    }
+    fn run(h: &Home, exe: &str, secs: &str) -> Value {
+        h.ok(&[
+            "--as-peer",
+            "T2",
+            "runner",
+            "--once",
+            "--exec",
+            exe,
+            "--arg",
+            "literal",
+            "--trust-peer",
+            "T1",
+            "--renew-secs",
+            "1",
+            "--timeout-secs",
+            secs,
+        ])
+    }
+    #[test]
+    fn recovery_renews_and_replies_once() {
+        let h = three_threads();
+        let sent = submit(&h, "read-only");
+        let seq = sent["seq"].as_u64().unwrap();
+        let dir = h.root().join("local");
+        let path = dir.join("runner-leases-T2.json");
+        let token = "lease-proof";
+        let hash = canonical::digest(token);
+        let op = "lost-reply-op";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        {
+            let mut db = Store::open(
+                &dir.join("bus.db"),
+                StoreConfig {
+                    workspace: WorkspaceId::default(),
+                    now_ms: now,
+                },
+            )
+            .unwrap();
+            let a = CommitAuthority {
+                coordinator_epoch: db.epoch().unwrap(),
+                peer_id: PeerId::new("T2").unwrap(),
+                now_ms: now,
+            };
+            db.room_request(
+                &a,
+                RoomRequest::ClaimOp {
+                    seq,
+                    claim_op_id: op.into(),
+                    token_hash: hash.clone(),
+                },
+            )
+            .unwrap();
+            db.room_request(
+                &a,
+                RoomRequest::RecordPhase {
+                    seq,
+                    mode: "direct".into(),
+                    phase: "prepared".into(),
+                    detail: String::new(),
+                },
+            )
+            .unwrap();
+        }
+        fs::write(&path,json!({"seq":seq,"room":"local:shared:general","claim_op_id":op,"lease_token":token,"state":"pending"}).to_string()).unwrap();
+        let exe = program(
+            &h,
+            "echo \"$@\"; env; cat; sleep 3; echo ' password=hushme'",
+        );
+        let result = run(&h, &exe, "10");
+        assert_eq!(result["state"], "completed");
+        assert_eq!(result["generation"], 1);
+        assert!(result["renewals"].as_u64().unwrap() >= 2);
+        assert!(!path.exists());
+        let sql = rusqlite::Connection::open(dir.join("bus.db")).unwrap();
+        let (count,body,corr,hop):(i64,String,String,i64)=sql.query_row("SELECT count(*),payload_json,correlation_id,hop_count FROM context_events WHERE origin_peer_id='T2' AND event_kind='user_input'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(sent["correlation_id"], corr);
+        assert_eq!(hop, 1);
+        for expected in ["literal", "review this", "CTXBUS_SEQ", "T1", "```"] {
+            assert!(body.contains(expected), "{body}")
+        }
+        for forbidden in [token, op, &hash, "hushme", "CTXBUS_HOME"] {
+            assert!(!body.contains(forbidden))
+        }
+        for args in [
+            vec!["--operator", "activity"],
+            vec!["--as-peer", "T2", "activity"],
+        ] {
+            let rows = h.ok(&args);
+            let rows = rows.as_array().unwrap();
+            assert!(rows.iter().any(|r| r["mode"] == "direct"));
+            let row = rows.last().unwrap();
+            assert_eq!(row["mode"], "runner");
+            assert_eq!(row["attempt_state"], "completed");
+            assert_eq!(row["process_state"], "exited");
+        }
+    }
+    #[test]
+    fn cancellation_stops_without_reply() {
+        let h = three_threads();
+        let sent = submit(&h, "read-only");
+        let marker = h.root().join("ready");
+        let exe = program(&h, &format!("touch '{}'; exec sleep 60", marker.display()));
+        let mut child = h
+            .command()
+            .args([
+                "--as-peer",
+                "T2",
+                "runner",
+                "--trust-peer",
+                "T1",
+                "--once",
+                "--exec",
+                &exe,
+                "--renew-secs",
+                "1",
+                "--timeout-secs",
+                "10",
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seq = sent["seq"].to_string();
+        h.ok(&["--as-peer", "T1", "work", "cancel", &seq]);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("effect_uncertain"));
+        let activity = h.ok(&["--operator", "activity", "--seq", &seq]);
+        let last = activity.as_array().unwrap().last().unwrap();
+        assert_eq!(last["phase"], "effect_uncertain");
+        assert_eq!(last["process_state"], "stopped");
+        let sql = rusqlite::Connection::open(h.root().join("local/bus.db")).unwrap();
+        assert!(
+            !sql.prepare(
+                "SELECT 1 FROM context_events WHERE origin_peer_id='T2' AND event_kind='user_input'"
+            )
+            .unwrap()
+            .exists([])
+            .unwrap()
+        );
+    }
+    #[test]
+    fn timeout_stops_group() {
+        let h = three_threads();
+        submit(&h, "read-only");
+        let file = h.root().join("pid");
+        let exe = program(
+            &h,
+            &format!(
+                "trap 'wait; exit 1' TERM\nsleep 60 & echo $! > '{}'\nwait",
+                file.display()
+            ),
+        );
+        assert_eq!(run(&h, &exe, "1")["state"], "failed");
+        let pid = fs::read_to_string(file).unwrap();
+        assert!(
+            !Command::new("/bin/kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    #[test]
+    fn refuses_untrusted_or_unsupported() {
+        let h = three_threads();
+        submit(&h, "staged-patch");
+        submit(&h, "external-approval");
+        assert_eq!(run(&h, "/missing", "1")["decision"], "no eligible work");
+        submit(&h, "read-only");
+        let args = [
+            "--as-peer",
+            "T2",
+            "runner",
+            "--once",
+            "--exec",
+            "/missing",
+            "--trust-peer",
+            "T3",
+        ];
+        assert_eq!(h.ok(&args)["decision"], "no eligible work");
+        assert!(!h.raw(&args[..6]).status.success());
+        let dry = h.ok(&[
+            "--as-peer",
+            "T2",
+            "runner",
+            "--exec",
+            "/missing",
+            "--trust-peer",
+            "T1",
+            "--dry-run",
+        ]);
+        assert_eq!(dry.as_array().unwrap().len(), 1);
+    }
+}

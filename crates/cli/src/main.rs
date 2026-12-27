@@ -10,6 +10,7 @@ mod output;
 mod prompt;
 mod relay;
 mod remote;
+mod runner;
 mod service;
 mod uninstall;
 mod update;
@@ -89,13 +90,14 @@ async fn run(mut o: Options) -> Result<()> {
             && !matches!(
                 o.command,
                 Command::Status { .. }
+                    | Command::Activity { .. }
                     | Command::Start { .. }
                     | Command::Watch { .. }
                     | Command::Peers { .. }
             )
         {
             return Err(
-                "--operator applies to group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
+                "--operator applies to activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());
@@ -196,6 +198,10 @@ async fn run(mut o: Options) -> Result<()> {
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
         Command::Uninstall { dry_run, purge } => uninstall::run(&h, dry_run, purge).await,
+        Command::Runner(opts) => runner::run(&h, h.selected(o.as_peer)?, opts).await,
+        Command::Activity { channel, seq } => {
+            channels::activity(&h, h.selected(o.as_peer)?, scope(channel)?, seq).await
+        }
         Command::Relay(opts) => relay::run(&h, o.as_peer, opts).await,
         Command::Thread(t) => channels::thread(&h, t, o.as_peer).await,
         Command::Peer(args::Peer::Revoke { peer_id }) => {

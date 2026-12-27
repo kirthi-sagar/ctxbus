@@ -169,7 +169,7 @@ fn inherit_reply(
 pub(super) const TURNS: u64 = 6;
 pub(super) const ROOM_CAP: u64 = 24;
 
-fn count(tx: &Connection, key: &str) -> Result<u64> {
+pub(super) fn count(tx: &Connection, key: &str) -> Result<u64> {
     Ok(tx
         .query_row(
             "SELECT CAST(meta_value AS INTEGER) FROM cluster_meta WHERE meta_key=?1",
@@ -531,7 +531,7 @@ impl Store {
         verify: impl FnOnce(&str, &[u8], &str) -> bool,
         approval: Option<FlowApproval>,
     ) -> Result<CommitOutcome> {
-        self.admit(auth, e, verify, approval, None)
+        self.admit(auth, e, verify, approval, None, None)
     }
     pub(super) fn admit(
         &mut self,
@@ -540,6 +540,7 @@ impl Store {
         verify: impl FnOnce(&str, &[u8], &str) -> bool,
         approval: Option<FlowApproval>,
         intent: Option<&execution::Intent>,
+        runner: Option<execution::Runner<'_>>,
     ) -> Result<CommitOutcome> {
         let session = self.session;
         let bytes = e.signing_bytes()?;
@@ -669,6 +670,12 @@ impl Store {
                 request: Some((e, hash)),
                 taint: e.taint_level,
             };
+            if let Some(r) = runner {
+                if e.idempotency_key != format!("{REPLY}{}:{}", r.seq, e.message_id) {
+                    return Err(Error::Denied);
+                }
+                r.apply(tx, p, auth, &e.to_room, session, Some(e))?;
+            }
             let out = append(tx, auth, p, draft)?;
             enqueue(tx, auth, e, &body, out.seq, allow_auto)?;
             if let Some(i) = intent {

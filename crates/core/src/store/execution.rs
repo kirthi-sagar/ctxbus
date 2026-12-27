@@ -148,10 +148,10 @@ impl Store {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut stmt = tx.prepare(
             "WITH visible AS (
-                SELECT j.*, coalesce(w.visibility,e.visibility_tier) AS tier, coalesce(w.origin,e.origin_peer_id) AS origin,
+                SELECT j.*,i.attempt_state,i.process_state, coalesce(w.visibility,e.visibility_tier) AS tier, coalesce(w.origin,e.origin_peer_id) AS origin,
                     CASE WHEN w.seq IS NOT NULL THEN w.recipient
                          ELSE json_extract(e.payload_json,'$.data.target_peer_id') END AS recipient
-                FROM delivery_journal j
+                FROM delivery_journal j LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
                 LEFT JOIN work_items w USING(workspace_id,room_id,seq)
                 LEFT JOIN context_events e USING(workspace_id,room_id,seq)
                 JOIN room_acl a USING(workspace_id,room_id)
@@ -162,7 +162,7 @@ impl Store {
                   AND json_extract(a.capabilities_json,'$.read') AND j.seq>a.joined_seq
                   AND coalesce(w.visibility,e.visibility_tier)>=max(a.access_tier,p.access_tier)
             )
-            SELECT id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms,tier FROM visible
+            SELECT id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms,tier,attempt_state,process_state FROM visible
             WHERE recipient IS NULL OR recipient=?3 OR origin=?3
             ORDER BY id DESC LIMIT 64",
         )?;
@@ -187,7 +187,7 @@ impl Store {
                     r.get::<_, u8>(8)?.try_into()?,
                 )?;
             }
-            rows.push(object!({"id":r.get::<_,u64>(0)?,"seq":seq,"peer_id":r.get::<_,String>(2)?,"mode":r.get::<_,String>(3)?,"phase":r.get::<_,String>(4)?,"detail":detail,"taint_level":r.get::<_,Option<String>>(6)?,"created_at_ms":r.get::<_,i64>(7)?}));
+            rows.push(object!({"room_id":room,"attempt_state":r.get::<_,Option<String>>(9)?,"process_state":r.get::<_,Option<String>>(10)?,"id":r.get::<_,u64>(0)?,"seq":seq,"peer_id":r.get::<_,String>(2)?,"mode":r.get::<_,String>(3)?,"phase":r.get::<_,String>(4)?,"detail":detail,"taint_level":r.get::<_,Option<String>>(6)?,"created_at_ms":r.get::<_,i64>(7)?}));
         }
         drop(cursor);
         drop(stmt);
@@ -286,4 +286,182 @@ fn receipt_key(tx: &Transaction<'_>, now: i64) -> Result<String> {
     let key = canonical::hex(&bytes);
     set_meta(tx, KEY, &key, now)?;
     Ok(key)
+}
+
+pub(super) struct Runner<'a> {
+    pub seq: Seq,
+    pub token: &'a str,
+    pub generation: u64,
+    pub attempt: &'a str,
+    pub process: &'a str,
+    pub detail: &'a str,
+}
+impl Runner<'_> {
+    pub fn apply(
+        &self,
+        tx: &Transaction<'_>,
+        p: &Principal,
+        a: &CommitAuthority,
+        room: &RoomId,
+        session: ChannelSession,
+        reply: Option<&Envelope>,
+    ) -> Result<Value> {
+        let access = policy(tx, p, room)?;
+        if self.token.is_empty()
+            || p.mode != DeliveryMode::Auto
+            || !access.capabilities.read
+            || !access.capabilities.send
+            || self.seq <= channels::joined(tx, &p.peer_id, room)?
+        {
+            return Err(Error::Denied);
+        }
+        let ws = room.workspace().as_str();
+        let name = room.canonical();
+        let id = p.peer_id.as_str();
+        // A late stop report can only describe the same generation. Never
+        // overwrite a replacement owner's intent using a historic claim.
+        let (live, state, origin, mode, effect, prior) = tx
+            .query_row(
+                "SELECT coalesce(w.epoch=?8 AND w.until_ms>?9,0),w.state,w.origin,
+                    i.delivery_mode,i.effect_class,i.attempt_state
+             FROM work_items w JOIN execution_intents i USING(workspace_id,room_id,seq)
+             WHERE w.workspace_id=?1 AND w.room_id=?2 AND w.seq=?3 AND w.owner=?4
+               AND w.generation=?5 AND w.token_hash=?6 AND w.visibility>=?7
+               AND (w.recipient IS NULL OR w.recipient=?4)",
+                params![
+                    ws,
+                    name,
+                    self.seq,
+                    id,
+                    self.generation,
+                    canonical::digest(self.token),
+                    access.tier as u8,
+                    a.coordinator_epoch,
+                    a.now_ms
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, bool>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(Error::Denied)?;
+        if mode != "runner" || effect != "read_only" {
+            return Err(Error::Invalid(
+                "runner supports only read_only runner intents",
+            ));
+        }
+        let stopping = matches!(self.attempt, "failed" | "effect_uncertain");
+        if !matches!(
+            (self.attempt, self.process),
+            ("running", "starting" | "alive")
+                | ("failed", "stopped" | "exited")
+                | ("effect_uncertain", "lost" | "stopped" | "exited")
+                | ("completed", "exited")
+        ) || (self.attempt == "completed" && reply.is_none())
+        {
+            return Err(Error::Invalid("runner transition"));
+        }
+        if !stopping || reply.is_some() {
+            if !live
+                || !matches!(state.as_str(), "claimed" | "running")
+                || prior == "effect_uncertain"
+            {
+                return Err(Error::Denied);
+            }
+            if operator::held(tx, &name)? {
+                return Err(Error::Held);
+            }
+        }
+        if self.process == "starting" {
+            let correlation: String = tx.query_row(
+                "SELECT correlation_id FROM context_events WHERE seq=?1",
+                [self.seq],
+                |r| r.get(0),
+            )?;
+            if events::count(tx, &format!("exchange:{name}"))? >= events::ROOM_CAP
+                || events::count(tx, &format!("turn:{name}/{correlation}"))? >= events::TURNS
+            {
+                return Err(Error::Invalid("runner exchange budget exhausted"));
+            }
+        }
+        if let Some(e) = reply
+            && (e.target_peer_id.as_ref().map(PeerId::as_str) != Some(&origin)
+                || prior != "running")
+        {
+            return Err(Error::Denied);
+        }
+        let detail = SecretScrubber
+            .scrub_text(
+                &crate::display_block::sanitize(self.detail, false)
+                    .replace(self.token, "[redacted]")
+                    .replace(&canonical::digest(self.token), "[redacted]"),
+            )
+            .chars()
+            .take(256)
+            .collect::<String>();
+        if !detail.is_empty() {
+            session.guard(tx, a, room, None)?;
+        }
+        if matches!(self.attempt, "completed" | "failed") {
+            tx.execute(
+                "UPDATE work_items SET state=?1,token_hash=NULL,until_ms=NULL WHERE seq=?2",
+                params![self.attempt, self.seq],
+            )?;
+        }
+        tx.execute("UPDATE execution_intents SET attempt_state=?1,process_state=?2,updated_at_ms=?3 WHERE seq=?4",params![self.attempt,self.process,a.now_ms,self.seq])?;
+        tx.execute("INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms) VALUES(?1,?2,?3,?4,'runner',?5,?6,(SELECT taint_level FROM context_events WHERE seq=?3),?7)",params![ws,name,self.seq,id,self.attempt,detail,a.now_ms])?;
+        Ok(object!({"seq":self.seq,"attempt_state":self.attempt,"process_state":self.process}))
+    }
+}
+
+impl Store {
+    pub fn operator_activity(
+        &mut self,
+        a: &CommitAuthority,
+        room: Option<&RoomId>,
+        seq: Option<Seq>,
+    ) -> Result<Value> {
+        let session = self.session;
+        self.write(a, |tx, p| {
+            admin(p)?;
+            if p.peer_id.as_str() != "T0" {
+                return Err(Error::Denied);
+            }
+            let mut stmt = tx.prepare(
+                "SELECT j.id,j.room_id,j.seq,j.peer_id,j.mode,j.phase,j.detail,j.taint_level,
+                        j.created_at_ms,i.attempt_state,i.process_state,coalesce(w.visibility,e.visibility_tier,0)
+                 FROM delivery_journal j LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
+                 LEFT JOIN work_items w USING(workspace_id,room_id,seq)
+                 LEFT JOIN context_events e USING(workspace_id,room_id,seq)
+                 WHERE j.workspace_id=?1 AND (?2 IS NULL OR j.room_id=?2)
+                   AND (?3 IS NULL OR j.seq=?3) ORDER BY j.id DESC LIMIT 128"
+            )?;
+            let mut rows = stmt.query(params![p.room.workspace().as_str(),room.map(RoomId::canonical),seq])?;
+            let mut out = vec![];
+            while let Some(r) = rows.next()? {
+                let name: String = r.get(1)?;
+                let n: Option<Seq> = r.get(2)?;
+                let detail: String = r.get(6)?;
+                if !detail.is_empty() && let Some(n) = n {
+                    session.record(tx,&p.peer_id,&RoomId::parse(&name)?,n,n,r.get::<_,u8>(11)?.try_into()?)?;
+                }
+                out.push(object!({
+                    "id":r.get::<_,u64>(0)?, "room_id":name, "seq":n,
+                    "peer_id":r.get::<_,String>(3)?, "mode":r.get::<_,String>(4)?,
+                    "phase":r.get::<_,String>(5)?, "detail":detail,
+                    "taint_level":r.get::<_,Option<String>>(7)?, "created_at_ms":r.get::<_,i64>(8)?,
+                    "attempt_state":r.get::<_,Option<String>>(9)?, "process_state":r.get::<_,Option<String>>(10)?
+                }));
+            }
+            out.reverse();
+            Ok(Value::Array(out))
+        })
+    }
 }

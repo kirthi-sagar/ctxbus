@@ -63,6 +63,7 @@ impl Session {
         Router::new()
             .route("/", get(index))
             .route("/session", post(session))
+            .route("/api/activity", get(activity))
             .route("/events", get(events))
             .route("/action", post(action))
             .with_state(self)
@@ -143,6 +144,17 @@ async fn session(
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({"csrf":csrf})),
     ))
+}
+async fn activity(State(s): State<Session>, h: HeaderMap) -> Result<Json<Value>, StatusCode> {
+    s.check(&h, false)?;
+    s.board
+        .0
+        .execute(ctxbus_core::Priority::P1, |db, a| {
+            db.operator_activity(a, None, None)
+        })
+        .await
+        .map(Json)
+        .map_err(|e| action_error(e).0)
 }
 async fn action(
     State(s): State<Session>,

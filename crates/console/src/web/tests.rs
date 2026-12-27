@@ -473,3 +473,42 @@ async fn two_topics_allow_only_audited_existing_sibling_selection() {
     s.board.apply(action).await.unwrap();
     assert_eq!(s.board.view(0).await.unwrap()["conflicts"], 0);
 }
+
+#[tokio::test]
+async fn authenticated_activity() {
+    let (_d, s, _) = setup();
+    let _ = s
+        .board
+        .0
+        .execute(Priority::P1, |db, a| {
+            db.room_request(
+                a,
+                store::RoomRequest::RecordPhase {
+                    seq: db.head()?,
+                    mode: "direct".into(),
+                    phase: "prepared".into(),
+                    detail: "lease_token=secret-value".into(),
+                },
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        http(&s, "GET", "/api/activity", "", "")
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    let res = http(
+        &s,
+        "GET",
+        "/api/activity",
+        "",
+        &format!("Authorization: Bearer {}\r\n", s.token()),
+    )
+    .await;
+    assert!(
+        res.starts_with("HTTP/1.1 200")
+            && res.contains("prepared")
+            && !res.contains("secret-value")
+    );
+}

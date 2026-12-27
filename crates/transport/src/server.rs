@@ -847,7 +847,7 @@ pub(crate) fn pageable(r: &store::RoomRequest) -> bool {
     use store::RoomRequest::*;
     match r {
         InChannel { request, .. } => pageable(request),
-        RecordPhase { .. } => false,
+        RunnerState { .. } | RunnerFinish { .. } | RecordPhase { .. } => false,
         Channels
         | Directory
         | Peers
