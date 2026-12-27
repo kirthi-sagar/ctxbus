@@ -224,6 +224,8 @@ The six workspace members provide the core store, [transport](crates/transport/R
 
 [Apache-2.0](LICENSE) · [Contributor instructions](AGENTS.md) · [Codex evidence](docs/codex-evidence-pack.md)
 
+[OS account isolation](docs/os-isolation.md) · [Seven-day v0.8.0 chaos soak](docs/v0.8.0-chaos-soak.md)
+
 ## Source build and manual setup
 
 Run from the checkout. The default private data root is `$HOME/.ctxbus`. Set `CTXBUS_HOME` to a separate private directory for testing.
