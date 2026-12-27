@@ -2,6 +2,16 @@ use super::*;
 
 // Leave space for the transport frame, cursors, SSE and MCP's textual copy.
 pub const PAGE_BYTES: usize = 320 * 1024;
+
+// Reserve space for the enclosing object, cursor and array delimiters.
+pub(super) fn fits(used: &mut usize, row: &Value) -> Result<bool> {
+    let size = json(row)?.len() + 1;
+    if size > PAGE_BYTES - 256 {
+        return Err(Error::Invalid("oversized page row"));
+    }
+    *used += size;
+    Ok(*used <= PAGE_BYTES - 256)
+}
 impl Store {
     pub fn snapshot_page(
         &mut self,

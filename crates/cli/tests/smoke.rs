@@ -1895,3 +1895,27 @@ fn runner_environment_requires_explicit_safe_names() {
         assert!(!text.contains("CTXBUS_HOME"));
     }
 }
+
+#[test]
+fn operator_prunes_spool_without_following_links() {
+    let h = three_threads();
+    let dir = h.root().join("local/spool");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("old-123.md");
+    let f = fs::File::create(&file).unwrap();
+    f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(86400))
+        .unwrap();
+    drop(f);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&file, dir.join("link-0.md")).unwrap();
+    assert!(!h.raw(&["--as-peer", "T1", "prune"]).status.success());
+    assert_eq!(
+        h.ok(&["--operator", "prune", "--dry-run"])["counts"]["spool"],
+        1
+    );
+    assert!(file.exists());
+    assert_eq!(h.ok(&["--operator", "prune"])["counts"]["spool"], 1);
+    assert!(!file.exists());
+    #[cfg(unix)]
+    assert!(dir.join("link-0.md").is_symlink());
+}

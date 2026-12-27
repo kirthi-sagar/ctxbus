@@ -439,8 +439,16 @@ impl Writer {
     pub async fn maintenance_loop(&self, stop: tokio_util::sync::CancellationToken) -> Result<()> {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(30));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ticks = 0;
         loop {
             tokio::select! {_=stop.cancelled()=>return Ok(()),_=timer.tick()=>{}}
+            ticks += 1;
+            if ticks == 121 {
+                ticks = 1;
+                if let Err(e) = self.execute(Priority::P2, |db, a| db.prune(a, false)).await {
+                    tracing::warn!(%e,"retention pruning failed; retrying next hour");
+                }
+            }
             let (tx, rx) = oneshot::channel();
             self.tx
                 .send(Box::new(move |db, _| {

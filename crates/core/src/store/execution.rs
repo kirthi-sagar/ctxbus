@@ -144,7 +144,13 @@ impl Store {
             Ok(object!({"recorded":true}))
         })
     }
-    pub(super) fn journal(&self, p: &Principal, room: &RoomId, seq: Option<Seq>) -> Result<Value> {
+    pub(super) fn journal(
+        &self,
+        p: &Principal,
+        room: &RoomId,
+        seq: Option<Seq>,
+        before_id: Option<u64>,
+    ) -> Result<Value> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut stmt = tx.prepare(
             "WITH visible AS (
@@ -157,25 +163,33 @@ impl Store {
                 JOIN room_acl a USING(workspace_id,room_id)
                 JOIN peers p ON p.peer_id=a.peer_id AND p.workspace_id=a.workspace_id
                 WHERE j.workspace_id=?1 AND j.room_id=?2 AND a.peer_id=?3
-                  AND (?4 IS NULL OR j.seq=?4) AND (w.seq IS NOT NULL OR e.seq IS NOT NULL)
+                  AND j.id<?5 AND (?4 IS NULL OR j.seq=?4) AND (w.seq IS NOT NULL OR e.seq IS NOT NULL)
                   AND a.revoked_at_ms IS NULL AND p.revoked_at_ms IS NULL
                   AND json_extract(a.capabilities_json,'$.read') AND j.seq>a.joined_seq
                   AND coalesce(w.visibility,e.visibility_tier)>=max(a.access_tier,p.access_tier)
             )
             SELECT id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms,tier,attempt_state,process_state FROM visible
             WHERE recipient IS NULL OR recipient=?3 OR origin=?3
-            ORDER BY id DESC LIMIT 64",
+            ORDER BY id DESC LIMIT 65",
         )?;
         let mut rows = Vec::new();
         let mut cursor = stmt.query(params![
             room.workspace().as_str(),
             room.canonical(),
             p.peer_id.as_str(),
-            seq
+            seq,
+            before_id.unwrap_or(i64::MAX as u64)
         ])?;
+        let mut used = 0;
         while let Some(r) = cursor.next()? {
             let seq: Seq = r.get(1)?;
             let detail: String = r.get(5)?;
+            let row = object!({"room_id":room,"attempt_state":r.get::<_,Option<String>>(9)?,"process_state":r.get::<_,Option<String>>(10)?,"id":r.get::<_,u64>(0)?,"seq":seq,"peer_id":r.get::<_,String>(2)?,"mode":r.get::<_,String>(3)?,"phase":r.get::<_,String>(4)?,"detail":detail,"taint_level":r.get::<_,Option<String>>(6)?,"created_at_ms":r.get::<_,i64>(7)?});
+            if rows.len() == 64 || !pages::fits(&mut used, &row)? {
+                let last: &mut Value = rows.last_mut().ok_or(Error::Invalid("empty page"))?;
+                last["next_before_id"] = last["id"].clone();
+                break;
+            }
             // Journal details may contain peer-authored free text.
             if !detail.is_empty() {
                 self.session.record(
@@ -187,7 +201,7 @@ impl Store {
                     r.get::<_, u8>(8)?.try_into()?,
                 )?;
             }
-            rows.push(object!({"room_id":room,"attempt_state":r.get::<_,Option<String>>(9)?,"process_state":r.get::<_,Option<String>>(10)?,"id":r.get::<_,u64>(0)?,"seq":seq,"peer_id":r.get::<_,String>(2)?,"mode":r.get::<_,String>(3)?,"phase":r.get::<_,String>(4)?,"detail":detail,"taint_level":r.get::<_,Option<String>>(6)?,"created_at_ms":r.get::<_,i64>(7)?}));
+            rows.push(row);
         }
         drop(cursor);
         drop(stmt);
@@ -427,6 +441,7 @@ impl Store {
         a: &CommitAuthority,
         room: Option<&RoomId>,
         seq: Option<Seq>,
+        before_id: Option<u64>,
     ) -> Result<Value> {
         let session = self.session;
         self.write(a, |tx, p| {
@@ -441,24 +456,34 @@ impl Store {
                  LEFT JOIN work_items w USING(workspace_id,room_id,seq)
                  LEFT JOIN context_events e USING(workspace_id,room_id,seq)
                  WHERE j.workspace_id=?1 AND (?2 IS NULL OR j.room_id=?2)
-                   AND (?3 IS NULL OR j.seq=?3) ORDER BY j.id DESC LIMIT 128"
+                   AND (?3 IS NULL OR j.seq=?3) AND j.id<?4 ORDER BY j.id DESC LIMIT 129"
             )?;
-            let mut rows = stmt.query(params![p.room.workspace().as_str(),room.map(RoomId::canonical),seq])?;
+            let mut rows = stmt.query(params![
+                p.room.workspace().as_str(), room.map(RoomId::canonical), seq,
+                before_id.unwrap_or(i64::MAX as u64)
+            ])?;
+            let mut used = 0;
             let mut out = vec![];
             while let Some(r) = rows.next()? {
                 let name: String = r.get(1)?;
                 let n: Option<Seq> = r.get(2)?;
                 let detail: String = r.get(6)?;
-                if !detail.is_empty() && let Some(n) = n {
-                    session.record(tx,&p.peer_id,&RoomId::parse(&name)?,n,n,r.get::<_,u8>(11)?.try_into()?)?;
-                }
-                out.push(object!({
+                let row=object!({
                     "id":r.get::<_,u64>(0)?, "room_id":name, "seq":n,
                     "peer_id":r.get::<_,String>(3)?, "mode":r.get::<_,String>(4)?,
                     "phase":r.get::<_,String>(5)?, "detail":detail,
                     "taint_level":r.get::<_,Option<String>>(7)?, "created_at_ms":r.get::<_,i64>(8)?,
                     "attempt_state":r.get::<_,Option<String>>(9)?, "process_state":r.get::<_,Option<String>>(10)?
-                }));
+                });
+                if out.len() == 128 || !pages::fits(&mut used, &row)? {
+                    let last: &mut Value = out.last_mut().ok_or(Error::Invalid("empty page"))?;
+                    last["next_before_id"] = last["id"].clone();
+                    break;
+                }
+                if !detail.is_empty() && let Some(n) = n {
+                    session.record(tx,&p.peer_id,&RoomId::parse(&name)?,n,n,r.get::<_,u8>(11)?.try_into()?)?;
+                }
+                out.push(row);
             }
             out.reverse();
             Ok(Value::Array(out))

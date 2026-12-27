@@ -43,10 +43,27 @@ async fn write(io: &mut (impl AsyncWriteExt + Unpin), bytes: &[u8]) -> Result<()
     io.write_all(bytes).await?;
     Ok(())
 }
-async fn serve_one(mut io: impl AsyncReadExt + AsyncWriteExt + Unpin, hub: Arc<Hub>) -> Result<()> {
-    let data = read(&mut io).await?;
-    let reply = hub.dispatch(Remote::Local, data).await;
-    write(&mut io, &encode(&reply)?).await
+const IPC_LIMIT: usize = 64;
+async fn serve_one(
+    mut io: impl AsyncReadExt + AsyncWriteExt + Unpin,
+    hub: Arc<Hub>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<()> {
+    use tokio::time::timeout;
+    let io_limit = Duration::from_secs(5);
+    let data = timeout(io_limit, read(&mut io))
+        .await
+        .map_err(|_| Failure::Offline)??;
+    let permit = Arc::new(permit);
+    let reply = timeout(
+        Duration::from_secs(15),
+        hub.dispatch_reserved(Remote::Local, data, Some(permit.clone())),
+    )
+    .await
+    .map_err(|_| Failure::Offline)?;
+    timeout(io_limit, write(&mut io, &encode(&reply)?))
+        .await
+        .map_err(|_| Failure::Offline)?
 }
 #[cfg(unix)]
 fn check(socket: &tokio::net::UnixStream) -> Result<()> {
@@ -82,10 +99,16 @@ pub async fn serve(path: &Path, hub: Arc<Hub>) -> Result<()> {
         }
     }
     let _cleanup = Cleanup(path.to_owned());
+    let slots = Arc::new(tokio::sync::Semaphore::new(IPC_LIMIT));
     loop {
+        let permit = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Failure::Offline)?;
         let (socket, _) = listener.accept().await?;
         if check(&socket).is_ok() {
-            tokio::spawn(serve_one(socket, hub.clone()));
+            tokio::spawn(serve_one(socket, hub.clone(), permit));
         }
     }
 }
@@ -144,10 +167,16 @@ fn pipe(path: &Path, first: bool) -> Result<tokio::net::windows::named_pipe::Nam
 #[cfg(windows)]
 pub async fn serve(path: &Path, hub: Arc<Hub>) -> Result<()> {
     let mut listener = pipe(path, true)?;
+    let slots = Arc::new(tokio::sync::Semaphore::new(IPC_LIMIT));
     loop {
+        let permit = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Failure::Offline)?;
         listener.connect().await?;
         let next = pipe(path, false)?;
-        tokio::spawn(serve_one(listener, hub.clone()));
+        tokio::spawn(serve_one(listener, hub.clone(), permit));
         listener = next;
     }
 }
@@ -278,6 +307,7 @@ mod tests {
     // Test the production frame codec and dispatcher independently of OS binding.
     #[tokio::test]
     async fn framed_signed_delivery() {
+        tokio::time::pause();
         let id = Identity::from_seed(PeerId::new("child").unwrap(), [22; 32]);
         let (dir, mut db, root) = fixture();
         let mut reg = peer("child", "A:a", AccessTier::Member);
@@ -289,8 +319,20 @@ mod tests {
             root.peer_id,
         );
 
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (stalled, _idle) = tokio::io::duplex(128);
+        assert!(matches!(
+            serve_one(
+                stalled,
+                hub.clone(),
+                slots.clone().try_acquire_owned().unwrap()
+            )
+            .await,
+            Err(Failure::Offline)
+        ));
+        tokio::time::resume();
         let (server, mut socket) = tokio::io::duplex(8192);
-        let task = tokio::spawn(serve_one(server, hub));
+        let task = tokio::spawn(serve_one(server, hub, slots.try_acquire_owned().unwrap()));
         let mut e = message();
         e.origin_peer_id = id.peer.clone();
         e.access_tier = AccessTier::Member;

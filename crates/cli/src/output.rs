@@ -723,6 +723,9 @@ pub fn registration(v: &Value) {
 }
 
 pub fn activity(v: &Value) {
+    if let Some(id) = v[0]["next_before_id"].as_u64() {
+        println!("Older activity: --before-id {id}");
+    }
     for row in rows(v) {
         println!(
             "{} {} seq={} peer={} {} {} attempt={} process={} taint={} {}",
@@ -773,4 +776,16 @@ pub fn backup(v: &Value) {
         );
         println!("{}", text(&v["warning"]));
     }
+}
+
+pub fn prune(v: &Value) {
+    println!(
+        "{} {}",
+        if v["dry_run"] == true {
+            "Would remove"
+        } else {
+            "Removed"
+        },
+        v["counts"]
+    );
 }

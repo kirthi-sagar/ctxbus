@@ -147,7 +147,10 @@ fn scoped_page_and_journal() {
     db.room_request_verified(&a, request(message()), |_, _, _| true)
         .unwrap();
     let sql = raw(&dir);
-    let journal = || R::Journal { seq: None };
+    let journal = || R::Journal {
+        before_id: None,
+        seq: None,
+    };
     assert_eq!(
         db.room_request(&b, journal())
             .unwrap()
@@ -385,11 +388,17 @@ fn direct_event_journal_requires_backing_audience_visibility_and_floor() {
         sql.execute("INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,created_at_ms) VALUES('local','local:A:a',?1,'T0','direct','submitted','accepted',1000)",[seq]).unwrap();
     }
     let count = |db: &mut Store, a: &store::CommitAuthority| {
-        db.room_request(a, R::Journal { seq: None })
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len()
+        db.room_request(
+            a,
+            R::Journal {
+                before_id: None,
+                seq: None,
+            },
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len()
     };
     assert_eq!(count(&mut db, &root), 1);
     assert_eq!(count(&mut db, &b), 1);
@@ -437,7 +446,13 @@ fn direct_phase_is_authenticated_scoped_bounded_and_scrubbed() {
         db.room_request(&b, phase(name, "direct")).unwrap();
     }
     let rows = db
-        .room_request(&root, R::Journal { seq: Some(seq) })
+        .room_request(
+            &root,
+            R::Journal {
+                before_id: None,
+                seq: Some(seq),
+            },
+        )
         .unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 8);
     let detail = rows[0]["detail"].as_str().unwrap();
@@ -545,8 +560,8 @@ fn runner_scope_and_activity() {
         for _ in 0..130 {
             db.room_request(&b, start()).unwrap();
         }
-        assert!(db.operator_activity(&b, None, None).is_err());
-        let rows = db.operator_activity(&a, None, None).unwrap();
+        assert!(db.operator_activity(&b, None, None, None).is_err());
+        let rows = db.operator_activity(&a, None, None, None).unwrap();
         assert_eq!(rows.as_array().unwrap().len(), 128);
         assert_eq!(rows[0]["mode"], "runner");
         assert!(!rows.to_string().contains(secret));
@@ -567,4 +582,144 @@ fn runner_scope_and_activity() {
         db.room_request(&b, state(secret, 1, "effect_uncertain", "lost"))
             .unwrap();
     }
+}
+
+#[test]
+fn bounded_keysets_cover_all_work_and_activity() {
+    let (dir, mut db, a) = fixture();
+    let legacy = serde_json::json!({"Journal":{"seq":null}});
+    let decoded: R = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+    let sql = raw(&dir);
+    sql.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<145)
+ INSERT INTO work_items(seq,workspace_id,room_id,origin,visibility,state,owner)
+ SELECT i,'local','local:A:a','T0',3,'accepted','T0' FROM n;
+ INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,created_at_ms)
+ SELECT workspace_id,room_id,seq,origin,'hub','submitted',hex(zeroblob(3600)),0 FROM work_items ORDER BY seq;").unwrap();
+    for operator in [true, false] {
+        let mut before_id = None;
+        let mut ids = vec![];
+        loop {
+            let mut page = if operator {
+                db.operator_activity(&a, None, None, before_id)
+            } else {
+                db.room_request(
+                    &a,
+                    R::Journal {
+                        seq: None,
+                        before_id,
+                    },
+                )
+            }
+            .unwrap();
+            assert!(page.to_string().len() <= store::PAGE_BYTES);
+            let rows = page.as_array_mut().unwrap();
+            assert!(rows.len() < 64);
+            if operator {
+                rows.reverse();
+            }
+            ids.extend(rows.iter().map(|r| r["id"].as_u64().unwrap()));
+            before_id = rows.last().unwrap()["next_before_id"].as_u64();
+            if before_id.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ids, (1..=145).rev().collect::<Vec<_>>());
+    }
+    // Inflate a synthetic lease owner so byte limits bind before the 64-row cap.
+    sql.execute_batch(
+        "CREATE TEMP TABLE wide AS SELECT * FROM peers WHERE peer_id='T0';
+        UPDATE wide SET peer_id=hex(zeroblob(3600)),public_key_ed25519=lower(hex(randomblob(32)));
+        INSERT INTO peers SELECT * FROM wide;
+        UPDATE work_items SET owner=(SELECT peer_id FROM wide);",
+    )
+    .unwrap();
+    let mut seq = None;
+    let mut ids = vec![];
+    loop {
+        let page = db
+            .room_request(
+                &a,
+                R::Work {
+                    action: WorkAction::List,
+                    seq,
+                    token: None,
+                },
+            )
+            .unwrap();
+        assert!(page.to_string().len() <= store::PAGE_BYTES);
+        ids.extend(
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["seq"].as_u64().unwrap()),
+        );
+        assert!(page["items"].as_array().unwrap().len() < 64);
+        seq = page["next_after_seq"].as_u64();
+        if seq.is_none() {
+            break;
+        }
+    }
+    assert_eq!(ids, (1..=145).collect::<Vec<_>>());
+}
+
+#[test]
+fn prune_preserves_active_journal_and_security_state() {
+    let (dir, mut db, mut a) = fixture();
+    let b = join(&mut db, &a, "B", "A:a");
+    db.room_request_verified(&a, request(message()), |_, _, _| true)
+        .unwrap();
+    db.room_request(
+        &b,
+        R::Events {
+            after: 0,
+            limit: 10,
+        },
+    )
+    .unwrap();
+    let sql = raw(&dir);
+    sql.execute_batch("UPDATE cluster_meta SET meta_value='1' WHERE meta_key='archive_anchor_seq';
+ INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,created_at_ms) VALUES('local','local:A:a',NULL,'T0','hub','old','',0);
+ INSERT INTO cluster_meta VALUES('delivery_visibility:gone','1',0),('turn:1','1',0),('exchange:1','1',0),('taint_vis:1','1',0),('hold:test','1',0);").unwrap();
+    a.now_ms = 31 * 86400000;
+    assert!(db.prune(&b, false).is_err());
+    let before = db.prune(&a, true).unwrap();
+    let expected = serde_json::json!({"inbox_messages":1,"delivery_receipts":1,"delivery_journal":1,"cluster_meta":1});
+    assert_eq!(before["counts"], expected);
+    assert_eq!(db.prune(&a, false).unwrap()["counts"], expected);
+    assert_eq!(sql.query_row("SELECT count(*) FROM cluster_meta WHERE meta_key IN ('page_receipt_key','turn:1','exchange:1','taint_vis:1','hold:test')",[],|r|r.get::<_,usize>(0)).unwrap(),5);
+    assert_eq!(
+        sql.query_row(
+            "SELECT count(*) FROM delivery_journal WHERE seq=1",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn journal_retention_preserves_unfinished_work_outside_newest_fifty_thousand() {
+    let (dir, mut db, a) = fixture();
+    db.room_request_verified(&a, request(message()), |_, _, _| true)
+        .unwrap();
+    let sql = raw(&dir);
+    sql.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50001)
+        INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,created_at_ms)
+        SELECT 'local','local:A:a',NULL,'T0','hub','submitted','',1000 FROM n;").unwrap();
+    assert_eq!(
+        db.prune(&a, false).unwrap()["counts"]["delivery_journal"],
+        1
+    );
+    assert_eq!(
+        sql.query_row(
+            "SELECT count(*) FROM delivery_journal WHERE id=1 OR id>2",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        50001
+    );
 }

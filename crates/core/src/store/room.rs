@@ -55,6 +55,8 @@ pub enum RoomRequest {
         detail: String,
     },
     Journal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_id: Option<u64>,
         seq: Option<Seq>,
     },
     Search {
@@ -375,7 +377,7 @@ impl Store {
                 }
                 self.record_phase(a, room, seq, &phase, &detail)?
             }
-            Journal { seq } => self.journal(&p, room, seq)?,
+            Journal { seq, before_id } => self.journal(&p, room, seq, before_id)?,
             Channels => object!(self.list_channels(id)?),
             Notifications {
                 only,

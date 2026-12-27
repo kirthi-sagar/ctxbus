@@ -36,8 +36,15 @@ pub enum Command {
     Relay(Relay),
     /// Supervise a trusted read-only executable. Unix process groups are not a sandbox.
     Runner(Runner),
-    /// Recent delivery and execution phases. Use --operator for workspace activity.
+    /// Prune expired operational records and spool files (operator only).
+    Prune {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Browse activity backwards from the oldest returned id.
     Activity {
+        #[arg(long)]
+        before_id: Option<u64>,
         #[arg(long)]
         channel: Option<String>,
         #[arg(long)]

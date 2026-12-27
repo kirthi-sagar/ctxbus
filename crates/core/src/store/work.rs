@@ -155,32 +155,34 @@ fn transition(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     if action == List {
-        let next = (items.len() > 64).then(|| items[63].seq);
+        let mut next = None;
         let held = operator::held(tx, &name)?;
-        let rows = items
-            .iter()
-            .take(64)
-            .map(|w| {
-                let mut item = w.view(a);
-                for (field, val) in [
-                    "delivery_mode",
-                    "effect_class",
-                    "attempt_state",
-                    "process_state",
-                ]
-                .into_iter()
-                .zip(&w.intent)
-                {
-                    item[field] = object!(val);
-                }
-                item["claimable"] = object!(
-                    !held
-                        && matches!(w.state(a), "accepted" | "expired")
-                        && w.recipient.as_deref().is_none_or(|target| target == id)
-                );
-                item
-            })
-            .collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        let mut used = 0;
+        for w in &items {
+            let mut item = w.view(a);
+            for (field, val) in [
+                "delivery_mode",
+                "effect_class",
+                "attempt_state",
+                "process_state",
+            ]
+            .into_iter()
+            .zip(&w.intent)
+            {
+                item[field] = object!(val);
+            }
+            item["claimable"] = object!(
+                !held
+                    && matches!(w.state(a), "accepted" | "expired")
+                    && w.recipient.as_deref().is_none_or(|target| target == id)
+            );
+            if rows.len() == 64 || !pages::fits(&mut used, &item)? {
+                next = Some(items[rows.len() - 1].seq);
+                break;
+            }
+            rows.push(item);
+        }
         return Ok(object!({"items":rows,"held":held,"next_after_seq":next}));
     }
     let mut w = items.pop().ok_or(Error::Denied)?;

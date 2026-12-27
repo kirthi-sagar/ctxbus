@@ -7,7 +7,8 @@ pub(super) fn managed_skill(text: &str) -> bool {
     normalized == SKILL.replace("\r\n", "\n")
         || matches!(
             canonical::digest(normalized).as_str(),
-            "0ffe326973bc8a32e94ec6e241fac1a198a400eed4bad269f46f3b9ab99fb491"
+            "a2e85b0740bb12bf5f1005e515d84e408cd61e121720d3ad1a67a57252ce727a"
+                | "0ffe326973bc8a32e94ec6e241fac1a198a400eed4bad269f46f3b9ab99fb491"
                 | "83802b1984984d136a53d29f52fbf44d98906435de63b9a975b86f642bff350b"
                 | "05e82976f81b62e2b38d61baf496b3ac6a6a4a234c576211549cf11efd6f5ce5"
                 | "7b1971251715e729ec67eaff66219bd5bf188883b4576363ec6c44d79910f414"
@@ -677,23 +678,17 @@ pub async fn setup(h: &Home, display: &display::DisplayArgs, foreground: bool) -
 
 #[test]
 fn managed_skill_accepts_stock_lf_and_crlf_only() {
-    let v041 = include_str!("../tests/fixtures/skill-0.4.1.md").replace("\r\n", "\n");
-    // The thread registration paragraph first appeared in 0.4.1.
-    let mut v040 = v041.replace("0.4.1", "0.4.0");
-    let start = v040.find("Only when the human").unwrap();
-    let end = v040.find("Use the enrolled Auto terminal").unwrap();
-    v040.replace_range(start..end, "");
-    let current = SKILL.replace("\r\n", "\n");
-    let v061 = include_str!("../tests/fixtures/skill-0.6.1.md").replace("\r\n", "\n");
     for stock in [
-        v040,
-        v041.clone(),
-        v041.replace("0.4.1", "0.5.0"),
-        v061.replace("0.6.1", "0.6.0"),
-        v061,
-        include_str!("../tests/fixtures/skill-0.6.2.md").replace("\r\n", "\n"),
-        current,
+        include_str!("../tests/fixtures/skill-0.4.0.md"),
+        include_str!("../tests/fixtures/skill-0.4.1.md"),
+        include_str!("../tests/fixtures/skill-0.5.0.md"),
+        include_str!("../tests/fixtures/skill-0.6.0.md"),
+        include_str!("../tests/fixtures/skill-0.6.1.md"),
+        include_str!("../tests/fixtures/skill-0.6.2.md"),
+        include_str!("../tests/fixtures/skill-0.7.0.md"),
+        SKILL,
     ] {
+        let stock = stock.replace("\r\n", "\n");
         for text in [stock.replace('\n', "\r\n"), stock] {
             assert!(managed_skill(&text));
             assert!(!managed_skill(&format!("{text}edited")));

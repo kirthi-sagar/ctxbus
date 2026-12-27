@@ -59,7 +59,37 @@ impl StoreBackend for Mutex<Store> {
         Ok(())
     }
 }
+
+#[derive(Default)]
+struct Rates(HashMap<PeerId, (Instant, f64)>);
+impl Rates {
+    fn charge(&mut self, peer: &PeerId, now: Instant) -> Result<()> {
+        if self.0.len() >= 4096
+            && !self.0.contains_key(peer)
+            && let Some(old) = self
+                .0
+                .iter()
+                .min_by_key(|(_, v)| v.0)
+                .map(|(k, _)| k.clone())
+        {
+            self.0.remove(&old);
+        }
+        let (last, tokens) = self.0.entry(peer.clone()).or_insert((now, 60.));
+        *tokens = (*tokens + now.duration_since(*last).as_secs_f64() * 30.).min(60.);
+        *last = now;
+        if *tokens < 1. {
+            return Err(Failure::Busy);
+        }
+        *tokens -= 1.;
+        Ok(())
+    }
+}
+
+// Cache only evaluation clocks, never data or authorization decisions.
+type PageClocks = std::collections::VecDeque<(PeerId, String, Instant, i64)>;
 pub struct Hub {
+    rates: Mutex<Rates>,
+    clocks: Mutex<PageClocks>,
     #[cfg(test)]
     pub(crate) page_padding: Option<String>,
     slots: Slots,
@@ -103,6 +133,8 @@ impl Hub {
             ca: Arc::new(ca),
             operator,
             seen: Mutex::default(),
+            rates: Mutex::default(),
+            clocks: Mutex::default(),
             live: Default::default(),
         })
     }
@@ -268,6 +300,22 @@ impl Hub {
         let peer = db
             .registered_peer(&b.peer, &b.key)
             .map_err(|_| Failure::Auth)?;
+        let local_admin = matches!(remote, Remote::Local)
+            && b.peer == self.operator
+            && matches!(
+                &b.op,
+                Op::Revoke { .. }
+                    | Op::RotateDashboard { .. }
+                    | Op::Profile
+                    | Op::Room { .. }
+                    | Op::RoomMore { .. }
+            );
+        if !local_admin {
+            self.rates
+                .lock()
+                .map_err(|_| Failure::Offline)?
+                .charge(&b.peer, Instant::now())?;
+        }
         if let Op::Recover {
             token_hash,
             device,
@@ -335,7 +383,15 @@ impl Hub {
                 let value = db.room_request_verified(&auth, *request, |_, data, sig| {
                     verify(&b.key, data, sig)
                 })?;
-                frame_page(value, may_page, 0, None)
+                let reply = frame_page(value, may_page, 0, None)?;
+                if let Reply::Portion { digest, .. } = &reply {
+                    let mut clocks = self.clocks.lock().map_err(|_| Failure::Offline)?;
+                    if clocks.len() >= 4096 {
+                        clocks.pop_front();
+                    }
+                    clocks.push_back((b.peer, digest.clone(), Instant::now(), auth.now_ms));
+                }
+                Ok(reply)
             }
             Op::RoomMore {
                 epoch: expected,
@@ -348,6 +404,20 @@ impl Hub {
                 }
                 if !pageable(&request) || offset == 0 {
                     return Err(Failure::Auth);
+                }
+                // Freeze relative ages and lease views only for a pageable read.
+                let mut auth = auth;
+                if let Some((_, _, _, time)) = self
+                    .clocks
+                    .lock()
+                    .map_err(|_| Failure::Offline)?
+                    .iter()
+                    .rev()
+                    .find(|(peer, hash, t, _)| {
+                        peer == &b.peer && hash == &digest && t.elapsed() < Duration::from_secs(120)
+                    })
+                {
+                    auth.now_ms = *time;
                 }
                 // Recheck signature, ACLs and content taint for every fragment.
                 frame_page(
@@ -531,10 +601,11 @@ impl Hub {
         self.ca.revoke_key(key)?;
         Ok(Reply::Closed)
     }
+    #[cfg(test)]
     pub(crate) async fn dispatch(self: Arc<Self>, remote: Remote, data: Vec<u8>) -> Reply {
         self.dispatch_reserved(remote, data, None).await
     }
-    async fn dispatch_reserved(
+    pub(crate) async fn dispatch_reserved(
         self: Arc<Self>,
         remote: Remote,
         data: Vec<u8>,
@@ -1048,4 +1119,77 @@ async fn incomplete_headers_and_stalled_bodies_expire() {
         .unwrap();
         assert!(start.elapsed() >= deadline);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn burst_is_peer_scoped_and_local_operator_is_exempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = fixtures::reopen(&dir);
+    let mut reg = fixtures::peer("T0", "A:a", AccessTier::Admin);
+    let root = Identity::generate(reg.id.clone()).unwrap();
+    reg.public_key = root.public();
+    db.bootstrap_admin(&reg).unwrap();
+    let mut join = |name| {
+        let mut r = fixtures::peer(name, "A:a", AccessTier::Member);
+        let id = Identity::generate(r.id.clone()).unwrap();
+        r.public_key = id.public();
+        db.register_peer(&fixtures::auth(&reg), &r).unwrap();
+        id
+    };
+    let one = join("first");
+    let two = join("second");
+    let hub = Hub::new(
+        db,
+        Authority::initialize(&dir.path().join("ca")).unwrap(),
+        root.peer.clone(),
+    );
+    let call = |id: &Identity, op| {
+        let body = Body {
+            peer: id.peer.clone(),
+            key: id.public(),
+            nonce: MessageId::fresh(),
+            at: now(),
+            op,
+        };
+        let signature = id.sign(&encode(&body).unwrap());
+        hub.clone()
+            .dispatch(Remote::Local, encode(&Request { body, signature }).unwrap())
+    };
+    for _ in 0..60 {
+        assert!(matches!(
+            call(&one, Op::Profile).await,
+            Reply::Profile { .. }
+        ));
+    }
+    assert!(matches!(call(&one, Op::Profile).await, Reply::Busy));
+    assert!(matches!(
+        call(&two, Op::Profile).await,
+        Reply::Profile { .. }
+    ));
+    hub.rates
+        .lock()
+        .unwrap()
+        .0
+        .insert(root.peer.clone(), (Instant::now(), 0.));
+    assert!(matches!(
+        call(&root, Op::Profile).await,
+        Reply::Profile { .. }
+    ));
+    assert!(matches!(
+        call(
+            &root,
+            Op::Revoke {
+                epoch: 1,
+                target: two.peer.clone()
+            }
+        )
+        .await,
+        Reply::Closed
+    ));
+    assert!(matches!(call(&two, Op::Profile).await, Reply::Denied));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(
+        call(&one, Op::Profile).await,
+        Reply::Profile { .. }
+    ));
 }

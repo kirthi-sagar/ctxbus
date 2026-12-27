@@ -150,7 +150,7 @@ async fn activity(State(s): State<Session>, h: HeaderMap) -> Result<Json<Value>,
     s.board
         .0
         .execute(ctxbus_core::Priority::P1, |db, a| {
-            db.operator_activity(a, None, None)
+            db.operator_activity(a, None, None, None)
         })
         .await
         .map(Json)

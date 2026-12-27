@@ -573,17 +573,62 @@ pub async fn activity(
     id: Arc<Identity>,
     channel: Option<RoomId>,
     seq: Option<u64>,
+    before_id: Option<u64>,
 ) -> Result<()> {
     let rows = if id.peer == root() {
         let (mut db, a) = local_operator(h, &id)?;
-        db.operator_activity(&a, channel.as_ref(), seq)?
+        db.operator_activity(&a, channel.as_ref(), seq, before_id)?
     } else {
         let mut v = server(h, id)
             .await?
-            .scoped(channel.map(|r| r.canonical()), RoomRequest::Journal { seq })
+            .scoped(
+                channel.map(|r| r.canonical()),
+                RoomRequest::Journal { seq, before_id },
+            )
             .await?;
         v.as_array_mut().ok_or("invalid activity")?.reverse();
         v
     };
     h.emit(output::activity, rows)
+}
+
+pub fn prune(h: &Home, dry_run: bool) -> Result<()> {
+    let (mut db, a) = local_operator(h, h.key(root(), false)?.as_ref())?;
+    let dir = h.dir.join("spool");
+    uninstall::check(&dir)?;
+    let mut report = db.prune(&a, dry_run)?;
+    let anchor = report["archive_anchor_seq"]
+        .as_u64()
+        .ok_or("missing archive anchor")?;
+    let mut count = 0;
+    if dir.try_exists()? {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_file() || path.extension().is_none_or(|e| e != "md") {
+                continue;
+            }
+            uninstall::check(&path)?;
+            let archived = path
+                .file_stem()
+                .and_then(|f| f.to_str())
+                .and_then(|s| s.rsplit_once('-'))
+                .and_then(|(_, n)| n.parse::<u64>().ok())
+                .is_some_and(|n| n <= anchor);
+            if archived
+                || entry
+                    .metadata()?
+                    .modified()?
+                    .elapsed()
+                    .is_ok_and(|age| age.as_secs() > 30 * 86400)
+            {
+                if !dry_run {
+                    std::fs::remove_file(path)?;
+                }
+                count += 1;
+            }
+        }
+    }
+    report["counts"]["spool"] = json!(count);
+    h.emit(output::prune, report)
 }

@@ -344,6 +344,15 @@ mod tests {
         reg.public_key = id.public();
         db.register_peer(&root, &reg).unwrap();
         fixtures::submit(&mut db, &root, &message()).unwrap();
+        // Relative ages drift between requests even without a database change.
+        fixtures::raw(&dir)
+            .execute_batch(
+                "
+            INSERT INTO work_items(seq,workspace_id,room_id,origin,visibility,state)
+            VALUES(1,'local','local:A:a','reader',2,'cancellation_requested');
+            INSERT INTO cluster_meta VALUES('cancel_at:1','1',1);",
+            )
+            .unwrap();
         let request = || {
             Box::new(R::Events {
                 after: 0,
@@ -364,7 +373,7 @@ mod tests {
         let call = |op| hub.clone().dispatch(Remote::Local, frame(&id, op));
         let bytes = encode(&expected).unwrap();
         assert!(bytes.len() > MAX);
-        let hash = canonical::digest(&bytes);
+        let mut first_hash = None;
         let mut buf = Vec::new();
         let mut op = Op::Room {
             epoch: 1,
@@ -379,7 +388,8 @@ mod tests {
             else {
                 panic!("missing Events fragment at {}", buf.len())
             };
-            assert_eq!(digest, hash);
+            assert_eq!(&digest, first_hash.get_or_insert_with(|| digest.clone()));
+            tokio::time::sleep(Duration::from_millis(5)).await;
             buf.extend(B64.decode(data).unwrap());
             let Some(offset) = next_offset else { break };
             assert_eq!(offset, buf.len());
@@ -390,7 +400,13 @@ mod tests {
                 digest,
             };
         }
-        assert_eq!(buf, bytes);
+        let hash = first_hash.unwrap();
+        let age = "/cancellation_requested/reconciliation_required/oldest_age_ms";
+        let reconstructed: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        let elapsed = reconstructed.pointer(age).unwrap();
+        assert!(elapsed.as_i64().unwrap() > 1000);
+        *expected.pointer_mut(age).unwrap() = elapsed.clone();
+        assert_eq!(buf, encode(&expected).unwrap());
         let page = client::verified_room(&buf, &hash).unwrap();
         let ack = R::AckPage {
             seq: page["through_seq"].as_u64().unwrap(),

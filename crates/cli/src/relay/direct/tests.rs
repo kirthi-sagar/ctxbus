@@ -208,12 +208,15 @@ async fn roundtrip(
             delivery.observe(&mut src, &row).await.unwrap();
             assert_eq!(phase_of(&delivery.entries[&seq]), "acknowledged");
             assert_eq!(
-                src.get(R::Journal { seq: Some(seq) })
-                    .await
-                    .unwrap()
-                    .as_array()
-                    .unwrap()
-                    .len(),
+                src.get(R::Journal {
+                    before_id: None,
+                    seq: Some(seq)
+                })
+                .await
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
                 4
             );
         }
@@ -426,7 +429,13 @@ async fn paused_delivery(driver: &dyn TerminalDriver) {
                 .unwrap()
         );
         assert_eq!(phase_of(&journal.entries[&seq]), phase);
-        let entries = source.get(R::Journal { seq: Some(seq) }).await.unwrap();
+        let entries = source
+            .get(R::Journal {
+                before_id: None,
+                seq: Some(seq),
+            })
+            .await
+            .unwrap();
         assert_eq!(entries[0]["phase"], phase);
         assert_eq!(entries[0]["peer_id"], "T2");
     }

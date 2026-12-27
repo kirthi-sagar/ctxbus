@@ -588,3 +588,51 @@ impl Store {
         Ok(canonical::hex(&hash.finalize()))
     }
 }
+
+impl Store {
+    /// Retire operational records only. Use the same predicates for preview and deletion.
+    pub fn prune(&mut self, a: &CommitAuthority, dry_run: bool) -> Result<Value> {
+        self.write(a, |tx, p| {
+            admin(p)?;
+            if p.peer_id.as_str() != "T0" { return Err(Error::Denied); }
+            let anchor = counter(tx, "archive_anchor_seq")? as i64;
+            let day = 86_400_000;
+            let mut counts = object!({});
+            for (table, cutoff, predicate) in [
+                ("delivery_receipts",a.now_ms.saturating_sub(7*day),"created_at_ms < ?1"),
+                ("delivery_journal",a.now_ms.saturating_sub(30*day),
+                 "(created_at_ms < ?1 OR id <= (SELECT id FROM delivery_journal ORDER BY id DESC LIMIT 1 OFFSET 50000))
+                  AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.seq=delivery_journal.seq AND w.state NOT IN ('completed','failed'))
+                  AND NOT EXISTS (SELECT 1 FROM execution_intents i WHERE i.seq=delivery_journal.seq AND i.attempt_state NOT IN ('completed','failed','cancelled'))"),
+                ("cluster_meta",anchor,
+                 "meta_key IN (
+                    SELECT prefix||seq FROM work_items CROSS JOIN
+                    (SELECT 'work_reconciled:' prefix UNION ALL SELECT 'work_abandoned:' UNION ALL SELECT 'cancel_at:')
+                    WHERE seq<=?1 AND state IN ('completed','failed')
+                    UNION ALL SELECT 'execution_failure:'||message_id FROM inbox_messages
+                    WHERE created_seq<=?1 AND state IN ('completed','cancelled','superseded')
+                  ) OR ((meta_key GLOB 'dispatch_refused:*' OR meta_key GLOB 'delivery_visibility:*')
+                    AND NOT EXISTS (SELECT 1 FROM outbound_deliveries d
+                    WHERE d.delivery_id=substr(meta_key,instr(meta_key,':')+1)
+                    AND (d.intent_seq>?1 OR d.delivery_state NOT IN ('acked','superseded','failed'))))"),
+                // Retain every ancestor of live or unarchived follow-ups.
+                ("inbox_messages",anchor,
+                 "message_id NOT IN (WITH RECURSIVE keep(id) AS (
+                    SELECT message_id FROM inbox_messages WHERE created_seq>?1 OR state NOT IN ('completed','cancelled','superseded')
+                    UNION SELECT related_message_id FROM inbox_messages JOIN keep ON message_id=keep.id
+                    WHERE related_message_id IS NOT NULL)
+                    SELECT id FROM keep)")
+            ] {
+                let action = if dry_run { "SELECT count(*) FROM" } else { "DELETE FROM" };
+                let sql = format!("{action} {table} WHERE {predicate}");
+                let count = if dry_run {
+                    tx.query_row(&sql, [cutoff], |r| r.get(0))?
+                } else {
+                    tx.execute(&sql, [cutoff])?
+                };
+                counts[table] = object!(count);
+            }
+            Ok(object!({"dry_run":dry_run,"archive_anchor_seq":anchor,"counts":counts}))
+        })
+    }
+}
