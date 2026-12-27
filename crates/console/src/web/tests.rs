@@ -15,6 +15,9 @@ impl Drop for Fixture {
     }
 }
 fn setup() -> (Fixture, Session, Vec<ConflictId>) {
+    setup_topics(false)
+}
+fn setup_topics(two: bool) -> (Fixture, Session, Vec<ConflictId>) {
     let dir = Fixture(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
@@ -64,6 +67,34 @@ fn setup() -> (Fixture, Session, Vec<ConflictId>) {
             continue;
         }
         db.register_peer(&root, &p).unwrap();
+        if two && i == 1 {
+            let topic = RoomId::parse("B:b").unwrap();
+            let other = PeerRegistration {
+                id: PeerId::new("other").unwrap(),
+                room: topic.clone(),
+                public_key: [9; 32],
+                device_id: DeviceId::fresh(),
+                hardware: p.hardware.clone(),
+                mode: p.mode,
+                tier: p.tier,
+            };
+            db.register_peer(&root, &other).unwrap();
+            db.grant_room_access(
+                &root,
+                &root.peer_id,
+                &topic,
+                AccessTier::Admin,
+                acl::Capabilities::FULL,
+            )
+            .unwrap();
+            db.publish_channel(
+                &root,
+                &topic,
+                FactMutation::new("other", json!("hello"), Some(0)).unwrap(),
+                None,
+            )
+            .unwrap();
+        }
         let id = ConflictId::fresh();
         ids.push(id);
         let a = CommitAuthority {
@@ -169,18 +200,19 @@ async fn forged_sessions_and_csrf_are_rejected() {
     assert_eq!(
         action(State(s.clone()), HeaderMap::new(), hold())
             .await
-            .unwrap_err(),
+            .unwrap_err()
+            .0,
         StatusCode::UNAUTHORIZED
     );
     h.insert("x-ctxbus-csrf", "forged".parse().unwrap());
     assert_eq!(
-        action(State(s.clone()), h, hold()).await.unwrap_err(),
+        action(State(s.clone()), h, hold()).await.unwrap_err().0,
         StatusCode::FORBIDDEN
     );
     let mut h = headers(&s);
     h.insert("sec-fetch-site", "cross-site".parse().unwrap());
     assert_eq!(
-        action(State(s.clone()), h, hold()).await.unwrap_err(),
+        action(State(s.clone()), h, hold()).await.unwrap_err().0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(s.board.view(0).await.unwrap()["global_hold"], false);
@@ -225,7 +257,8 @@ async fn live_sse_resume_and_three_sibling_cas() {
     assert_eq!(
         action(State(s.clone()), headers(&s), resolve(2))
             .await
-            .unwrap_err(),
+            .unwrap_err()
+            .0,
         StatusCode::CONFLICT
     );
     let _ = action(State(s.clone()), headers(&s), resolve(3))
@@ -387,4 +420,56 @@ async fn dashboard_rotation_expires_old_links_and_csrf() {
     fresh.insert("host", "127.0.0.1:8787".parse().unwrap());
     assert_eq!(listener.check(&fresh, false), Err(StatusCode::FORBIDDEN));
     assert!(JS.contains("ctxbus --operator console rotate"));
+}
+
+#[tokio::test]
+async fn two_topics_allow_only_audited_existing_sibling_selection() {
+    let (_d, s, ids) = setup_topics(true);
+    let view = s.board.view(0).await.unwrap();
+    assert_eq!(view["feed"].as_array().unwrap().len(), 4);
+    let room = RoomId::parse("A:a").unwrap();
+    let key = FactKey::new("x").unwrap();
+    let expect = ids.iter().copied().collect();
+    let action = Action::Resolve {
+        room: room.clone(),
+        key: key.clone(),
+        expect,
+        keep: ids[1],
+    };
+    let denied = s
+        .board
+        .0
+        .execute(Priority::P0, move |db, a| {
+            let participant = CommitAuthority {
+                peer_id: PeerId::new("T1")?,
+                ..a.clone()
+            };
+            assert!(matches!(
+                db.select_sibling(
+                    &participant,
+                    &room,
+                    &key,
+                    &ids.iter().copied().collect(),
+                    ids[1]
+                ),
+                Err(Error::Denied)
+            ));
+            db.resolve_conflict(
+                a,
+                &room,
+                &key,
+                &ids.into_iter().collect(),
+                Resolution::Replace(json!("derived")),
+            )
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, Fault::Storage(Error::FlowDenied { .. })));
+    assert_eq!(action_error(denied).0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        action_error(Fault::Storage(Error::Held)).0,
+        StatusCode::CONFLICT
+    );
+    s.board.apply(action).await.unwrap();
+    assert_eq!(s.board.view(0).await.unwrap()["conflicts"], 0);
 }

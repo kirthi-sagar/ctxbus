@@ -310,6 +310,37 @@ impl ChannelSession {
         Ok(())
     }
 
+    // Cross-room membership checks cannot constrain the audience inside a room.
+    pub(super) fn visibility(
+        self,
+        tx: &Transaction<'_>,
+        id: &PeerId,
+        room: &RoomId,
+    ) -> Result<AccessTier> {
+        let tier:Option<u8>=tx.query_row("SELECT COALESCE(CAST(m.meta_value AS INTEGER),0)
+            FROM session_taint t LEFT JOIN cluster_meta m ON m.meta_key=?5
+            WHERE t.workspace_id=?1 AND t.peer_id=?2 AND t.session_id=?3 AND t.source_channel_id=?4",
+            params![room.workspace().as_str(),id.as_str(),self.0.to_string(),room.canonical(),format!("taint_vis:{}:{id}:{}",self.0,room.canonical())],|r|r.get(0)).optional()?;
+        tier.map(AccessTier::try_from)
+            .transpose()
+            .map(|t| t.unwrap_or(AccessTier::Restricted))
+    }
+    pub(super) fn check_visibility(
+        self,
+        tx: &Transaction<'_>,
+        id: &PeerId,
+        room: &RoomId,
+        tier: AccessTier,
+    ) -> Result<()> {
+        if tier > self.visibility(tx, id, room)? {
+            return Err(Error::FlowDenied {
+                source_channel: Box::new(room.clone()),
+                target: Box::new(room.clone()),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn guard(
         self,
         tx: &Transaction<'_>,

@@ -65,7 +65,7 @@ Room peers, MCP clients, operators and anyone receiving a card may see these hin
 
 Use one single-use peer invite per assistant. Run `thread register --token-stdin` against a joined identity for an additional peer. Separate bindings protect attribution and acknowledgement state. Use separate OS accounts when clients must be unable to read each other's keys.
 
-Disconnect with `ctxbus --as-peer ID thread leave`. Remote members retain local credentials until acknowledgement. If a device is lost or retirement is uncertain, run `ctxbus --operator peer revoke <PEER_ID>` on the hub for each affected ID. The hub revokes membership and ACLs before removing live state and invalidating certificates for that public key. Repeat the command if certificate cleanup was interrupted. Signed history remains. Remove stale MCP configuration separately.
+Disconnect with `ctxbus --as-peer ID thread leave`. Remote members retain local credentials until acknowledgement. If a device is lost or retirement is uncertain, run `ctxbus --operator peer revoke <PEER_ID>` on the hub for each affected ID. The hub revokes membership and ACLs before removing live state and invalidating certificates for that public key. Repeat the command if certificate cleanup was interrupted. Hash-chained history remains. Admission is authenticated and per-event signatures are not archived. Remove stale MCP configuration separately.
 
 ## External execution and recovery on main
 

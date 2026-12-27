@@ -12,7 +12,7 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("constant token regex")
 });
 static FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:api[_-]?key|password|access[_-]?token|secret|authorization)[ \t]*[:=][ \t]*["']?([^\s"',;}\]]+)"#).expect("constant field regex")
+    Regex::new(r#"(?i)(?:api[_-]?key|password|access[_-]?token|lease[_-]?token["']?|secret|authorization)[ \t]*[:=][ \t]*["']?([^\s"',;}\]]+)"#).expect("constant field regex")
 });
 
 fn credential(s: &str) -> bool {
@@ -91,6 +91,9 @@ impl SecretScrubber {
                             | "access-token"
                             | "privatekey"
                             | "access_token"
+                            | "lease_token"
+                            | "leasetoken"
+                            | "lease-token"
                             | "private_key"
                     );
                     let val = if secret

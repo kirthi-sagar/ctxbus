@@ -97,8 +97,20 @@ fn manual_import_and_explicit_manual_target_are_history_only() {
     let mut e = message();
     e.origin_peer_id = reg.id.clone();
     e.delivery_mode = DeliveryMode::Manual;
+    e.taint_level = TaintLevel::UntrustedExternal;
     e.access_tier = reg.tier;
-    submit(&mut db, &auth(&reg), &e).unwrap();
+    let seq = submit(&mut db, &auth(&reg), &e).unwrap().seq;
+    assert!(matches!(
+        db.room_request(
+            &auth(&reg),
+            store::RoomRequest::Work {
+                action: store::WorkAction::Mark,
+                seq: Some(seq),
+                token: None
+            }
+        ),
+        Err(Error::Denied)
+    ));
     let mut second = message();
     second.target_peer_id = Some(reg.id);
     submit(&mut db, &root, &second).unwrap();
@@ -118,5 +130,64 @@ fn manual_import_and_explicit_manual_target_are_history_only() {
             )
             .unwrap(),
         0
+    );
+}
+
+#[test]
+fn manual_contract_is_checked_at_store_admission() {
+    let (_d, mut db, root) = fixture();
+    let mut reg = peer("manual", "A:a", AccessTier::Member);
+    reg.mode = DeliveryMode::Manual;
+    db.register_peer(&root, &reg).unwrap();
+    let actor = auth(&reg);
+    join(&mut db, &root, "other", "B:b");
+    let other = RoomId::parse("B:b").unwrap();
+    grant(&mut db, &root, &actor, &other);
+    let head = db.head().unwrap();
+    for case in 0..5 {
+        let mut e = message();
+        e.origin_peer_id = reg.id.clone();
+        e.delivery_mode = DeliveryMode::Manual;
+        e.access_tier = reg.tier;
+        e.taint_level = TaintLevel::UntrustedExternal;
+        match case {
+            0 => e.to_room = other.clone(),
+            1 => e.taint_level = TaintLevel::InternalAgent,
+            2 => e.target_peer_id = Some(root.peer_id.clone()),
+            3 => {
+                e.payload.explicit_targets.push(other.clone());
+            }
+            _ => {
+                e.relation = Some(MessageRelation::Cancel {
+                    target_msg_id: MessageId::fresh(),
+                });
+                e.event_kind = EventKind::CancelRequest;
+            }
+        }
+        assert!(submit(&mut db, &actor, &e).is_err());
+    }
+    assert_eq!(db.head().unwrap(), head);
+}
+
+#[test]
+fn lease_credentials_are_redacted_but_digests_are_preserved() {
+    let token = "abcdef0123456789".repeat(4);
+    let scrub = ctxbus_core::scrub::SecretScrubber;
+    let request = store::RoomRequest::Work {
+        action: store::WorkAction::Renew,
+        seq: Some(1),
+        token: Some(token.clone()),
+    };
+    assert!(!format!("{request:?}").contains(&token));
+    for key in ["lease_token", "LeaseToken", "LEASE-TOKEN", "Lease_Token"] {
+        let raw = json!([{(key):token}]);
+        let clean = scrub.scrub_json(&raw).unwrap();
+        assert!(!clean.to_string().contains(&token));
+        assert_eq!(clean, scrub.scrub_json(&clean).unwrap());
+        assert!(!scrub.scrub_text(&raw.to_string()).contains(&token));
+    }
+    assert_eq!(
+        scrub.scrub_json(&json!({"digest":token})).unwrap()["digest"],
+        token
     );
 }

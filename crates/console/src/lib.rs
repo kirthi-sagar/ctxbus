@@ -2,7 +2,7 @@
 pub mod tui;
 pub mod web;
 use ctxbus_coordinator::{Fault, Writer};
-use ctxbus_core::{ConflictId, FactKey, Priority, RoomId, conflict::Resolution};
+use ctxbus_core::{ConflictId, FactKey, Priority, RoomId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,13 +38,7 @@ impl Board {
                     key,
                     expect,
                     keep,
-                } => Ok(json!(db.resolve_conflict(
-                    a,
-                    &room,
-                    &key,
-                    &expect,
-                    Resolution::Keep(keep)
-                )?)),
+                } => Ok(json!(db.select_sibling(a, &room, &key, &expect, keep)?)),
             })
             .await
     }

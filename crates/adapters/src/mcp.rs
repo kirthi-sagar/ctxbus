@@ -46,7 +46,7 @@ fn output<T: Serialize>(v: BusResult<T>) -> Output {
             | Failure::Transport(ctxbus_transport::Failure::Store(Error::FlowDenied { .. }))
             | Failure::Coordinator(Fault::Storage(Error::FlowDenied { .. })))
     ) {
-        let body = json!({"error":{"code":"FlowDenied","message":"Channel membership prevents this transfer. Request an explicitly approved outcome."}});
+        let body = json!({"error":{"code":"FlowDenied","message":"Channel membership or content visibility prevents this transfer. Request an explicitly approved outcome."}});
         let mut result = CallToolResult::error(vec![ContentBlock::text(
             canonical::json(&body).map_err(|_| "invalid error")?,
         )]);

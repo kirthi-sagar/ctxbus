@@ -195,3 +195,54 @@ async fn archive_checkpoint_install_rejects_tampering_and_retains_history() {
         .unwrap();
     assert_eq!(w.heartbeat().await.unwrap(), (2, 2));
 }
+
+#[tokio::test]
+async fn dispatch_checks_target_again_after_intent_commit() {
+    for case in 0..6 {
+        let (_d, mut db, root) = fixture();
+        let receiver = join(&mut db, &root, "recipient", "A:a").peer_id;
+        let intent = OutboundIntent {
+            id: DeliveryId::fresh(),
+            message_id: MessageId::fresh(),
+            target: room(),
+            target_peer: Some(receiver.clone()),
+            idempotency_key: "target".into(),
+            external_ref: None,
+            payload: json!("result"),
+            lease: None,
+        };
+        db.record_outbound_intent(&root, intent.clone()).unwrap();
+        match case {
+            0 => {
+                db.revoke_peer(&root, &receiver).unwrap();
+            }
+            1 => db
+                .grant_room_access(
+                    &root,
+                    &receiver,
+                    &room(),
+                    AccessTier::Restricted,
+                    acl::Capabilities::READ,
+                )
+                .unwrap(),
+            2 => db.revoke_room_access(&root, &receiver, &room()).unwrap(),
+            3 => {
+                db.operator_hold(&root, None, true).unwrap();
+            }
+            4 => {
+                db.operator_hold(&root, Some(&room()), true).unwrap();
+            }
+            _ => {}
+        }
+        let w = Writer::start(db, root.peer_id).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = w
+            .dispatch(intent, |_, _| {
+                calls.set(calls.get() + 1);
+                async { DeliveryState::Acked }
+            })
+            .await;
+        assert_eq!(calls.get(), usize::from(case == 5));
+        assert_eq!(result.is_ok(), case == 5);
+    }
+}

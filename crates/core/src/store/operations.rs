@@ -113,6 +113,20 @@ pub(super) fn rate_limit(tx: &Transaction<'_>, p: &Principal, now: i64) -> Resul
     Ok(())
 }
 
+fn recipient_tier(
+    tx: &Transaction<'_>,
+    id: &PeerId,
+    room: &RoomId,
+    limit: AccessTier,
+) -> Result<AccessTier> {
+    let recipient = principal(tx, id)?;
+    let access = policy(tx, &recipient, room)?;
+    if recipient.room != *room || !access.readable(room, limit) {
+        return Err(Error::Denied);
+    }
+    Ok(access.tier)
+}
+
 impl Store {
     pub fn bootstrap_admin(&mut self, reg: &PeerRegistration) -> Result<()> {
         let tx = self
@@ -525,11 +539,6 @@ impl Store {
                 return Err(Error::Denied);
             }
             session.guard(tx, auth, &intent.target, None)?;
-            if let Some(id) = &intent.target_peer
-                && principal(tx, id)?.room != intent.target
-            {
-                return Err(Error::Denied);
-            }
             if let Some((k, t)) = &intent.lease {
                 let valid: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1
@@ -577,6 +586,22 @@ impl Store {
                     return Ok(intent.id);
                 }
                 return Err(Error::DuplicateMismatch);
+            }
+            let mut visibility = session.visibility(tx, &p.peer_id, &intent.target)?;
+            let source: Option<u8> = tx.query_row(
+                "SELECT visibility_tier FROM context_events WHERE workspace_id=?1 AND message_id=?2",
+                params![intent.target.workspace().as_str(), intent.message_id.to_string()],
+                |r| r.get(0),
+            ).optional()?;
+            if let Some(t) = source {
+                visibility = visibility.min(AccessTier::try_from(t)?);
+            }
+            if let Some(id) = &intent.target_peer {
+                // Pin the original recipient's clearance even for free-form payloads.
+                let tier = recipient_tier(tx, id, &intent.target, visibility)?;
+                set_meta(tx, &format!("delivery_visibility:{}", intent.id), tier as u8, auth.now_ms)?;
+            } else if visibility != AccessTier::Restricted {
+                return Err(Error::Denied);
             }
             let out = append(
                 tx,
@@ -651,6 +676,15 @@ impl Store {
         id: DeliveryId,
         next: DeliveryState,
     ) -> Result<()> {
+        self.transition_checked(auth, id, next, false)
+    }
+    fn transition_checked(
+        &mut self,
+        auth: &CommitAuthority,
+        id: DeliveryId,
+        next: DeliveryState,
+        first_dispatch: bool,
+    ) -> Result<()> {
         self.write(auth, |tx, p| {
             admin(p)?;
             let (state, room, epoch): (String, String, u64) = tx.query_row(
@@ -667,6 +701,10 @@ impl Store {
             }
             use DeliveryState::*;
             let state = state.parse::<DeliveryState>()?;
+            // The one-shot gate must share the same write transaction as dispatch.
+            if first_dispatch && state != IntentLogged {
+                return Err(Error::Busy);
+            }
             if state == next {
                 return Ok(());
             }
@@ -695,7 +733,18 @@ impl Store {
                 let target=target.parse()?;
                 if !policy(tx,&sender,&target)?.capabilities.send{return Err(Error::Denied)}
                 let origin=CommitAuthority{peer_id:sender.peer_id,..auth.clone()};
-                ChannelSession(Uuid::parse_str(&session).map_err(|_|Error::Schema)?).guard(tx,&origin,&target,None)?;
+                let session=ChannelSession(Uuid::parse_str(&session).map_err(|_|Error::Schema)?);
+                session.guard(tx,&origin,&target,None)?;
+                let recipient:Option<String>=tx.query_row("SELECT target_peer_id FROM outbound_deliveries WHERE delivery_id=?1",[id.to_string()],|r|r.get(0))?;
+                let limit=session.visibility(tx,&origin.peer_id,&target)?;
+                if let Some(peer)=recipient {
+                    let stored = match counter(tx,&format!("delivery_visibility:{id}")) {
+                        Ok(n) => n,
+                        Err(_) => return Err(Error::Denied),
+                    };
+                    let tier=AccessTier::try_from(u8::try_from(stored).map_err(|_|Error::Schema)?)?;
+                    recipient_tier(tx,&PeerId::new(&peer)?,&target,tier.min(limit))?;
+                } else if limit!=AccessTier::Restricted {return Err(Error::Denied);}
             }
             if !matches!(
                 (state, next),
@@ -836,15 +885,26 @@ impl Store {
 impl Store {
     /// Called only on the owning writer thread. Never re-send dispatched intents.
     pub fn begin_dispatch(&mut self, auth: &CommitAuthority, id: DeliveryId) -> Result<()> {
-        let state: String = self.db.query_row(
-            "SELECT delivery_state FROM outbound_deliveries WHERE delivery_id=?1",
-            [id.to_string()],
-            |r| r.get(0),
-        )?;
-        if state != "intent_logged" {
-            return Err(Error::Busy);
+        let result = self.transition_checked(auth, id, DeliveryState::Dispatched, true);
+        if matches!(
+            result,
+            Err(Error::Denied | Error::Held | Error::FlowDenied { .. })
+        ) {
+            self.write(auth, |tx, p| {
+                admin(p)?;
+                set_meta(
+                    tx,
+                    &format!("dispatch_refused:{id}"),
+                    if matches!(result, Err(Error::Held)) {
+                        "held"
+                    } else {
+                        "denied"
+                    },
+                    auth.now_ms,
+                )
+            })?;
         }
-        self.transition_delivery(auth, id, DeliveryState::Dispatched)
+        result
     }
 }
 

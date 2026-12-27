@@ -148,18 +148,39 @@ async fn action(
     State(s): State<Session>,
     h: HeaderMap,
     Json(input): Json<Action>,
-) -> Result<Json<Value>, StatusCode> {
-    s.check(&h, true)?;
-    s.board.apply(input).await.map(Json).map_err(|e| match e {
-        Fault::Storage(ctxbus_core::Error::Conflict | ctxbus_core::Error::StaleVersion) => {
-            StatusCode::CONFLICT
-        }
-        Fault::Storage(ctxbus_core::Error::Denied) => StatusCode::FORBIDDEN,
-        Fault::Storage(ctxbus_core::Error::Missing | ctxbus_core::Error::Invalid(_)) => {
-            StatusCode::BAD_REQUEST
-        }
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    })
+) -> Result<Json<Value>, (StatusCode, &'static str)> {
+    s.check(&h, true)
+        .map_err(|code| (code, "Check the dashboard session, origin and CSRF token."))?;
+    s.board.apply(input).await.map(Json).map_err(action_error)
+}
+fn action_error(e: Fault) -> (StatusCode, &'static str) {
+    use ctxbus_core::Error;
+    match e {
+        Fault::Storage(Error::Conflict | Error::StaleVersion) => (
+            StatusCode::CONFLICT,
+            "Conflict changed. Refresh and select again.",
+        ),
+        Fault::Storage(Error::Held) => (
+            StatusCode::CONFLICT,
+            "Room held. Check HOLD before retrying.",
+        ),
+        Fault::Storage(Error::FlowDenied { .. }) => (
+            StatusCode::FORBIDDEN,
+            "Restricted information flow. Request approval for a specific outcome.",
+        ),
+        Fault::Storage(Error::Denied) => (
+            StatusCode::FORBIDDEN,
+            "Access denied. Check room permissions.",
+        ),
+        Fault::Storage(Error::Missing | Error::Invalid(_)) => (
+            StatusCode::BAD_REQUEST,
+            "Check the requested room and fact.",
+        ),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service unavailable. Check hub status.",
+        ),
+    }
 }
 #[derive(Deserialize)]
 struct Cursor {

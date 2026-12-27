@@ -588,6 +588,17 @@ impl Store {
                 }
                 return Ok(result);
             }
+            if p.mode == DeliveryMode::Manual
+                && (e.to_room != p.room
+                    || e.taint_level != TaintLevel::UntrustedExternal
+                    || e.event_kind != EventKind::UserInput
+                    || e.target_peer_id.is_some()
+                    || e.relation.is_some_and(MessageRelation::control)
+                    || !e.payload.explicit_targets.is_empty()
+                    || e.payload.reply_to.is_some())
+            {
+                return Err(Error::Denied);
+            }
             session.guard(tx, auth, &e.to_room, approval.as_ref())?;
             for target in &e.payload.explicit_targets {
                 if target != &e.to_room {
@@ -610,7 +621,19 @@ impl Store {
                 allow_auto &= target.mode == DeliveryMode::Auto;
             }
             authorize_relation(tx, auth, &access, e)?;
-            let visibility = authorize_payload(tx, &access, e)?;
+            let visibility = authorize_payload(tx, &access, e)?
+                .min(session.visibility(tx, &p.peer_id, &e.to_room)?);
+            if !access.readable(&e.to_room, visibility) {
+                return Err(Error::Denied);
+            }
+            if let Some(id) = &e.target_peer_id
+                && !policy(tx, &principal(tx, id)?, &e.to_room)?.readable(&e.to_room, visibility)
+            {
+                return Err(Error::Denied);
+            }
+            if e.payload.explicit_targets.iter().any(|t| t != &e.to_room) {
+                session.check_visibility(tx, &p.peer_id, &e.to_room, AccessTier::Restricted)?;
+            }
             let body = json(&data)?;
             let draft = Draft {
                 room: &e.to_room,

@@ -294,6 +294,11 @@ fn save_offline(
     .ok_or(Error::DuplicateMismatch)
 }
 
+enum Selection {
+    Standard(Resolution, Option<room::Mutation>),
+    OperatorKeep(ConflictId),
+}
+
 impl Store {
     pub fn fact(
         &self,
@@ -450,6 +455,7 @@ impl Store {
             row.pinned |= m.pinned;
             row.auto_lww = m.auto_lww;
             row.ttl_expires_ms = m.ttl_expires_ms;
+            session.check_visibility(tx, &p.peer_id, room, row.visibility_tier)?;
             let edit = next_edit(&row, auth, Some(m.value))?;
             row.apply(edit, None)?;
             let saved = save(
@@ -483,6 +489,7 @@ impl Store {
                 return Err(Error::Denied);
             }
             acl.check_write(&edit.fact_key, base.owner_tier, TaintLevel::Trusted)?;
+            session.check_visibility(tx, &p.peer_id, &edit.room_id, base.visibility_tier)?;
             save_offline(tx, p, auth, edit)?;
             Ok(())
         })
@@ -596,6 +603,7 @@ impl Store {
                 }
                 return Ok(original);
             }
+            session.check_visibility(tx, &p.peer_id, &edit.room_id, row.visibility_tier)?;
             let mut entry = edit.entry;
             entry.value_json = SecretScrubber.scrub_json(&entry.value_json)?;
             let id = entry.conflict_id;
@@ -640,9 +648,49 @@ impl Store {
         choice: Resolution,
         receipt: Option<room::Mutation>,
     ) -> Result<FactWrite> {
+        self.resolve_checked(
+            auth,
+            room,
+            key,
+            expected,
+            Selection::Standard(choice, receipt),
+        )
+    }
+    /// The dashboard can select an existing sibling, never supply new prose.
+    pub fn select_sibling(
+        &mut self,
+        auth: &CommitAuthority,
+        room: &RoomId,
+        key: &FactKey,
+        expected: &BTreeSet<ConflictId>,
+        keep: ConflictId,
+    ) -> Result<BlackboardEntry> {
+        self.resolve_checked(auth, room, key, expected, Selection::OperatorKeep(keep))?
+            .entry()
+    }
+    fn resolve_checked(
+        &mut self,
+        auth: &CommitAuthority,
+        room: &RoomId,
+        key: &FactKey,
+        expected: &BTreeSet<ConflictId>,
+        mode: Selection,
+    ) -> Result<FactWrite> {
         let session = self.session;
         self.write(auth, |tx, p| {
-            session.guard(tx, auth, room, None)?;
+            let (choice, receipt, selection) = match mode {
+                Selection::OperatorKeep(id) => {
+                    admin(p)?;
+                    if p.peer_id.as_str() != "T0" {
+                        return Err(Error::Denied);
+                    }
+                    (Resolution::Keep(id), None, Some(id))
+                }
+                Selection::Standard(choice, receipt) => {
+                    session.guard(tx, auth, room, None)?;
+                    (choice, receipt, None)
+                }
+            };
             let acl = policy(tx, p, room)?;
             let before = load(tx, room, key)?.ok_or(Error::Missing)?;
             acl.check_write(key, before.owner_tier, TaintLevel::Trusted)?;
@@ -660,6 +708,9 @@ impl Store {
                 } else {
                     FactWrite::Superseded(original)
                 });
+            }
+            if selection.is_none() {
+                session.check_visibility(tx, &p.peer_id, room, before.visibility_tier)?;
             }
             let value = before.resolve(expected, choice)?;
             let mut row = before.clone();
@@ -680,6 +731,19 @@ impl Store {
             )?;
             if let Some(r) = receipt {
                 r.record(tx, p, room, Some(saved.updated_by_seq))?;
+            }
+            if let Some(keep) = selection {
+                let audit = object!({
+                    "actor": p.peer_id, "room": room, "key": key, "keep": keep,
+                    "version": saved.version, "epoch": auth.coordinator_epoch,
+                    "timestamp_ms": auth.now_ms
+                });
+                set_meta(
+                    tx,
+                    &format!("sibling_selected:{}", saved.updated_by_seq),
+                    json(&audit)?,
+                    auth.now_ms,
+                )?;
             }
             Ok(FactWrite::Current(Box::new(saved)))
         })

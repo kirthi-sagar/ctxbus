@@ -351,3 +351,10 @@ impl Store {
         })
     }
 }
+
+// Requests can carry lease credentials and unpublished content.
+impl std::fmt::Debug for RoomRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoomRequest([redacted])")
+    }
+}

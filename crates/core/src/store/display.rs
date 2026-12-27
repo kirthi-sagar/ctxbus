@@ -116,6 +116,7 @@ impl Store {
                 return Ok(());
             }
             session.guard(tx, a, &p.room, None)?;
+            session.check_visibility(tx, &p.peer_id, &p.room, AccessTier::Restricted)?;
             // A session label also appears in each counterparty's DM list.
             if display.label.is_some() {
                 let mut stmt = tx.prepare(
@@ -126,7 +127,9 @@ impl Store {
                     params![p.room.workspace().as_str(), p.peer_id.as_str()],
                     |r| r.get::<_, String>(0),
                 )? {
-                    session.guard(tx, a, &name?.parse()?, None)?;
+                    let dm = name?.parse()?;
+                    session.guard(tx, a, &dm, None)?;
+                    session.check_visibility(tx, &p.peer_id, &dm, AccessTier::Restricted)?;
                 }
             }
             display.save(tx, &p.peer_id, &p.room, false)

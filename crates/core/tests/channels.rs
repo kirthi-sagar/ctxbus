@@ -911,3 +911,52 @@ fn narrowest_read_tier_survives_reopen_and_blocks_plain_dm_to_group_member() {
         Err(Error::FlowDenied { .. })
     ));
 }
+
+#[test]
+fn same_group_summary_inherits_narrowest_read_after_reopen() {
+    let (dir, mut db, root) = fixture();
+    let reg = peer("privileged", "A:a", AccessTier::RoomOwner);
+    db.register_peer(&root, &reg).unwrap();
+    let owner = auth(&reg);
+    let member = join(&mut db, &root, "ordinary", "A:a");
+    let group = db
+        .create_group(
+            &root,
+            "team",
+            &[owner.peer_id.clone(), member.peer_id.clone()],
+        )
+        .unwrap();
+    let send = |db: &mut Store, text: &str| {
+        let mut e = message();
+        e.to_room = group.clone();
+        e.origin_peer_id = owner.peer_id.clone();
+        e.access_tier = AccessTier::RoomOwner;
+        e.payload.text = text.into();
+        submit(db, &owner, &e).unwrap().seq
+    };
+    let public = send(&mut db, "hello");
+    let mut secret = fact("secret", "hidden", 0);
+    secret.visibility_tier = Some(AccessTier::RoomOwner);
+    db.publish_channel(&root, &group, secret, None).unwrap();
+    db.snapshot(&owner.peer_id, &group).unwrap();
+    drop(db);
+    let mut db = reopen(&dir);
+    let private = send(&mut db, "restricted summary");
+    assert!(matches!(
+        write(&mut db, &owner, &group, "summary"),
+        Err(Error::FlowDenied { .. })
+    ));
+    let visible = db
+        .events_after(&member.peer_id, &group, 0, 20)
+        .unwrap()
+        .events;
+    assert!(visible.iter().any(|e| e.seq == public));
+    assert!(!visible.iter().any(|e| e.seq == private));
+    assert!(
+        db.events_after(&owner.peer_id, &group, 0, 20)
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.seq == private && e.visibility_tier == AccessTier::RoomOwner)
+    );
+}
