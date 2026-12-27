@@ -206,12 +206,58 @@ fn doctor_detects_changed_history_and_corrupt_file() {
     assert!(!h.raw(&["doctor"]).status.success());
 }
 #[test]
-fn cli_mcp_roundtrip() {
+fn cli_submit_replay() {
     let h = Home::new();
+    let args = [
+        "--as-peer",
+        "T0",
+        "submit",
+        "--client-op-id",
+        "example",
+        "review",
+    ];
+    let v = h.ok(&args);
+    assert_eq!(v["attempt_state"], "submitted");
+    assert!(v["display_block"].as_str().unwrap().contains("review"));
+    assert_eq!(h.ok(&args), v);
+}
+#[test]
+fn daemon_lock_without_endpoint_never_falls_back_to_offline_mcp() {
+    let h = Home::new();
+    let guard = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(h.root().join("local/daemon.lock"))
+        .unwrap();
+    guard.try_lock().unwrap();
+    assert!(!h.raw(&["--as-peer", "T0", "mcp"]).status.success());
+    guard.unlock().unwrap();
+}
+#[test]
+fn daemon_ipc_mcp_roundtrip() {
+    let h = Home::new();
+    h.ok(&["start", "--no-console", "--lan", "127.0.0.1:0"]);
+    let result = std::panic::catch_unwind(|| {
+        let v = h.ok(&["--operator", "session", "create", "T0"]);
+        mcp_roundtrip(&h, Some(v["session"].as_str().unwrap()))
+    });
+    h.ok(&["stop"]);
+    result.unwrap();
+}
+#[test]
+fn cli_mcp_roundtrip() {
+    mcp_roundtrip(&Home::new(), None);
+}
+fn mcp_roundtrip(h: &Home, session: Option<&str>) {
     assert!(h.raw(&["mcp", "--help"]).status.success());
-    let mut child = h
-        .command()
-        .args(["--as-peer", "T0", "mcp"])
+    let mut command = h.command();
+    command.args(["--as-peer", "T0", "mcp"]);
+    if let Some(id) = session {
+        command.args(["--session", id]);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

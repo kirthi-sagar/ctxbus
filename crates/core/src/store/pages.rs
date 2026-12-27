@@ -46,12 +46,13 @@ impl Store {
     }
 
     pub(super) fn history_page(
-        &self,
+        &mut self,
         p: &Principal,
         a: &CommitAuthority,
         room: &RoomId,
         after: Seq,
         limit: usize,
+        issue: bool,
     ) -> Result<Value> {
         let anchor = self.archive_anchor()?.seq;
         let gap = (after < anchor).then_some(anchor);
@@ -59,7 +60,8 @@ impl Store {
             self.verified_boundary()?;
         }
         let head = self.room_head(room)?;
-        let page = self.events_after(&p.peer_id, room, after.max(anchor), limit.min(512))?;
+        let (page, tier, floor) =
+            self.events_with_scope(&p.peer_id, room, after.max(anchor), limit.min(512))?;
         let mut events = vec![];
         let mut oversized = vec![];
         let mut through = after.max(anchor);
@@ -83,9 +85,14 @@ impl Store {
         if !full {
             through = page.through_seq;
         }
+        let receipt = if issue && through >= after && through <= self.head()? {
+            Some(self.page_receipt(a, room, after, through, (tier, floor))?)
+        } else {
+            None
+        };
         let budget = Budget::read(&self.db, &room.canonical())?;
         Ok(
-            object!({"claimable_work_count":work::claimable_count(&self.db,p,a,Some(room))?,"through_seq":through,"next_after_seq":(through<head).then_some(through),"gap_through_seq":gap,"snapshot_required":gap.is_some(),"oversized":oversized,"events":events,"budget_exhausted":budget.exhausted(),"budget":budget,"cancellation_requested":work::cancellations(&self.db,p,Some(room),a,false)?}),
+            object!({"ackable":receipt.is_some(),"page_receipt":receipt,"claimable_work_count":work::claimable_count(&self.db,p,a,Some(room))?,"through_seq":through,"next_after_seq":(through<head).then_some(through),"gap_through_seq":gap,"snapshot_required":gap.is_some(),"oversized":oversized,"events":events,"budget_exhausted":budget.exhausted(),"budget":budget,"cancellation_requested":work::cancellations(&self.db,p,Some(room),a,false)?}),
         )
     }
 }

@@ -32,6 +32,7 @@ pub struct Session {
     network: Option<Network>,
     policy: Transport,
     profile_path: Option<PathBuf>,
+    execution: Option<String>,
     renewal: Option<RenewalTask>,
 }
 struct Network {
@@ -234,6 +235,7 @@ impl Transport {
             network: None,
             policy: self,
             profile_path: None,
+            execution: None,
             renewal: None,
         }
     }
@@ -244,6 +246,7 @@ impl Transport {
             local: None,
             policy: self,
             profile_path: None,
+            execution: None,
             renewal: None,
         })
     }
@@ -579,7 +582,14 @@ impl Session {
             key: self.id.public(),
             nonce: MessageId::fresh(),
             at: now(),
-            op,
+            op: if let Some(session) = &self.execution {
+                Op::Execution {
+                    session: session.clone(),
+                    request: Box::new(op),
+                }
+            } else {
+                op
+            },
         };
         let sign = |body: &Body| -> Result<Vec<u8>> {
             let signature = self.id.sign(&encode(body)?);
@@ -865,9 +875,41 @@ impl Session {
             _ => Err(Failure::Protocol),
         }
     }
+    pub async fn local_actor(
+        &mut self,
+        execution: Option<String>,
+    ) -> Result<(acl::Principal, u64)> {
+        if self.local.is_none() {
+            return Err(Failure::Auth);
+        }
+        self.execution = execution;
+        let Reply::Profile {
+            epoch,
+            role: EnrollmentRole::Peer,
+            room: Some(room),
+            tier: Some(tier),
+            mode: Some(mode),
+            wire,
+        } = self.call(Op::Profile).await?
+        else {
+            return Err(Failure::Protocol);
+        };
+        if wire.wire_revision != 1 || wire.schema_version != Store::SCHEMA_VERSION {
+            return Err(Failure::Protocol);
+        }
+        Ok((
+            acl::Principal {
+                peer_id: self.id.peer.clone(),
+                room,
+                tier,
+                mode,
+            },
+            epoch,
+        ))
+    }
     pub async fn profile(&mut self) -> Result<(u64, EnrollmentRole)> {
         match self.call(Op::Profile).await? {
-            Reply::Profile { epoch, role } => Ok((epoch, role)),
+            Reply::Profile { epoch, role, .. } => Ok((epoch, role)),
             _ => Err(Failure::Protocol),
         }
     }
@@ -1010,6 +1052,9 @@ fn mutation_id(request: &store::RoomRequest) -> Option<String> {
     use store::RoomRequest::*;
     match request {
         Work { action, .. } if *action != store::WorkAction::List => Some("work transition".into()),
+        Submit { client_op_id, .. } => Some(client_op_id.clone()),
+        ClaimOp { claim_op_id, .. } => Some(claim_op_id.clone()),
+        AckPage { .. } => Some("page acknowledgement".into()),
         Once { request_id, .. } => Some(request_id.to_string()),
         InChannel { request, .. } => mutation_id(request),
         CreateGroup { .. }

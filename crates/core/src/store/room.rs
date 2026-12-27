@@ -16,6 +16,30 @@ pub enum RoomRequest {
         seq: Option<Seq>,
         token: Option<String>,
     },
+    Submit {
+        client_op_id: String,
+        delivery_mode: String,
+        effect_class: String,
+        allow_slash: Option<String>,
+        envelope: Box<Envelope>,
+    },
+    ClaimOp {
+        seq: Seq,
+        claim_op_id: String,
+        token_hash: String,
+    },
+    AckPage {
+        seq: Seq,
+        page_receipt: String,
+        receipt: Option<(RoomId, FactKey)>,
+    },
+    Journal {
+        seq: Option<Seq>,
+    },
+    Search {
+        after: Seq,
+        limit: usize,
+    },
     Channels,
     Notifications {
         only: Option<RoomId>,
@@ -173,6 +197,15 @@ impl Store {
         )
     }
     pub fn room_request(&mut self, a: &CommitAuthority, request: RoomRequest) -> Result<Value> {
+        self.room_request_verified(a, request, |_, _, _| false)
+    }
+    /// Submit requires the embedding's enrolled-key signature verifier, like commit.
+    pub fn room_request_verified(
+        &mut self,
+        a: &CommitAuthority,
+        request: RoomRequest,
+        verify: impl FnOnce(&str, &[u8], &str) -> bool,
+    ) -> Result<Value> {
         let p = principal(&self.db, &a.peer_id)?;
         if self.epoch()? != a.coordinator_epoch {
             return Err(Error::StaleEpoch);
@@ -214,6 +247,11 @@ impl Store {
             && !matches!(
                 request,
                 Snapshot { .. }
+                    | Submit { .. }
+                    | ClaimOp { .. }
+                    | AckPage { .. }
+                    | Journal { .. }
+                    | Search { .. }
                     | Work { .. }
                     | SnapshotPage { .. }
                     | Recent
@@ -230,6 +268,37 @@ impl Store {
         Ok(match request {
             InChannel { .. } => return Err(Error::Invalid("nested channel request")),
             Work { action, seq, token } => self.work(a, room, action, seq, token)?,
+            Submit {
+                client_op_id,
+                delivery_mode,
+                effect_class,
+                allow_slash,
+                envelope,
+            } => {
+                if envelope.to_room != *room {
+                    return Err(Error::Denied);
+                }
+                let intent =
+                    execution::Intent::new(client_op_id, delivery_mode, effect_class, allow_slash)?;
+                let result = self.admit(a, &envelope, verify, None, Some(&intent))?;
+                intent.receipt(&envelope, result)?
+            }
+            ClaimOp {
+                seq,
+                claim_op_id,
+                token_hash,
+            } => self.claim_op(a, room, seq, claim_op_id, token_hash)?,
+            AckPage {
+                seq,
+                page_receipt,
+                receipt,
+            } => {
+                if receipt.is_some() {
+                    return Err(Error::Invalid("fact receipts use Ack"));
+                }
+                object!(self.ack_page(a, room, seq, &page_receipt)?)
+            }
+            Journal { seq } => self.journal(&p, room, seq)?,
             Channels => object!(self.list_channels(id)?),
             Notifications {
                 only,
@@ -304,9 +373,11 @@ impl Store {
                     room,
                     before.unwrap_or(self.archive_anchor()?.seq),
                     32,
+                    false,
                 )?
             }
-            Events { after, limit } => self.history_page(&p, a, room, after, limit)?,
+            Search { after, limit } => self.history_page(&p, a, room, after, limit, false)?,
+            Events { after, limit } => self.history_page(&p, a, room, after, limit, true)?,
             Changes => object!(self.pending_in(id, room, a.now_ms)?),
             Publish {
                 key,

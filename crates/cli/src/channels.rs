@@ -341,8 +341,58 @@ async fn resolve(h: &Home, id: &Arc<Identity>, names: &[String]) -> Result<Vec<P
     Ok(result)
 }
 
+pub async fn terminal(
+    h: &Home,
+    identity: Arc<Identity>,
+    execution: Option<String>,
+) -> Result<ctxbus_adapters::Terminal> {
+    if service::running(h) {
+        let s = transport::Transport::default().local(h.socket(), identity.clone());
+        return Ok(ctxbus_adapters::Terminal::ipc(s, identity, execution).await?);
+    }
+    let mut db = h.db()?;
+    if let Some(id) = execution {
+        db.resume_execution(&identity.peer, &id)?;
+    }
+    Ok(ctxbus_adapters::Terminal::attach(Writer::start(db, root())?, identity).await?)
+}
 pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
     match cmd {
+        Command::Submit {
+            to,
+            peer,
+            mode,
+            effect,
+            allow_slash,
+            client_op_id,
+            reply_to_seq,
+            correlation_id,
+            msg,
+        } => {
+            use ctxbus_adapters::mcp::{Server, SubmitArgs};
+            let server = if let Some((s, room)) = remote::open(h, &id)? {
+                Server::remote(s, id, room).await?
+            } else {
+                Server::new(terminal(h, id, None).await?)?
+            };
+            h.emit(
+                output::submit,
+                server
+                    .submit(SubmitArgs {
+                        channel: to,
+                        peer,
+                        delivery_mode: mode,
+                        effect_class: effect.replace('-', "_"),
+                        allow_slash,
+                        client_op_id: client_op_id
+                            .unwrap_or_else(|| ctxbus_core::MessageId::fresh().to_string()),
+                        reply_to_seq,
+                        correlation_id,
+                        msg,
+                    })
+                    .await?,
+            )
+        }
         Command::Work {
             action,
             seq,

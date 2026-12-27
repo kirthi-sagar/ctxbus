@@ -6,6 +6,7 @@ pub mod acl;
 pub mod canonical;
 pub mod changelog;
 pub mod conflict;
+pub mod display_block;
 pub mod error;
 pub mod hardware;
 pub mod model;

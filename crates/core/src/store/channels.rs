@@ -133,6 +133,19 @@ impl Store {
         Ok(())
     }
 
+    /// Bind one authenticated IPC operation to an operator-issued context.
+    pub fn with_execution<T>(
+        &mut self,
+        peer: &PeerId,
+        id: &str,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T> {
+        let old = self.session;
+        self.resume_execution(peer, id)?;
+        let result = f(self);
+        self.session = old;
+        Ok(result)
+    }
     pub fn bind_session(&mut self, session: ChannelSession) {
         self.session = session;
     }

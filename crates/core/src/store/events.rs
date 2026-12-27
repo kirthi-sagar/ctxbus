@@ -447,6 +447,15 @@ impl Store {
         after: Seq,
         limit: usize,
     ) -> Result<EventPage> {
+        Ok(self.events_with_scope(id, room, after, limit)?.0)
+    }
+    pub(super) fn events_with_scope(
+        &self,
+        id: &PeerId,
+        room: &RoomId,
+        after: Seq,
+        limit: usize,
+    ) -> Result<(EventPage, AccessTier, Seq)> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let p = principal(&tx, id)?;
         let access = policy(&tx, &p, room)?;
@@ -456,7 +465,8 @@ impl Store {
         if !(1..=4096).contains(&limit) {
             return Err(Error::Invalid("page size"));
         }
-        let after = after.max(channels::joined(&tx, id, room)?);
+        let floor = channels::joined(&tx, id, room)?;
+        let after = after.max(floor);
         if after < counter(&tx, "archive_anchor_seq")? {
             return Err(Error::Invalid("snapshot required"));
         }
@@ -503,7 +513,7 @@ impl Store {
             )?;
         }
         self.finish_read(tx)?;
-        Ok(page)
+        Ok((page, access.tier, floor))
     }
     /// Accept only envelopes verified by the embedding transport with the enrolled key.
     pub fn commit(
@@ -520,6 +530,16 @@ impl Store {
         e: &Envelope,
         verify: impl FnOnce(&str, &[u8], &str) -> bool,
         approval: Option<FlowApproval>,
+    ) -> Result<CommitOutcome> {
+        self.admit(auth, e, verify, approval, None)
+    }
+    pub(super) fn admit(
+        &mut self,
+        auth: &CommitAuthority,
+        e: &Envelope,
+        verify: impl FnOnce(&str, &[u8], &str) -> bool,
+        approval: Option<FlowApproval>,
+        intent: Option<&execution::Intent>,
     ) -> Result<CommitOutcome> {
         let session = self.session;
         let bytes = e.signing_bytes()?;
@@ -571,6 +591,12 @@ impl Store {
                     | EventKind::Ack
             ) {
                 return Err(Error::Denied);
+            }
+            if let Some(i) = intent {
+                if !access.capabilities.read {
+                    return Err(Error::Denied);
+                }
+                i.check(tx, p, e, &hash, access.tier)?;
             }
             // A retry has no new effects, including rate-limit consumption.
             if let Some(mut result) = retry(tx, e, &hash)? {
@@ -645,6 +671,10 @@ impl Store {
             };
             let out = append(tx, auth, p, draft)?;
             enqueue(tx, auth, e, &body, out.seq, allow_auto)?;
+            if let Some(i) = intent {
+                work::mark(tx, p, auth, &e.to_room, session, out.seq)?;
+                i.insert(tx, auth, e, &out, &digest(json(&raw)?))?;
+            }
             Ok(out)
         })?;
         if outcome.duplicate && outcome.correlation_id.is_none() {

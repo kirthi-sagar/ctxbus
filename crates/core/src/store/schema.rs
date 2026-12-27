@@ -1,5 +1,6 @@
 use super::*;
 use std::time::Duration;
+const EXECUTION: &str = include_str!("../../migrations/0006_execution.sql");
 const WORK: &str = include_str!("../../migrations/0005_work.sql");
 const REMOTE: &str = include_str!("../../migrations/0004_remote.sql");
 const CHANNELS: &str = include_str!("../../migrations/0003_channels.sql");
@@ -11,7 +12,7 @@ pub struct StoreConfig {
     pub now_ms: i64,
 }
 impl Store {
-    pub const SCHEMA_VERSION: i64 = 5;
+    pub const SCHEMA_VERSION: i64 = 6;
     pub fn file_version(path: &Path) -> Result<i64> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
@@ -79,7 +80,7 @@ impl Store {
                 set_meta(&tx, "cluster_id", Uuid::now_v7(), config.now_ms)?;
                 tx.execute_batch("PRAGMA user_version=1")?;
             }
-            1..=5 => {
+            1..=6 => {
                 let stored: String = tx.query_row(
                     "SELECT checksum FROM schema_migrations WHERE version=1",
                     [],
@@ -94,7 +95,13 @@ impl Store {
             }
             _ => return Err(Error::Schema),
         }
-        for (number, sql) in [(2, DISPLAY), (3, CHANNELS), (4, REMOTE), (5, WORK)] {
+        for (number, sql) in [
+            (2, DISPLAY),
+            (3, CHANNELS),
+            (4, REMOTE),
+            (5, WORK),
+            (6, EXECUTION),
+        ] {
             let digest = canonical::digest(sql);
             if version < number {
                 tx.execute_batch(sql)?;
@@ -134,6 +141,10 @@ impl Store {
 
 #[test]
 fn published_migration_bytes_are_pinned() {
+    assert_eq!(
+        canonical::digest(EXECUTION),
+        "d631e275a3b5bd114ccfb8b36f5f018ed3b88a59bc06c9225cdb796d7a7d7311"
+    );
     assert_eq!(
         canonical::digest(WORK),
         "b2ef4dd5d02fdacc82132637f3dfa3a927234235a13c85c2120865aa174b15e8"

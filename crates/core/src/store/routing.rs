@@ -112,7 +112,7 @@ pub(super) fn queue(
     let mut candidates = Vec::new();
     let mut q = tx.prepare(
         "SELECT receiver_room_id
-        FROM delivery_receipts
+        FROM fact_delivery_receipts
         WHERE workspace_id=?1
         AND source_room_id=?2
         AND fact_key=?3",
@@ -384,13 +384,13 @@ impl Store {
                 return Err(Error::Denied);
             }
             let changed = tx.execute(
-                "INSERT INTO delivery_receipts
+                "INSERT INTO fact_delivery_receipts
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
                 ON CONFLICT DO UPDATE
                 SET last_seen_version=excluded.last_seen_version,
                     last_seen_value=excluded.last_seen_value, last_seq=excluded.last_seq,
                     updated_at_ms=excluded.updated_at_ms
-                WHERE excluded.last_seen_version>delivery_receipts.last_seen_version",
+                WHERE excluded.last_seen_version>fact_delivery_receipts.last_seen_version",
                 params![
                     source.workspace().as_str(),
                     source.canonical(),
@@ -531,26 +531,33 @@ impl Store {
         room: &RoomId,
         through: Seq,
     ) -> Result<bool> {
-        self.write(auth, |tx, p| {
-            if !policy(tx, p, room)?.capabilities.read || through > counter(tx, "head_seq")? {
-                return Err(Error::Denied);
-            }
-            Ok(tx.execute(
-                "INSERT INTO sync_cursors
+        self.write(auth, |tx, p| Self::advance_in(tx, p, auth, room, through))
+    }
+    pub(super) fn advance_in(
+        tx: &Transaction<'_>,
+        p: &Principal,
+        auth: &CommitAuthority,
+        room: &RoomId,
+        through: Seq,
+    ) -> Result<bool> {
+        if !policy(tx, p, room)?.capabilities.read || through > counter(tx, "head_seq")? {
+            return Err(Error::Denied);
+        }
+        Ok(tx.execute(
+            "INSERT INTO sync_cursors
                 VALUES(?1,?2,?3,?4,?5,?6)
                 ON CONFLICT DO UPDATE
                 SET applied_seq=excluded.applied_seq, applied_epoch=excluded.applied_epoch,
                     updated_at_ms=excluded.updated_at_ms
                 WHERE excluded.applied_seq>sync_cursors.applied_seq",
-                params![
-                    room.workspace().as_str(),
-                    p.peer_id.as_str(),
-                    room.canonical(),
-                    through,
-                    auth.coordinator_epoch,
-                    auth.now_ms
-                ],
-            )? == 1)
-        })
+            params![
+                room.workspace().as_str(),
+                p.peer_id.as_str(),
+                room.canonical(),
+                through,
+                auth.coordinator_epoch,
+                auth.now_ms
+            ],
+        )? == 1)
     }
 }

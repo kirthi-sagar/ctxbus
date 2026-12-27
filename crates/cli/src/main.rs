@@ -188,7 +188,9 @@ async fn run(mut o: Options) -> Result<()> {
             return remote::run(&h, id, session, room, o.command).await;
         }
         // Reject retired identities before entering a local operator view.
-        h.db()?.registered_peer(&id.peer, &id.public())?;
+        if !matches!(o.command, Command::Mcp { .. }) {
+            h.db()?.registered_peer(&id.peer, &id.public())?;
+        }
         local_identity = Some(id);
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
@@ -199,7 +201,8 @@ async fn run(mut o: Options) -> Result<()> {
         Command::Peer(args::Peer::Revoke { peer_id }) => {
             channels::revoke(&h, PeerId::new(&peer_id)?).await
         }
-        Command::Work { .. }
+        Command::Submit { .. }
+        | Command::Work { .. }
         | Command::Channels
         | Command::Dm { .. }
         | Command::Group(_)
@@ -612,12 +615,7 @@ async fn run(mut o: Options) -> Result<()> {
         }
         Command::Mcp { session } => {
             let identity = h.selected(o.as_peer)?;
-            let mut db = h.db()?;
-            if let Some(id) = session {
-                db.resume_execution(&identity.peer, &id)?;
-            }
-            let terminal =
-                ctxbus_adapters::Terminal::attach(Writer::start(db, root())?, identity).await?;
+            let terminal = channels::terminal(&h, identity, session).await?;
             ctxbus_adapters::mcp::Server::new(terminal)?.stdio().await?;
             Ok(())
         }

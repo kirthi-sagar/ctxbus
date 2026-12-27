@@ -261,7 +261,7 @@ fn legacy_display_migration_preserves_ids_acl_and_chain() {
         raw(&dir)
             .execute_batch(
                 "
-        DROP TABLE work_items; DELETE FROM schema_migrations WHERE version=5; DROP TABLE remote_requests;
+        DROP TABLE execution_intents; DROP TABLE claim_operations; DROP TABLE delivery_receipts; DROP TABLE delivery_journal; ALTER TABLE fact_delivery_receipts RENAME TO delivery_receipts; DELETE FROM schema_migrations WHERE version=6; DROP TABLE work_items; DELETE FROM schema_migrations WHERE version=5; DROP TABLE remote_requests;
         DROP TABLE enrollment_receipts;
         DELETE FROM schema_migrations WHERE version=4;
         ALTER TABLE outbound_deliveries DROP COLUMN origin_session_id;
@@ -284,7 +284,7 @@ fn legacy_display_migration_preserves_ids_acl_and_chain() {
         raw(&dir)
             .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        5
+        6
     );
     drop(migrated);
     rollback_fixture();
@@ -364,7 +364,7 @@ fn upgrade_v3_preserves_chain_and_replays_group_transaction_after_restart() {
     drop(db);
     raw(&dir)
         .execute_batch(
-            "DROP TABLE work_items; DELETE FROM schema_migrations WHERE version=5; DROP TABLE remote_requests; DROP TABLE enrollment_receipts;
+            "DROP TABLE execution_intents; DROP TABLE claim_operations; DROP TABLE delivery_receipts; DROP TABLE delivery_journal; ALTER TABLE fact_delivery_receipts RENAME TO delivery_receipts; DELETE FROM schema_migrations WHERE version=6; DROP TABLE work_items; DELETE FROM schema_migrations WHERE version=5; DROP TABLE remote_requests; DROP TABLE enrollment_receipts;
         DELETE FROM schema_migrations WHERE version=4; PRAGMA user_version=3;",
         )
         .unwrap();
@@ -373,7 +373,7 @@ fn upgrade_v3_preserves_chain_and_replays_group_transaction_after_restart() {
         raw(&dir)
             .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        5
+        6
     );
     assert_eq!(db.verify_chain().unwrap().seq, before.seq);
     let request_id = MessageId::fresh();

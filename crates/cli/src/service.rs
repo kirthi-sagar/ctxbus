@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 use transport::{Hub, Identity, Transport};
 
-fn running(h: &Home) -> bool {
+pub(super) fn running(h: &Home) -> bool {
     h.lock("daemon.lock").is_err()
 }
 fn rss(pid: u32) -> Option<u64> {
@@ -50,7 +50,7 @@ pub async fn serve(
         tokio::signal::ctrl_c().await
     };
     let board = h.board()?;
-    let hub = Hub::new(h.db()?, h.ca()?, root());
+    let hub = Hub::with_backend(Arc::new(board.0.clone()), h.ca()?, root());
     let lanes = transport::Listeners::bind(hub.clone(), lan).await?;
     let addr = lanes.address;
     private_write(&h.dir.join("address"), addr.to_string().as_bytes())?;

@@ -53,7 +53,19 @@ impl Store {
     ) -> Result<Value> {
         let session = self.session;
         self.write(a, |tx, p| {
-            transition(tx, p, a, room, session, WorkOp { action, seq, token })
+            transition(
+                tx,
+                p,
+                a,
+                room,
+                session,
+                WorkOp {
+                    action,
+                    seq,
+                    token,
+                    claim: None,
+                },
+            )
         })
     }
 }
@@ -62,6 +74,7 @@ struct WorkOp {
     action: WorkAction,
     seq: Option<Seq>,
     token: Option<String>,
+    claim: Option<(String, String)>,
 }
 fn transition(
     tx: &Transaction<'_>,
@@ -72,7 +85,12 @@ fn transition(
     op: WorkOp,
 ) -> Result<Value> {
     use WorkAction::*;
-    let WorkOp { action, seq, token } = op;
+    let WorkOp {
+        action,
+        seq,
+        token,
+        claim,
+    } = op;
     let access = policy(tx, p, room)?;
     if p.mode != DeliveryMode::Auto || !access.capabilities.read || !access.capabilities.send {
         return Err(Error::Denied);
@@ -163,14 +181,38 @@ fn transition(
             if w.recipient.as_deref().is_some_and(|target| target != id) {
                 return Err(Error::Denied);
             }
+            if let Some((op, hash)) = &claim {
+                let previous:Option<(Seq,u64,String)>=tx.query_row("SELECT seq,generation,token_hash FROM claim_operations WHERE workspace_id=?1 AND peer_id=?2 AND claim_op_id=?3",params![ws,id,op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+                if let Some((seq, generation, old)) = previous {
+                    if seq != n || old != *hash {
+                        return Err(Error::DuplicateMismatch);
+                    }
+                    if w.active(a)
+                        && w.generation == generation
+                        && w.owner.as_deref() == Some(id)
+                        && w.hash.as_ref() == Some(hash)
+                    {
+                        return Ok(w.view(a));
+                    }
+                    return Err(Error::Conflict);
+                }
+            }
             if !matches!(w.state(a), "accepted" | "expired") {
                 return Err(Error::Conflict);
             }
-            let mut bytes = [0; 32];
-            getrandom::fill(&mut bytes).map_err(|_| Error::Invalid("OS randomness"))?;
-            let key = canonical::hex(&bytes);
-            w.hash = Some(canonical::digest(&key));
-            secret = Some(key);
+            if let Some((op, hash)) = claim {
+                tx.execute(
+                    "INSERT INTO claim_operations VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![ws, id, n, op, w.generation + 1, hash, a.now_ms],
+                )?;
+                w.hash = Some(hash);
+            } else {
+                let mut bytes = [0; 32];
+                getrandom::fill(&mut bytes).map_err(|_| Error::Invalid("OS randomness"))?;
+                let key = canonical::hex(&bytes);
+                w.hash = Some(canonical::digest(&key));
+                secret = Some(key);
+            }
             w.generation += 1;
             w.epoch = Some(a.coordinator_epoch);
             w.owner = Some(id.into());
@@ -222,6 +264,15 @@ fn transition(
         List => return Err(Error::Invalid("work action")),
     }
     tx.execute("UPDATE work_items SET state=?1,owner=?2,generation=?3,token_hash=?4,until_ms=?5,epoch=?6 WHERE seq=?7",params![w.state,w.owner,w.generation,w.hash,w.until,w.epoch,n])?;
+    if matches!(
+        w.state.as_str(),
+        "claimed" | "running" | "completed" | "failed"
+    ) {
+        tx.execute(
+            "UPDATE execution_intents SET attempt_state=?1,updated_at_ms=?2 WHERE seq=?3",
+            params![w.state, a.now_ms, n],
+        )?;
+    }
     let mut result = w.view(a);
     if let Some(key) = secret {
         result["lease_token"] = object!(key);
@@ -264,6 +315,7 @@ impl Store {
             if changed != 1 {
                 return Err(Error::Conflict);
             }
+            tx.execute("UPDATE execution_intents SET attempt_state='failed',updated_at_ms=?1 WHERE seq=?2", params![a.now_ms,seq])?;
             let record = object!({
                 "seq":seq,"actor":p.peer_id,"epoch":a.coordinator_epoch,
                 "prior_state":prior,"timestamp_ms":a.now_ms,"state":"failed","external_stop_confirmed":false,
@@ -395,4 +447,63 @@ pub(super) fn claimable_count(
         AND (w.state='accepted' OR (w.state IN ('claimed','running') AND (w.epoch IS NOT ?4 OR coalesce(w.until_ms,0)<=?5)))
         AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||w.room_id) AND meta_value='1')",
         params![p.peer_id.as_str(),room.map(RoomId::canonical),p.tier as u8,a.coordinator_epoch,a.now_ms],|r|r.get(0))?)
+}
+
+pub(super) fn mark(
+    tx: &Transaction<'_>,
+    p: &Principal,
+    a: &CommitAuthority,
+    room: &RoomId,
+    session: ChannelSession,
+    seq: Seq,
+) -> Result<()> {
+    transition(
+        tx,
+        p,
+        a,
+        room,
+        session,
+        WorkOp {
+            action: WorkAction::Mark,
+            seq: Some(seq),
+            token: None,
+            claim: None,
+        },
+    )?;
+    Ok(())
+}
+impl Store {
+    pub(super) fn claim_op(
+        &mut self,
+        a: &CommitAuthority,
+        room: &RoomId,
+        seq: Seq,
+        op: String,
+        hash: String,
+    ) -> Result<Value> {
+        execution::valid_id(&op)?;
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(Error::Invalid("expected a lowercase SHA-256 digest"));
+        }
+        let session = self.session;
+        self.write(a, |tx, p| {
+            transition(
+                tx,
+                p,
+                a,
+                room,
+                session,
+                WorkOp {
+                    action: WorkAction::Claim,
+                    seq: Some(seq),
+                    token: None,
+                    claim: Some((op, hash)),
+                },
+            )
+        })
+    }
 }

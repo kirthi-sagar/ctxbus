@@ -117,9 +117,15 @@ pub struct HeartbeatAck {
     pub head: Seq,
     pub epoch: u64,
     pub ready: bool,
+    #[serde(flatten, default)]
+    pub wire: WireInfo,
 }
 #[derive(Clone, Serialize, Deserialize)]
 enum Op {
+    Execution {
+        session: String,
+        request: Box<Op>,
+    },
     RotateDashboard {
         epoch: u64,
     },
@@ -227,6 +233,14 @@ enum Reply {
     Profile {
         epoch: u64,
         role: EnrollmentRole,
+        #[serde(default)]
+        room: Option<RoomId>,
+        #[serde(default)]
+        tier: Option<AccessTier>,
+        #[serde(default)]
+        mode: Option<DeliveryMode>,
+        #[serde(default, flatten)]
+        wire: WireInfo,
     },
     StaleEpoch,
     Denied,
@@ -259,6 +273,66 @@ mod tests {
         };
         let signature = id.sign(&encode(&body).unwrap());
         encode(&Request { body, signature }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn authenticated_local_execution_is_scoped_per_request() {
+        let (dir, mut db, root) = fixture();
+        let mut reg = fixtures::peer("member", "A:a", AccessTier::Member);
+        let id = Identity::generate(reg.id.clone()).unwrap();
+        reg.public_key = id.public();
+        db.register_peer(&root, &reg).unwrap();
+        let session = db.issue_execution(&root, &id.peer).unwrap();
+        let wrong = db.issue_execution(&root, &root.peer_id).unwrap();
+        fixtures::submit(&mut db, &root, &message()).unwrap();
+        let hub = Hub::new(
+            db,
+            Authority::initialize(&dir.path().join("ca")).unwrap(),
+            root.peer_id,
+        );
+        let call = |op| hub.clone().dispatch(Remote::Local, frame(&id, op));
+        let bind = |session, op| Op::Execution {
+            session,
+            request: Box::new(op),
+        };
+        assert!(matches!(
+            call(bind(wrong, Op::Profile)).await,
+            Reply::Denied
+        ));
+        let response = call(bind(session.clone(), Op::Profile)).await;
+        let profile: Reply = decode(&encode(&response).unwrap()).unwrap();
+        assert!(
+            matches!(profile,Reply::Profile{wire,..} if wire.schema_version==6 && wire.capabilities.contains(&"submit".to_string()))
+        );
+        let room = |r| Op::Room {
+            epoch: 1,
+            request: Box::new(r),
+        };
+        let Reply::Room(page) = call(bind(
+            session.clone(),
+            room(store::RoomRequest::Events { after: 0, limit: 5 }),
+        ))
+        .await
+        else {
+            panic!("missing page")
+        };
+        let receipt = page["page_receipt"].as_str().unwrap();
+        let ack = || {
+            room(store::RoomRequest::AckPage {
+                page_receipt: receipt.to_owned(),
+                seq: 1,
+                receipt: None,
+            })
+        };
+        assert!(matches!(call(ack()).await, Reply::Denied));
+        assert!(matches!(call(bind(session.clone(),ack())).await,Reply::Room(v) if v==true));
+        assert!(
+            fixtures::raw(&dir)
+                .prepare("SELECT 1 FROM session_taint WHERE peer_id='member' AND session_id=?1")
+                .unwrap()
+                .exists([session])
+                .unwrap()
+        );
     }
 
     async fn enrolled(hub: &Arc<Hub>, name: &str) -> (Identity, Vec<u8>, Token, DeviceId) {
@@ -904,3 +978,22 @@ mod client_tests {
 
 // Shared stream interfaces used by the replication transport.
 pub use futures_util::{Stream, StreamExt};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WireInfo {
+    pub wire_revision: u32,
+    pub schema_version: i64,
+    pub capabilities: Vec<String>,
+}
+impl WireInfo {
+    pub fn current() -> Self {
+        Self {
+            wire_revision: 1,
+            schema_version: Store::SCHEMA_VERSION,
+            capabilities: ["submit", "claim_op", "ack_page", "journal"]
+                .map(String::from)
+                .to_vec(),
+        }
+    }
+}

@@ -36,8 +36,13 @@ pub enum Failure {
 pub type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Clone)]
+enum TerminalBackend {
+    Offline(Writer),
+    Ipc(Arc<tokio::sync::Mutex<ctxbus_transport::Session>>, u64),
+}
+#[derive(Clone)]
 pub struct Terminal {
-    writer: Writer,
+    backend: TerminalBackend,
     identity: Arc<Identity>,
     actor: Principal,
 }
@@ -64,10 +69,37 @@ impl Terminal {
             })
             .await?;
         Ok(Self {
-            writer,
+            backend: TerminalBackend::Offline(writer),
             identity,
             actor,
         })
+    }
+    pub async fn ipc(
+        mut session: ctxbus_transport::Session,
+        identity: Arc<Identity>,
+        execution: Option<String>,
+    ) -> Result<Self> {
+        let (actor, epoch) = session.local_actor(execution).await?;
+        if actor.peer_id != identity.peer {
+            return Err(Error::Denied.into());
+        }
+        Ok(Self {
+            actor,
+            identity,
+            backend: TerminalBackend::Ipc(Arc::new(tokio::sync::Mutex::new(session)), epoch),
+        })
+    }
+    async fn request(&self, r: store::RoomRequest) -> Result<Value> {
+        if let TerminalBackend::Ipc(session, epoch) = &self.backend {
+            return Ok(session.lock().await.room_request(*epoch, r).await?);
+        }
+        let key = self.identity.public();
+        self.run(move |db, a, _| {
+            db.room_request_verified(a, r, |_, data, sig| {
+                ctxbus_transport::verify(&key, data, sig)
+            })
+        })
+        .await
     }
     pub fn room(&self) -> &RoomId {
         &self.actor.room
@@ -84,8 +116,10 @@ impl Terminal {
     ) -> Result<T> {
         let key = self.identity.public();
         let actor = self.actor.clone();
-        Ok(self
-            .writer
+        let TerminalBackend::Offline(writer) = &self.backend else {
+            return Err(Error::Invalid("in-process adapter operation only").into());
+        };
+        Ok(writer
             .execute(Priority::P2, move |db, admin| {
                 let live = db.registered_peer(&actor.peer_id, &key)?;
                 if live.room != actor.room || live.mode != actor.mode || live.tier != actor.tier {
@@ -100,7 +134,16 @@ impl Terminal {
             .await?)
     }
     fn envelope(&self, h: Handoff, kind: EventKind) -> Result<Envelope> {
-        Self::signed(&self.actor, &self.identity, self.writer.epoch(), h, kind)
+        Self::signed(
+            &self.actor,
+            &self.identity,
+            match &self.backend {
+                TerminalBackend::Offline(w) => w.epoch(),
+                TerminalBackend::Ipc(_, epoch) => *epoch,
+            },
+            h,
+            kind,
+        )
     }
     fn signed(
         p: &Principal,
@@ -153,6 +196,15 @@ impl Terminal {
         Ok(e)
     }
     async fn commit(&self, e: Envelope) -> Result<CommitOutcome> {
+        if let TerminalBackend::Ipc(session, _) = &self.backend {
+            let ack = session.lock().await.send(&e).await?;
+            return Ok(CommitOutcome {
+                seq: ack.seq,
+                duplicate: ack.duplicate,
+                event_id: ack.event_id,
+                correlation_id: ack.correlation_id,
+            });
+        }
         let key = self.identity.public();
         self.run(move |db, a, _| {
             db.commit(a, &e, |_, data, sig| {

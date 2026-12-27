@@ -207,6 +207,13 @@ fn table(v: &Value, wide: bool) {
         );
     }
 }
+pub fn submit(v: &Value) {
+    println!(
+        "{}\nOperation {}",
+        v["display_block"].as_str().unwrap_or_default(),
+        v["client_op_id"]
+    );
+}
 pub fn work(v: &Value) {
     if v["external_stop_confirmed"] == false {
         println!(

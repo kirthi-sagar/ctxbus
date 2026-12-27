@@ -523,3 +523,33 @@ impl Writer {
         rx.await.map_err(|_| Fault::Closed)?
     }
 }
+
+// The running CLI hub uses standalone mode. Never bypass replication by
+// executing an opaque transport operation directly on a replicated store.
+impl ctxbus_transport::StoreBackend for Writer {
+    fn execute_store(&self, job: ctxbus_transport::StoreJob) -> ctxbus_transport::Result<()> {
+        use ctxbus_transport::Failure;
+        let writer = self.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx
+            .try_send(Box::new(move |db, backend| {
+                let result = (|| {
+                    if !matches!(backend, Backend::Single) || db.epoch()? != writer.epoch {
+                        return Err(Failure::StaleEpoch);
+                    }
+                    writer.check(Priority::P2).map_err(|e| match e {
+                        Fault::Pressure => Failure::Busy,
+                        _ => Failure::StaleEpoch,
+                    })?;
+                    job(db);
+                    Ok(())
+                })();
+                let _ = tx.send(result);
+            }))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => Failure::Busy,
+                _ => Failure::Offline,
+            })?;
+        rx.recv().map_err(|_| Failure::Offline)?
+    }
+}

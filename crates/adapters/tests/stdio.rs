@@ -32,7 +32,7 @@ async fn main() {
     for inline in [false, true] {
         exercise(inline).await;
     }
-    eprintln!("test live_stdio_all_fourteen_tools ... ok");
+    eprintln!("test live_stdio_all_fifteen_tools ... ok");
 }
 
 async fn exercise(inline: bool) {
@@ -71,7 +71,7 @@ async fn exercise(inline: bool) {
     }
     let list = c.request("tools/list", json!({})).await;
     let tools = list["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     for t in tools {
         let name = t["name"].as_str().unwrap().strip_prefix("ctxbus_").unwrap();
         assert!(t["title"].as_str().is_some_and(|s| !s.trim().is_empty()));
@@ -117,6 +117,7 @@ async fn exercise(inline: bool) {
     }
     let args = json!({"text":"amber notebook","message_id":MessageId::fresh(),"intent":"review","diff_ref":"git:a1","reply_to":"A:a","correlation_id":"job"});
     let sent = c.tool("send", args.clone()).await;
+    assert!(sent["display_block"].is_string());
     assert_eq!(c.tool("send", args).await["duplicate"], true);
     assert_eq!(sent["state"], "accepted");
     let seq = sent["seq"].clone();
@@ -204,6 +205,7 @@ async fn exercise(inline: bool) {
     }
     let retry=c.request("tools/call",json!({"name":"ctxbus_publish","arguments":{"key":"api","value":"ready","expected_version":0,"intent":"tested","diff_ref":"git:b2"}})).await;
     assert_eq!(retry["isError"], true);
+    c.tool("poll", json!({})).await;
     let snapshot = c.tool("snapshot", json!({})).await;
     assert_eq!(snapshot["facts"].as_array().unwrap().len(), 2);
     for _ in 0..2 {
@@ -286,6 +288,7 @@ async fn exercise(inline: bool) {
     .await;
     let page = c.tool("poll", json!({"channel":dm})).await;
     assert_eq!(page["ackable"], true);
+    assert!(page["entries"][0]["display_block"].is_string() && page["page_receipt"].is_string());
     assert!(page["through_seq"].is_number());
     for filtered in [
         json!({"channel":dm,"query":"plan","limit":1}),
@@ -293,6 +296,7 @@ async fn exercise(inline: bool) {
     ] {
         let search = c.tool("poll", filtered).await;
         assert_eq!(search["ackable"], false);
+        assert_eq!(search.get("page_receipt"), Some(&serde_json::Value::Null));
         assert!(search["through_seq"].is_null() && search["next_after_seq"].is_number());
         assert!(
             search["search_warning"]
@@ -315,10 +319,18 @@ async fn exercise(inline: bool) {
         json!([])
     );
     assert_eq!(
-        c.tool("ack", json!({"channel":dm,"seq":page["through_seq"]}))
-            .await["acknowledged"],
+        c.tool(
+            "ack",
+            json!({"channel":dm,"seq":page["through_seq"],"page_receipt":page["page_receipt"]})
+        )
+        .await["acknowledged"],
         true
     );
+    let request = json!({"channel":dm,"client_op_id":"op","delivery_mode":"work","effect_class":"read_only","msg":"review"});
+    let submitted = c.tool("submit", request.clone()).await;
+    assert!(submitted["display_block"].is_string());
+    assert_eq!(submitted["attempt_state"], "submitted");
+    assert_eq!(submitted, c.tool("submit", request).await);
     for (name, args) in [
         ("send", json!({"channel":group,"text":"private plan"})),
         (

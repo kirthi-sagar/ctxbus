@@ -376,10 +376,10 @@ fn legacy_topic_collision_is_never_adopted_as_a_dm() {
     let scoped: Request =
         serde_json::from_value(json!({"InChannel":{"request":{"Events":{"after":0,"limit":1}}}}))
             .unwrap();
-    assert_eq!(
-        db.room_request(&c, legacy).unwrap(),
-        db.room_request(&c, scoped).unwrap()
-    );
+    let mut first = db.room_request(&c, legacy).unwrap();
+    let mut second = db.room_request(&c, scoped).unwrap();
+    assert_ne!(first["page_receipt"].take(), second["page_receipt"].take());
+    assert_eq!(first, second);
 }
 
 #[test]

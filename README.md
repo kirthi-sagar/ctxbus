@@ -182,6 +182,8 @@ ctxbus watch --once
 ctxbus send --to shared:general --intent review "Please review the changes"
 ```
 
+**Migration 0006 is forward-only. Stop the hub and clients and back up the entire workspace before upgrading. Restore that backup to roll back.** It adds execution intents, claims, page receipts and a delivery journal. Existing fact acknowledgements move to `fact_delivery_receipts`.
+
 **Before upgrading to v0.6.2, stop the hub and back up the entire workspace. Migration 0005 adds the work lease table and indexes and is forward-only. Older binaries cannot reopen an upgraded database. Restore the backup to roll back.** Update both the hub and every client before using work claims or paginated recovery.
 
 **Upgrading from v0.4.1 or earlier? Back up the workspace before opening it with v0.6.2. Migration 0004 is forward-only.** Upgrade the hub first. Updated clients send stable mutation IDs for group creation, fact publication and conflict resolution. Managed remote profiles keep a pending ID on disk for each of these operations. If the result is uncertain, retry with the same peer and identical arguments, including member order, channel and version. The hub checks access again and can return the original receipt. Changing the arguments starts a different operation. Inspect current state before doing that.
@@ -275,6 +277,8 @@ Use a distinct registration and CTXBUS_PEER in each terminal. The default identi
 A successful send records admission. The bus does not run an arbitrary command from a message. The receiving CLI polls and publishes findings. Holds block ordinary claims and new outbound dispatches while retaining history and control access. They do not undo running effects. In the operator TUI, Tab selects the room, w filters waiting terminals, h toggles room hold, H toggles global hold, n cycles conflict versions, Enter keeps the selected sibling, and q exits. Stuck means a running task has had no update for two minutes or a terminal explicitly reported that state. Hardware rows are sorted by sequence, cores, CPU score, RAM and disk. Registration alone does not establish a fresh heartbeat.
 
 ### Assigning executable work in v0.6.2
+
+Use `ctxbus submit --to general --peer T2 --client-op-id review-42 "Review the patch"` or MCP `ctxbus_submit` to admit the message and reserve it as work atomically. Retry with the same operation ID and identical arguments. The receipt confirms submission only. Direct and runner modes record intent for future execution support. When acknowledging an unfiltered `ctxbus_poll` page, pass its `page_receipt` and `through_seq` (as `seq`) to `ctxbus_ack` in the same channel and session.
 
 A normal broadcast stays a message. The sender can explicitly mark an accepted Auto message as work. Use its returned sequence, for example 42. Add `--channel <room>` to each work command for a DM or group.
 

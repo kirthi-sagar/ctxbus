@@ -47,14 +47,26 @@ struct Live {
     key: [u8; 32],
 }
 type DashboardRotation = Box<dyn Fn() -> Result<String> + Send + Sync>;
+pub type StoreJob = Box<dyn FnOnce(&mut Store) + Send>;
+/// Synchronous bridge used only from the blocking dispatch path.
+pub trait StoreBackend: Send + Sync {
+    fn execute_store(&self, job: StoreJob) -> Result<()>;
+}
+impl StoreBackend for Mutex<Store> {
+    fn execute_store(&self, job: StoreJob) -> Result<()> {
+        let mut db = self.lock().map_err(|_| Failure::Offline)?;
+        job(&mut db);
+        Ok(())
+    }
+}
 pub struct Hub {
     slots: Slots,
     dashboard: std::sync::OnceLock<DashboardRotation>,
-    db: Mutex<Store>,
+    db: Arc<dyn StoreBackend>,
     ca: Arc<Authority>,
     operator: PeerId,
     seen: Mutex<Nonces>,
-    live: Mutex<HashMap<PeerId, Live>>,
+    live: Arc<Mutex<HashMap<PeerId, Live>>>,
 }
 #[derive(Clone)]
 pub(crate) enum Remote {
@@ -63,14 +75,31 @@ pub(crate) enum Remote {
 }
 impl Hub {
     pub fn new(db: Store, ca: Authority, operator: PeerId) -> Arc<Self> {
+        Self::with_backend(Arc::new(Mutex::new(db)), ca, operator)
+    }
+    fn access<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.db.execute_store(Box::new(move |db| {
+            let _ = tx.send(f(db));
+        }))?;
+        rx.recv().map_err(|_| Failure::Offline)?
+    }
+    pub fn with_backend(
+        backend: Arc<dyn StoreBackend>,
+        ca: Authority,
+        operator: PeerId,
+    ) -> Arc<Self> {
         Arc::new(Self {
             slots: Arc::new(tokio::sync::Semaphore::new(ADMISSION_LIMIT)),
             dashboard: Default::default(),
-            db: Mutex::new(db),
+            db: backend,
             ca: Arc::new(ca),
             operator,
             seen: Mutex::default(),
-            live: Mutex::default(),
+            live: Default::default(),
         })
     }
     pub fn dashboard_rotation(
@@ -82,8 +111,9 @@ impl Hub {
             .map_err(|_| Failure::Protocol)
     }
     pub fn revoke(&self, cert: &[u8]) -> Result<()> {
-        let _lock = self.db.lock().map_err(|_| Failure::Offline)?;
-        self.ca.revoke(cert)
+        let ca = self.ca.clone();
+        let cert = cert.to_vec();
+        self.access(move |_| ca.revoke(&cert))
     }
     pub fn token(&self, address: SocketAddr, role: EnrollmentRole, ttl_ms: i64) -> Result<Token> {
         self.scoped_token(address, role, ttl_ms, None)
@@ -95,45 +125,52 @@ impl Hub {
         ttl_ms: i64,
         room: Option<&RoomId>,
     ) -> Result<Token> {
-        let mut db = self.db.lock().map_err(|_| Failure::Offline)?;
-        let auth = CommitAuthority {
-            peer_id: self.operator.clone(),
-            now_ms: now(),
-            coordinator_epoch: db.epoch()?,
-        };
-        let secret = db.issue_scoped_token(
-            &auth,
-            role,
-            &Sha256::digest(&self.ca.root).into(),
-            ttl_ms,
-            room,
-        )?;
-        Ok(Token {
-            address,
-            workspace: db.workspace().clone(),
-            root: self.ca.root.clone(),
-            fingerprint: canonical::digest(&self.ca.root),
-            secret: secret.0,
+        let operator = self.operator.clone();
+        let ca = self.ca.clone();
+        let room = room.cloned();
+        self.access(move |db| {
+            let auth = CommitAuthority {
+                peer_id: operator,
+                now_ms: now(),
+                coordinator_epoch: db.epoch()?,
+            };
+            let secret = db.issue_scoped_token(
+                &auth,
+                role,
+                &Sha256::digest(&ca.root).into(),
+                ttl_ms,
+                room.as_ref(),
+            )?;
+            Ok(Token {
+                address,
+                workspace: db.workspace().clone(),
+                root: ca.root.clone(),
+                fingerprint: canonical::digest(&ca.root),
+                secret: secret.0,
+            })
         })
     }
     pub fn eligible(&self, id: &PeerId) -> bool {
-        let Ok(db) = self.db.lock() else { return false };
-        let Ok(live) = self.live.lock() else {
-            return false;
-        };
-        live.get(id).is_some_and(|l| {
-            l.seen.elapsed() <= Duration::from_secs(6)
-                && db.epoch().ok() == Some(l.report.epoch)
-                && db.head().ok() == Some(l.report.applied_seq)
-                && db
-                    .registered_peer(id, &l.key)
-                    .is_ok_and(|p| p.mode == DeliveryMode::Auto)
-                && l.leaf
-                    .as_ref()
-                    .is_none_or(|cert| self.ca.check_leaf(cert, &l.key).is_ok())
+        let live = self.live.clone();
+        let ca = self.ca.clone();
+        let id = id.clone();
+        self.access(move |db| {
+            let live = live.lock().map_err(|_| Failure::Offline)?;
+            Ok(live.get(&id).is_some_and(|l| {
+                l.seen.elapsed() <= Duration::from_secs(6)
+                    && db.epoch().ok() == Some(l.report.epoch)
+                    && db.head().ok() == Some(l.report.applied_seq)
+                    && db
+                        .registered_peer(&id, &l.key)
+                        .is_ok_and(|p| p.mode == DeliveryMode::Auto)
+                    && l.leaf
+                        .as_ref()
+                        .is_none_or(|cert| ca.check_leaf(cert, &l.key).is_ok())
+            }))
         })
+        .unwrap_or(false)
     }
-    fn handle(&self, remote: Remote, req: Request) -> Result<Reply> {
+    fn handle(self: Arc<Self>, remote: Remote, req: Request) -> Result<Reply> {
         let b = req.body;
         if now().abs_diff(b.at) > 60_000 || !verify(&b.key, &encode(&b)?, &req.signature) {
             return Err(Failure::Auth);
@@ -142,7 +179,27 @@ impl Hub {
             let mut seen = self.seen.lock().map_err(|_| Failure::Offline)?;
             seen.accept(b.nonce, Instant::now())?;
         }
-        let mut db = self.db.lock().map_err(|_| Failure::Offline)?;
+        let hub = self.clone();
+        self.access(move |db| {
+            let mut b = b;
+            if let Op::Execution { session, request } = b.op {
+                if !matches!(remote, Remote::Local)
+                    || !matches!(
+                        *request,
+                        Op::Profile | Op::Send(_) | Op::Room { .. } | Op::RoomMore { .. }
+                    )
+                {
+                    return Err(Failure::Auth);
+                }
+                db.registered_peer(&b.peer, &b.key)?;
+                b.op = *request;
+                return db
+                    .with_execution(&b.peer.clone(), &session, |db| hub.process(db, remote, b))?;
+            }
+            hub.process(db, remote, b)
+        })
+    }
+    fn process(&self, db: &mut Store, remote: Remote, b: Body) -> Result<Reply> {
         let epoch = db.epoch()?;
         let auth = CommitAuthority {
             peer_id: b.peer.clone(),
@@ -260,7 +317,9 @@ impl Hub {
                     return Err(Failure::StaleEpoch);
                 }
                 let may_page = pageable(&request);
-                let value = db.room_request(&auth, *request)?;
+                let value = db.room_request_verified(&auth, *request, |_, data, sig| {
+                    verify(&b.key, data, sig)
+                })?;
                 room_frame(value, may_page, 0, None)
             }
             Op::RoomMore {
@@ -277,16 +336,22 @@ impl Hub {
                 }
                 // Recheck signature, ACLs and content taint for every fragment.
                 room_frame(
-                    db.room_request(&auth, *request)?,
+                    db.room_request_verified(&auth, *request, |_, data, sig| {
+                        verify(&b.key, data, sig)
+                    })?,
                     true,
                     offset,
                     Some(digest),
                 )
             }
-            Op::RetirementStatus => Err(Failure::Auth),
+            Op::Execution { .. } | Op::RetirementStatus => Err(Failure::Auth),
             Op::Profile => Ok(Reply::Profile {
                 epoch,
                 role: db.enrollment_role(&b.peer)?,
+                room: Some(peer.room),
+                tier: Some(peer.tier),
+                mode: Some(peer.mode),
+                wire: WireInfo::current(),
             }),
             Op::Send(e) => {
                 if !verify(&b.key, &e.signing_bytes()?, &e.signature) {
@@ -378,7 +443,12 @@ impl Hub {
                         key: b.key,
                     },
                 );
-                Ok(Reply::Beat(HeartbeatAck { epoch, head, ready }))
+                Ok(Reply::Beat(HeartbeatAck {
+                    epoch,
+                    head,
+                    ready,
+                    wire: WireInfo::current(),
+                }))
             }
             Op::Revoke {
                 epoch: expected,
@@ -770,6 +840,8 @@ pub(crate) fn pageable(r: &store::RoomRequest) -> bool {
         | Recent
         | Snapshot { .. }
         | SnapshotPage { .. }
+        | Search { .. }
+        | Journal { .. }
         | Events { .. }
         | Status { state: None }
         | Work {

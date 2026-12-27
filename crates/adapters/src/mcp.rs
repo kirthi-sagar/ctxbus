@@ -143,6 +143,7 @@ struct Resolve {
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
 struct Ack {
+    page_receipt: Option<String>,
     channel: Option<String>,
     seq: u64,
     source_room: Option<String>,
@@ -192,7 +193,7 @@ struct Group {
 }
 
 #[derive(Clone)]
-pub struct Server(Backend);
+pub struct Server(Backend, Arc<Mutex<std::collections::BTreeMap<String, u64>>>);
 #[derive(Clone)]
 enum Backend {
     Local(Terminal),
@@ -206,10 +207,95 @@ fn protected(v: &Value) -> BusResult<Value> {
     Ok(render(v, serde_json::from_value(v["taint_level"].clone())?))
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct SubmitArgs {
+    pub channel: Option<String>,
+    pub peer: Option<String>,
+    pub delivery_mode: String,
+    pub effect_class: String,
+    pub allow_slash: Option<String>,
+    pub client_op_id: String,
+    pub reply_to_seq: Option<u64>,
+    pub correlation_id: Option<String>,
+    pub msg: String,
+}
 impl Server {
+    fn scope_id(&self, name: Option<&str>) -> BusResult<String> {
+        Ok(match name {
+            Some(n) => self.resolve(n)?.canonical(),
+            None => match &self.0 {
+                Backend::Local(t) => t.room(),
+                Backend::Remote { actor, .. } => &actor.room,
+            }
+            .canonical(),
+        })
+    }
+    pub async fn submit(&self, x: SubmitArgs) -> BusResult<Value> {
+        let actor = match &self.0 {
+            Backend::Local(t) => &t.actor,
+            Backend::Remote { actor, .. } => actor,
+        };
+        // Stable operation-scoped message coordinates across process retries.
+        let mut id = canonical::digest(serde_json::to_vec(&(
+            "submit",
+            actor.room.workspace(),
+            &actor.peer_id,
+            &x.client_op_id,
+        ))?)[..32]
+            .to_owned();
+        id.replace_range(12..13, "7");
+        id.replace_range(16..17, "8");
+        let h = Handoff {
+            text: x.msg,
+            message_id: Some(serde_json::from_value(json!(id))?),
+            to_room: x.channel.as_deref().map(|n| self.resolve(n)).transpose()?,
+            target_peer_id: x
+                .peer
+                .as_deref()
+                .map(ctxbus_core::PeerId::new)
+                .transpose()?,
+            correlation_id: x
+                .correlation_id
+                .as_deref()
+                .map(ctxbus_core::CorrelationId::new)
+                .transpose()?,
+            reply_to_seq: x.reply_to_seq,
+            ..Default::default()
+        };
+        let kind = crate::EventKind::UserInput;
+        let e = match &self.0 {
+            Backend::Local(t) => t.envelope(h, kind)?,
+            Backend::Remote {
+                actor,
+                identity,
+                session,
+            } => Terminal::signed(actor, identity, session.lock().await.1, h, kind)?,
+        };
+        let room = e.to_room.canonical();
+        let text = ctxbus_core::scrub::SecretScrubber.scrub_text(&e.payload.text);
+        let mut v = self
+            .scoped(
+                x.channel,
+                R::Submit {
+                    client_op_id: x.client_op_id,
+                    delivery_mode: x.delivery_mode,
+                    effect_class: x.effect_class,
+                    allow_slash: x.allow_slash,
+                    envelope: Box::new(e),
+                },
+            )
+            .await?;
+        v["display_block"] = json!(ctxbus_core::display_block::format_block(
+            &format!("Submitted to {room} seq {}", v["seq"]),
+            &text
+        ));
+        Ok(v)
+    }
     pub fn new(t: Terminal) -> BusResult<Self> {
         t.automatic()?;
-        Ok(Self(Backend::Local(t)))
+        Ok(Self(Backend::Local(t), Default::default()))
     }
     pub async fn remote(
         mut session: Session,
@@ -232,15 +318,18 @@ impl Server {
             tier: AccessTier::Member,
             mode: DeliveryMode::Auto,
         };
-        Ok(Self(Backend::Remote {
-            session: Arc::new(Mutex::new((session, epoch))),
-            identity,
-            actor,
-        }))
+        Ok(Self(
+            Backend::Remote {
+                session: Arc::new(Mutex::new((session, epoch))),
+                identity,
+                actor,
+            },
+            Default::default(),
+        ))
     }
     async fn request(&self, r: R) -> BusResult<Value> {
         match &self.0 {
-            Backend::Local(t) => t.run(move |db, a, _| db.room_request(a, r)).await,
+            Backend::Local(t) => t.request(r).await,
             Backend::Remote { session, .. } => {
                 let mut guard = session.lock().await;
                 let (client, epoch) = &mut *guard;
@@ -286,6 +375,10 @@ impl Server {
                 (e, v)
             }
         };
+        receipt["display_block"] = json!(ctxbus_core::display_block::format_block(
+            &format!("Sent to {} seq {}", e.to_room.canonical(), receipt["seq"]),
+            &ctxbus_core::scrub::SecretScrubber.scrub_text(&e.payload.text)
+        ));
         receipt["state"] = json!("accepted");
         receipt["message_id"] = json!(e.message_id);
         if receipt["correlation_id"].is_null() {
@@ -448,11 +541,16 @@ impl Server {
             .await,
         )
     }
+    /// Atomically submit executable work. Retry with identical fields and client_op_id.
+    #[tool(title="Submit work",annotations(read_only_hint=false,destructive_hint=false,idempotent_hint=true,open_world_hint=false),output_schema=schema(json!({"seq":{"type":"integer"},"message_id":{"type":"string"},"correlation_id":{"type":"string"},"client_op_id":{"type":"string"},"delivery_mode":{"type":"string"},"effect_class":{"type":"string"},"attempt_state":{"type":"string"},"display_block":{"type":"string"}})))]
+    async fn ctxbus_submit(&self, Parameters(x): Parameters<SubmitArgs>) -> Output {
+        output(self.submit(x).await)
+    }
     /// Send a signed request. Reuse message_id only for an identical retry.
     #[tool(
         title="Send a room message",
         annotations(read_only_hint=false, destructive_hint=false, idempotent_hint=false, open_world_hint=false),
-        output_schema=schema(json!({"state":{"type":"string"},"message_id":{"type":"string"},"correlation_id":{"type":"string"},"seq":{"type":"integer"},"event_id":{"type":"string"},"duplicate":{"type":"boolean"}}))
+        output_schema=schema(json!({"display_block":{"type":"string"},"state":{"type":"string"},"message_id":{"type":"string"},"correlation_id":{"type":"string"},"seq":{"type":"integer"},"event_id":{"type":"string"},"duplicate":{"type":"boolean"}}))
     )]
     async fn ctxbus_send(&self, Parameters(x): Parameters<SendArgs>) -> Output {
         let result = async {
@@ -497,21 +595,21 @@ impl Server {
     #[tool(
         title="Read room events",
         annotations(read_only_hint=true, destructive_hint=false, idempotent_hint=true, open_world_hint=false),
-        output_schema=schema(json!({"gap_through_seq":{"type":["integer","null"]},"snapshot_required":{"type":"boolean"},"next_after_seq":{"type":["integer","null"]},"oversized":{"type":"array"},"cancellation_requested":{"type":"object"},"budget":{"type":"object"},"warning":{"type":["string","null"]},"through_seq":{"type":["integer","null"]},"ackable":{"type":"boolean"},"search_warning":{"type":["string","null"]},"claimable_work_count":{"type":"integer"},"confidence":{"type":"string","enum":["supported","related","no_answer"]},"entries":{"type":"array","items":{"type":"object"}}}))
+        output_schema=schema(json!({"page_receipt":{"type":["string","null"]},"gap_through_seq":{"type":["integer","null"]},"snapshot_required":{"type":"boolean"},"next_after_seq":{"type":["integer","null"]},"oversized":{"type":"array"},"cancellation_requested":{"type":"object"},"budget":{"type":"object"},"warning":{"type":["string","null"]},"through_seq":{"type":["integer","null"]},"ackable":{"type":"boolean"},"search_warning":{"type":["string","null"]},"claimable_work_count":{"type":"integer"},"confidence":{"type":"string","enum":["supported","related","no_answer"]},"entries":{"type":"array","items":{"type":"object"}}}))
     )]
     async fn ctxbus_poll(&self, Parameters(x): Parameters<Poll>) -> Output {
         let result = async {
-            let mut page = self
-                .scoped(
-                    x.channel,
-                    R::Events {
-                        after: x.after_seq.unwrap_or(0),
-                        limit: x.limit.unwrap_or(100),
-                    },
-                )
-                .await?;
+            let filtered = x.query.is_some() || x.correlation_id.is_some();
+            let after = x.after_seq.unwrap_or(0);
+            let limit = x.limit.unwrap_or(100);
+            let scope = self.scope_id(x.channel.as_deref())?;
+            let request = if filtered { R::Search { after, limit } } else { R::Events { after, limit } };
+            let mut page = self.scoped(x.channel, request).await?;
             let events: Vec<store::ContextEvent> = serde_json::from_value(page["events"].take())?;
-            let filtered=x.query.is_some() || x.correlation_id.is_some(); let query = x.query.unwrap_or_default().trim().to_lowercase();
+            if !filtered && page["ackable"] == true && let Some(n) = page["through_seq"].as_u64() {
+                self.1.lock().await.insert(scope, n);
+            }
+            let query = x.query.unwrap_or_default().trim().to_lowercase();
             let entries = events
                 .iter()
                 .filter(|e| {
@@ -519,7 +617,17 @@ impl Server {
                         e.correlation_id.as_ref().is_some_and(|c| c.as_str() == id)
                     })
                 })
-                .filter_map(|e| recall(e, &query))
+                .filter_map(|e| {
+                    let mut entry = recall(e, &query)?;
+                    if !filtered {
+                        let data = &entry["data"];
+                        let body = data.pointer("/payload/text").and_then(Value::as_str)
+                            .or_else(|| data.as_str()).map(str::to_owned).unwrap_or_else(|| data.to_string());
+                        let header = format!("{} from {} seq {}", e.room_id.canonical(), e.origin_peer_id, e.seq);
+                        entry["display_block"] = json!(ctxbus_core::display_block::format_block(&header, &body));
+                    }
+                    Some(entry)
+                })
                 .collect::<Vec<_>>();
             let confidence = if entries.is_empty() {
                 "no_answer"
@@ -532,7 +640,7 @@ impl Server {
                 "gap_through_seq":page["gap_through_seq"],"snapshot_required":page["snapshot_required"],"next_after_seq":page["next_after_seq"],"oversized":page["oversized"],"cancellation_requested":page["cancellation_requested"],
                 "budget":page["budget"],
                 "warning":if page["budget"]["room_capped"]==true {Some("budget_exhausted: room emergency cap reached")}else if page["budget_exhausted"]==true{Some("budget_exhausted: conversation limit reached. Other conversations can still wake.")}else{None},
-                "ackable":!filtered,"through_seq":(!filtered).then_some(&page["through_seq"]),
+                "page_receipt":page["page_receipt"],"ackable":!filtered && page["ackable"]==true,"through_seq":(!filtered).then_some(&page["through_seq"]),
                 "claimable_work_count":page["claimable_work_count"],
                 "search_warning":filtered.then_some("Search only. Never pass a filtered page cursor to ctxbus_ack. Continue searching with next_after_seq."),
                 "confidence":confidence,
@@ -652,12 +760,33 @@ impl Server {
                     (Some(r), Some(k)) => Some((self.resolve(&r)?, FactKey::new(&k)?)),
                     _ => return Err(Error::Invalid("receipt").into()),
                 };
+                if x.page_receipt.is_none()
+                    && receipt.is_none()
+                    && self
+                        .1
+                        .lock()
+                        .await
+                        .get(&self.scope_id(x.channel.as_deref())?)
+                        != Some(&x.seq)
+                {
+                    return Err(
+                        Error::Invalid("poll an unfiltered page before acknowledgement").into(),
+                    );
+                }
                 let acknowledged = self
                     .scoped(
                         x.channel,
-                        R::Ack {
-                            seq: x.seq,
-                            receipt,
+                        if let Some(page_receipt) = x.page_receipt {
+                            R::AckPage {
+                                seq: x.seq,
+                                receipt,
+                                page_receipt,
+                            }
+                        } else {
+                            R::Ack {
+                                seq: x.seq,
+                                receipt,
+                            }
                         },
                     )
                     .await?;

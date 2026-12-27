@@ -28,6 +28,26 @@ pub enum Command {
     Relay(Relay),
     /// List this peer's channels and unread counts.
     Channels,
+    /// Atomically submit work. Reuse --client-op-id for identical retries.
+    Submit {
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long,default_value="work",value_parser=["work","direct","runner"])]
+        mode: String,
+        #[arg(long,default_value="read-only",value_parser=["read-only","staged-patch","external-approval"])]
+        effect: String,
+        #[arg(long)]
+        allow_slash: Option<String>,
+        #[arg(long)]
+        client_op_id: Option<String>,
+        #[arg(long)]
+        reply_to_seq: Option<u64>,
+        #[arg(long)]
+        correlation_id: Option<String>,
+        msg: String,
+    },
     /// Mark your own admitted message as work or manage an exclusive 60s lease.
     Work {
         #[arg(value_parser=["mark","list","claim","renew","complete","fail","cancel","reconcile","abandon"])]

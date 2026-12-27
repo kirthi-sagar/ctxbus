@@ -1,0 +1,167 @@
+use super::*;
+
+pub(super) fn valid_id(s: &str) -> Result<()> {
+    if s.is_empty()
+        || s.len() > 128
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+    {
+        return Err(Error::Invalid("operation identifier"));
+    }
+    SecretScrubber.safe_identifier(s)
+}
+
+#[derive(Serialize)]
+pub(super) struct Intent {
+    id: String,
+    mode: String,
+    effect: String,
+    slash: Option<String>,
+}
+impl Intent {
+    pub fn new(id: String, mode: String, effect: String, slash: Option<String>) -> Result<Self> {
+        valid_id(&id)?;
+        if !matches!(mode.as_str(), "work" | "runner" | "direct")
+            || !matches!(
+                effect.as_str(),
+                "read_only" | "staged_patch" | "external_approval"
+            )
+        {
+            return Err(Error::Invalid("execution mode or effect"));
+        }
+        if let Some(s) = &slash {
+            valid_id(s.strip_prefix('/').unwrap_or(s))?
+        }
+        Ok(Self {
+            id,
+            mode,
+            effect,
+            slash,
+        })
+    }
+    fn hash(&self, envelope_hash: &str) -> Result<String> {
+        Ok(canonical::digest(json(&(self, envelope_hash))?))
+    }
+    pub fn check(
+        &self,
+        tx: &Transaction<'_>,
+        p: &Principal,
+        e: &Envelope,
+        hash: &str,
+        tier: AccessTier,
+    ) -> Result<()> {
+        let room = e.to_room.canonical();
+        let existing:Option<(String,Seq,u8)>=tx.query_row("SELECT i.request_hash,i.seq,w.visibility FROM execution_intents i JOIN work_items w USING(seq) WHERE i.workspace_id=?1 AND i.origin=?2 AND i.client_op_id=?3",params![e.workspace_id.as_str(),p.peer_id.as_str(),self.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        if let Some((prior, seq, visibility)) = existing {
+            if prior != self.hash(hash)? {
+                return Err(Error::DuplicateMismatch);
+            }
+            if seq <= channels::joined(tx, &p.peer_id, &e.to_room)? || visibility < tier as u8 {
+                return Err(Error::Denied);
+            }
+        } else {
+            if operator::held(tx, &room)? {
+                return Err(Error::Held);
+            }
+            if tx
+                .prepare("SELECT 1 FROM event_keys WHERE idempotency_key=?1")?
+                .exists([&e.idempotency_key])?
+            {
+                return Err(Error::DuplicateMismatch);
+            }
+        }
+        Ok(())
+    }
+    pub fn insert(
+        &self,
+        tx: &Transaction<'_>,
+        a: &CommitAuthority,
+        e: &Envelope,
+        out: &CommitOutcome,
+        hash: &str,
+    ) -> Result<()> {
+        let ws = e.workspace_id.as_str();
+        let room = e.to_room.canonical();
+        tx.execute("INSERT INTO execution_intents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'submitted','none',?10,?10)",params![out.seq,ws,room,self.id,self.hash(hash)?,a.peer_id.as_str(),self.mode,self.effect,self.slash,a.now_ms])?;
+        let mode = if self.mode == "work" {
+            "hub"
+        } else {
+            &self.mode
+        };
+        tx.execute("INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms) VALUES(?1,?2,?3,?4,?5,'submitted','accepted',?6,?7)",params![ws,room,out.seq,a.peer_id.as_str(),mode,e.taint_level.as_str(),a.now_ms])?;
+        Ok(())
+    }
+    pub fn receipt(&self, e: &Envelope, out: CommitOutcome) -> Result<Value> {
+        Ok(
+            object!({"seq":out.seq,"message_id":e.message_id,"correlation_id":out.correlation_id,"client_op_id":self.id,"delivery_mode":self.mode,"effect_class":self.effect,"attempt_state":"submitted"}),
+        )
+    }
+}
+impl Store {
+    pub(super) fn journal(&self, p: &Principal, room: &RoomId, seq: Option<Seq>) -> Result<Value> {
+        let mut stmt=self.db.prepare("SELECT j.id,j.seq,j.peer_id,j.mode,j.phase,j.detail,j.taint_level,j.created_at_ms FROM delivery_journal j JOIN work_items w USING(workspace_id,room_id,seq) JOIN room_acl a USING(workspace_id,room_id) JOIN peers p ON p.peer_id=a.peer_id AND p.workspace_id=a.workspace_id
+          WHERE j.workspace_id=?1 AND j.room_id=?2 AND a.peer_id=?3 AND (?4 IS NULL OR j.seq=?4)
+          AND a.revoked_at_ms IS NULL AND p.revoked_at_ms IS NULL AND json_extract(a.capabilities_json,'$.read')
+          AND j.seq>a.joined_seq AND w.visibility>=max(a.access_tier,p.access_tier)
+          AND (w.recipient IS NULL OR w.recipient=a.peer_id OR w.origin=a.peer_id)
+          ORDER BY j.id DESC LIMIT 64")?;
+        let rows=stmt.query_map(params![room.workspace().as_str(),room.canonical(),p.peer_id.as_str(),seq],|r|Ok(object!({"id":r.get::<_,u64>(0)?,"seq":r.get::<_,Seq>(1)?,"peer_id":r.get::<_,String>(2)?,"mode":r.get::<_,String>(3)?,"phase":r.get::<_,String>(4)?,"detail":r.get::<_,String>(5)?,"taint_level":r.get::<_,Option<String>>(6)?,"created_at_ms":r.get::<_,i64>(7)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(object!(rows))
+    }
+    pub(super) fn page_receipt(
+        &mut self,
+        a: &CommitAuthority,
+        room: &RoomId,
+        after: Seq,
+        through: Seq,
+        scope: (AccessTier, Seq),
+    ) -> Result<String> {
+        let session = self.session.0.to_string();
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).map_err(|_| Error::Invalid("OS randomness"))?;
+        let token = canonical::hex(&bytes);
+        self.write(a, |tx, p| {
+            let access = policy(tx, p, room)?;
+            if !access.capabilities.read
+                || (access.tier, channels::joined(tx, &p.peer_id, room)?) != scope
+            {
+                return Err(Error::Denied);
+            }
+            tx.execute(
+                "INSERT INTO delivery_receipts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL)",
+                params![
+                    canonical::digest(&token),
+                    room.workspace().as_str(),
+                    room.canonical(),
+                    p.peer_id.as_str(),
+                    session,
+                    a.coordinator_epoch,
+                    access.tier as u8,
+                    channels::joined(tx, &p.peer_id, room)?,
+                    after,
+                    through,
+                    a.now_ms
+                ],
+            )?;
+            Ok(token)
+        })
+    }
+    pub(super) fn ack_page(
+        &mut self,
+        a: &CommitAuthority,
+        room: &RoomId,
+        seq: Seq,
+        token: &str,
+    ) -> Result<bool> {
+        let session = self.session.0.to_string();
+        self.write(a,|tx,p|{
+            let access=policy(tx,p,room)?;
+            if !access.capabilities.read || tx.execute("UPDATE delivery_receipts SET consumed_at_ms=coalesce(consumed_at_ms,?1)
+             WHERE receipt_hash=?2 AND workspace_id=?3 AND room_id=?4 AND peer_id=?5 AND session_id=?6 AND epoch=?7
+             AND access_tier>=?8 AND joined_seq=?9 AND through_seq=?10",params![a.now_ms,canonical::digest(token),room.workspace().as_str(),room.canonical(),p.peer_id.as_str(),session,a.coordinator_epoch,access.tier as u8,channels::joined(tx,&p.peer_id,room)?,seq])?!=1{return Err(Error::Denied)}
+            Self::advance_in(tx,p,a,room,seq)?;
+            Ok(true)
+        })
+    }
+}
