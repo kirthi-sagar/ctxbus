@@ -742,3 +742,35 @@ pub fn activity(v: &Value) {
 pub fn runner(v: &Value) {
     println!("{}", text(v))
 }
+
+pub fn backup(v: &Value) {
+    if v.is_array() {
+        println!("CREATED_MS  BYTES  SCHEMA  HEAD  PATH");
+        for r in rows(v) {
+            println!(
+                "{}  {}  {}  {}  {}",
+                r["created_at_ms"],
+                r["size_bytes"],
+                r["schema_version"],
+                r["head_seq"],
+                text(&r["path"])
+            );
+        }
+    } else {
+        println!(
+            "{} {}  workspace={} schema={} epoch={} head={} archives={}",
+            if v["restored"] == true {
+                "Restored and verified"
+            } else {
+                "Verified"
+            },
+            text(&v["path"]),
+            text(&v["workspace"]),
+            v["schema_version"],
+            v["epoch"],
+            v["head_seq"],
+            v["archive_count"]
+        );
+        println!("{}", text(&v["warning"]));
+    }
+}

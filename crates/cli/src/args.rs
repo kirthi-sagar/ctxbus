@@ -24,6 +24,14 @@ pub struct Options {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// Operator only. Private database bundles exclude CA and signing keys.
+    #[command(subcommand)]
+    Backup(Backup),
+    /// Operator only. Stop the hub and clients before replacing the workspace database.
+    Restore {
+        #[arg(long)]
+        from: std::path::PathBuf,
+    },
     /// Deliver trusted prompts to an idle coding CLI or use --mode wake for metadata only.
     Relay(Relay),
     /// Supervise a trusted read-only executable. Unix process groups are not a sandbox.
@@ -412,6 +420,9 @@ pub struct Relay {
 pub struct Runner {
     #[arg(long)]
     pub exec: String,
+    /// Forward one named variable to the child. Repeat for additional names.
+    #[arg(long,value_parser=env_name)]
+    pub pass_env: Vec<String>,
     #[arg(long, allow_hyphen_values = true)]
     pub arg: Vec<String>,
     #[arg(long)]
@@ -430,4 +441,33 @@ pub struct Runner {
     pub trust_peer: Vec<String>,
     #[arg(long)]
     pub trust_all_room_peers: bool,
+}
+
+#[derive(Subcommand)]
+pub enum Backup {
+    /// Create a new bundle directory. Never overwrite an existing path.
+    Create {
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+    Verify {
+        path: std::path::PathBuf,
+    },
+    List {
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
+}
+fn env_name(name: &str) -> Result<String, String> {
+    let upper = name.to_ascii_uppercase();
+    if name.is_empty()
+        || name.as_bytes()[0].is_ascii_digit()
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || upper.starts_with("CTXBUS_")
+        || upper.starts_with("DYLD_")
+        || matches!(upper.as_str(), "LD_PRELOAD" | "LD_LIBRARY_PATH")
+    {
+        return Err("invalid or reserved environment variable name".into());
+    }
+    Ok(name.into())
 }

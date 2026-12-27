@@ -544,3 +544,47 @@ pub struct StagedStore {
     pub db: Store,
     _tmp: Scratch,
 }
+
+impl Store {
+    /// Caller supplies a fresh, private empty file. SQLite includes committed WAL frames.
+    pub fn snapshot_into(&self, destination: &Path) -> Result<()> {
+        let meta = destination.symlink_metadata()?;
+        if !meta.is_file() || meta.len() != 0 {
+            return Err(Error::Invalid("expected empty private database file"));
+        }
+        let mut target =
+            Connection::open_with_flags(destination, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        target.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        rusqlite::backup::Backup::new(&self.db, &mut target)?.run_to_completion(
+            256,
+            std::time::Duration::from_millis(1),
+            None,
+        )?;
+        target.close().map_err(|(_, err)| err)?;
+        Ok(())
+    }
+
+    /// Read only the segments referenced by this snapshot, never directory leftovers.
+    pub fn archive_files(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT archive_path,file_hash FROM archive_segments ORDER BY first_seq")?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn file_sha256(path: &Path) -> Result<String> {
+        let mut hash = Sha256::new();
+        let mut file = File::open(path)?;
+        let mut buf = [0; 32768];
+        loop {
+            let n = std::io::Read::read(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        Ok(canonical::hex(&hash.finalize()))
+    }
+}

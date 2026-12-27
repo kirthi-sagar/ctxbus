@@ -1,4 +1,5 @@
 mod args;
+mod backup;
 mod channels;
 mod cpu;
 mod daemon;
@@ -72,7 +73,9 @@ async fn run(mut o: Options) -> Result<()> {
     let administrative = matches!(&o.command,Command::Work{action,..} if matches!(action.as_str(),"reconcile"|"abandon"))
         || matches!(
             o.command,
-            Command::Group(args::Group::Add { .. })
+            Command::Backup(_)
+                | Command::Restore { .. }
+                | Command::Group(args::Group::Add { .. })
                 | Command::Outcome(args::Outcome::Share { .. })
                 | Command::Card { invite: true, .. }
                 | Command::Console { .. }
@@ -97,7 +100,7 @@ async fn run(mut o: Options) -> Result<()> {
             )
         {
             return Err(
-                "--operator applies to activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
+                "--operator applies to backup, restore, activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());
@@ -132,7 +135,11 @@ async fn run(mut o: Options) -> Result<()> {
     let h = Home::paths(ws, o.json)?;
     let _activity = if matches!(
         o.command,
-        Command::Update { .. } | Command::Uninstall { .. } | Command::Setup { .. }
+        Command::Restore { .. }
+            | Command::Backup(_)
+            | Command::Update { .. }
+            | Command::Uninstall { .. }
+            | Command::Setup { .. }
     ) {
         None
     } else {
@@ -197,6 +204,8 @@ async fn run(mut o: Options) -> Result<()> {
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
+        Command::Backup(cmd) => backup::run(&h, cmd),
+        Command::Restore { from } => backup::restore(&h, &from),
         Command::Uninstall { dry_run, purge } => uninstall::run(&h, dry_run, purge).await,
         Command::Runner(opts) => runner::run(&h, h.selected(o.as_peer)?, opts).await,
         Command::Activity { channel, seq } => {
@@ -275,6 +284,7 @@ async fn run(mut o: Options) -> Result<()> {
                 invite.then(|| h.room(&room)).transpose()?,
             )
             .await
+            .map(|_| ())
         }
         Command::Token {
             command:

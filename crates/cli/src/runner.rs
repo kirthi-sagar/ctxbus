@@ -423,6 +423,11 @@ async fn supervise(
     let child = std::process::Command::new(&o.exec)
         .args(&o.arg)
         .env_clear()
+        .envs(
+            o.pass_env
+                .iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| (name, value))),
+        )
         .env("CTXBUS_ROOM", e.room_id.canonical())
         .env("CTXBUS_SEQ", e.seq.to_string())
         .env("CTXBUS_ORIGIN", e.origin_peer_id.as_str())

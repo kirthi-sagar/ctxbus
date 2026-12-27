@@ -129,6 +129,7 @@ pub fn report(h: &Home, info: Value, invite: Option<RoomId>) -> Result<()> {
     Ok(())
 }
 
+/// True only if this invocation received a new background child's ready message.
 pub async fn start(
     h: &Home,
     foreground: bool,
@@ -136,19 +137,21 @@ pub async fn start(
     bind: SocketAddr,
     lan: SocketAddr,
     invite: Option<RoomId>,
-) -> Result<()> {
+) -> Result<bool> {
     h.check_socket()?;
     let launch = h.lock("launch.lock")?;
     if available(h)?.is_none() {
-        return report(
+        report(
             h,
             json!({"workspace":h.ws,"address":h.address()?,"already_running":true,"running":true}),
             invite,
-        );
+        )?;
+        return Ok(false);
     }
     if foreground {
         drop(launch);
-        return service::serve(h, no_console, bind, lan, invite, false).await;
+        service::serve(h, no_console, bind, lan, invite, false).await?;
+        return Ok(false);
     }
     let log = h.dir.join("daemon.log");
     remove(&log)?;
@@ -196,7 +199,8 @@ pub async fn start(
         && info["pid"] == child.id()
         && child.try_wait()?.is_none()
     {
-        return report(h, info, invite);
+        report(h, info, invite)?;
+        return Ok(true);
     }
     // Only the child we just spawned can be terminated on startup failure.
     let _ = child.kill();

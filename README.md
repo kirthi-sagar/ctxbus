@@ -289,6 +289,8 @@ ctxbus --as-peer T2 activity --channel general
 ctxbus --operator activity
 ```
 
+The runner clears the inherited environment. For programs that need PATH or HOME, explicitly add `--pass-env PATH --pass-env HOME`. Only forward trusted variables. HOME may expose your other application credentials. Missing variables remain unset.
+
 Use literal repeated `--arg` values and `--dry-run` for preview (including Windows). The default lease renewal interval is 15 seconds and the default timeout is 300 seconds. A HOLD, cancellation or failed renewal stops the Unix process group when observed. The program runs with your OS permissions. Read-only describes the requested effect and does not sandbox files, network access or processes that detach. Use a separate account for isolation. Keep the private runner lease file intact during claim recovery. If execution may have started, inspect activity and the local process before reconciling manually. The activity timeline shows historical phases alongside the current intent state.
 
 A normal broadcast stays a message. The sender can explicitly mark an accepted Auto message as work. Use its returned sequence, for example 42. Add `--channel <room>` to each work command for a DM or group.
@@ -384,6 +386,23 @@ sqlite3 -readonly "$db" 'SELECT room_id,head_seq FROM rooms ORDER BY room_id;'
 sqlite3 -readonly "$db" 'SELECT seq,room_id,event_kind,coordinator_epoch FROM context_events ORDER BY seq DESC LIMIT 20;'
 sqlite3 -readonly "$db" 'SELECT target_room_id,state,count(*) FROM inbox_messages GROUP BY target_room_id,state;'
 ```
+
+## Verified database backups
+
+```sh
+ctxbus --operator backup create
+ctxbus --operator backup list
+ctxbus --operator backup verify <bundle-path>
+# Stop the hub and close all clients, including standalone MCP servers, before restore.
+ctxbus --operator restore --from <bundle-path>
+ctxbus doctor
+```
+
+Creation uses SQLite's online backup API and copies the archive segments referenced by that snapshot. The default destination is `<workspace>/backups/<timestamp_ms>-seq<head_seq>`. Use `--out <new-directory>` to choose a new bundle in an existing parent and `backup list --dir <parent>` to browse it. Listing reads manifests only. Verification needs temporary space for a full copy. Restore also needs space for a rollback copy of the old database and sidecars.
+
+**Keep bundles owner-only. They contain private history and database secrets including `page_receipt_key`.** Store a protected copy off the hub and outside the workspace before purge. Back up `ca/` and peer signing keys separately. Verification and restore require the matching T0 key, workspace and schema. Checksums detect corruption. They cannot authenticate a replacement bundle supplied by an attacker.
+
+Restore replaces database state, including permissions, pending work and the coordinator epoch. Fence other copies first. Review revocations and outstanding effects before reconnecting clients or resuming automation. See the [72-hour operator checklist](docs/v0.7.0-soak.md).
 
 ## Release archives
 

@@ -1692,3 +1692,206 @@ mod supervised {
         assert_eq!(dry.as_array().unwrap().len(), 1);
     }
 }
+
+#[test]
+fn operator_snapshot_includes_wal_and_archived_history() {
+    use ctxbus_core::{store::*, *};
+    let h = three_threads();
+    let dir = h.root().join("local");
+    let file = dir.join("bus.db");
+    let open = || {
+        Store::open(
+            &file,
+            StoreConfig {
+                workspace: WorkspaceId::default(),
+                now_ms: 1000,
+            },
+        )
+        .unwrap()
+    };
+    h.ok(&["--as-peer", "T1", "send", "--to", "general", "archived"]);
+    let mut db = open();
+    let a = CommitAuthority {
+        coordinator_epoch: db.epoch().unwrap(),
+        peer_id: PeerId::new("T0").unwrap(),
+        now_ms: 1000,
+    };
+    let segment = db.archive(&a, db.head().unwrap()).unwrap();
+    h.ok(&["--as-peer", "T1", "send", "--to", "general", "hot tail"]);
+    let head = db.verify_chain().unwrap();
+    assert!(dir.join("bus.db-wal").metadata().unwrap().len() > 0);
+    let created = h.ok(&["--operator", "backup", "create"]);
+    let path = created["path"].as_str().unwrap();
+    assert_eq!(created["archive_count"], 1);
+    assert_eq!(created["head_seq"], head.seq);
+    let list = h.ok(&["--operator", "backup", "list"]);
+    assert_eq!(list[0]["path"], path);
+    assert_eq!(
+        h.ok(&["--as-peer", "T0", "backup", "verify", path])["verified"],
+        true
+    );
+    assert!(
+        !h.raw(&["--operator", "backup", "create", "--out", path])
+            .status
+            .success()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::path::Path::new(path);
+        assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        for name in ["bus.db", "manifest.json"] {
+            assert_eq!(
+                root.join(name).metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+    drop(db);
+    h.ok(&["--as-peer", "T2", "send", "--to", "general", "later"]);
+    let restore = ["--operator", "restore", "--from", path];
+    fs::write(&segment.path, b"bad").unwrap();
+    assert!(!h.raw(&restore).status.success());
+    assert_eq!(fs::read(&segment.path).unwrap(), b"bad");
+    fs::remove_file(segment.path).unwrap();
+    assert_eq!(h.ok(&restore)["restored"], true);
+    assert_eq!(open().verify_chain().unwrap(), head);
+    fs::remove_file(&file).unwrap();
+    h.ok(&restore);
+    assert_eq!(open().verify_chain().unwrap(), head);
+}
+
+#[test]
+fn backup_refuses_tampering_and_active_clients() {
+    use ctxbus_core::canonical;
+    let h = three_threads();
+    let file = h.root().join("local/bus.db");
+    let bundle = h.root().join("external");
+    let path = bundle.to_str().unwrap();
+    assert!(
+        !h.raw(&["--as-peer", "T1", "backup", "create"])
+            .status
+            .success()
+    );
+    h.ok(&["--operator", "backup", "create", "--out", path]);
+    let restore = ["--operator", "restore", "--from", path];
+    assert!(
+        !h.raw(&["--as-peer", "T1", "restore", "--from", path])
+            .status
+            .success()
+    );
+    let original = fs::read(&file).unwrap();
+    let guard = fs::File::open(
+        h.root()
+            .join(format!(".activity-{}", canonical::digest("local"))),
+    )
+    .unwrap();
+    guard.lock_shared().unwrap();
+    let out = h.raw(&restore);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("active clients")
+    );
+    assert_eq!(fs::read(&file).unwrap(), original);
+    guard.unlock().unwrap();
+    let reject = || {
+        for args in [
+            restore.as_slice(),
+            &["--operator", "backup", "verify", path],
+        ] {
+            assert!(!h.raw(args).status.success(), "{args:?}");
+            assert_eq!(fs::read(&file).unwrap(), original);
+        }
+    };
+    for name in ["manifest.json", "bus.db", "extra"] {
+        let p = bundle.join(name);
+        let old = fs::read(&p).ok();
+        fs::write(&p, b"bad").unwrap();
+        reject();
+        if let Some(old) = old {
+            fs::write(&p, old).unwrap()
+        } else {
+            fs::remove_file(&p).unwrap()
+        }
+    }
+    #[cfg(unix)]
+    {
+        let p = bundle.join("bus.db");
+        fs::rename(&p, h.root().join("other")).unwrap();
+        std::os::unix::fs::symlink(h.root().join("other"), &p).unwrap();
+        reject();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_environment_requires_explicit_safe_names() {
+    let h = three_threads();
+    let args = [
+        "--as-peer",
+        "T2",
+        "runner",
+        "--exec",
+        // Consume the entire prompt before exiting, like a real worker.
+        "/usr/bin/awk",
+        "--arg",
+        r#"END {for (key in ENVIRON) print key "=" ENVIRON[key]}"#,
+        "--once",
+        "--trust-peer",
+        "T1",
+    ];
+    for bad in [
+        "",
+        "9VAR",
+        "BAD-NAME",
+        "CTXBUS_PEER",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
+        assert!(
+            !h.raw(&[args.as_slice(), &["--pass-env", bad]].concat())
+                .status
+                .success()
+        );
+    }
+    for pass in [false, true] {
+        h.ok(&[
+            "--as-peer",
+            "T1",
+            "submit",
+            "--to",
+            "general",
+            "--peer",
+            "T2",
+            "--mode",
+            "runner",
+            "environment",
+        ]);
+        let mut cmd = h.command();
+        cmd.args(args)
+            .arg("--json")
+            .env("REVIEW_MARKER", "allowlisted")
+            .env("PATH", "/usr/bin:/bin");
+        if pass {
+            cmd.args(["--pass-env", "PATH", "--pass-env", "REVIEW_MARKER"]);
+        }
+        let out = bounded_output(&mut cmd).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let sql = rusqlite::Connection::open(h.root().join("local/bus.db")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["state"],
+            "completed"
+        );
+        let text: String = sql
+            .query_row(
+                "SELECT payload_json FROM context_events WHERE origin_peer_id='T2'
+             AND event_kind='user_input' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(text.contains("REVIEW_MARKER=allowlisted"), pass);
+        assert_eq!(text.contains("PATH=/usr/bin:/bin"), pass);
+        assert!(!text.contains("CTXBUS_HOME"));
+    }
+}
