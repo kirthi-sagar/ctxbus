@@ -416,3 +416,176 @@ fn failed_post_install_check_restores_old_files() {
         assert_eq!(fs::read(h.dir.join(name)).unwrap(), name.as_bytes());
     }
 }
+
+use std::io::{Read, Write};
+use transport::releases::{self, key_id, public_key};
+
+fn bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    if regular(path)? > limit {
+        return Err("file too large".into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err("file too large".into());
+    }
+    Ok(bytes)
+}
+
+// Hard-link publication is atomic and never replaces an existing name.
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    check(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = Stage::new(parent)?;
+    let tmp = stage.0.join("payload");
+    let mut file = private_file(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::hard_link(tmp, path)?;
+    sync_dir(parent)
+}
+
+pub fn release(h: &Home, cmd: args::Release) -> Result<()> {
+    let summary = match cmd {
+        args::Release::Keygen { out } => {
+            let suffix = |ext: &str| {
+                let mut name = out.clone().into_os_string();
+                name.push(ext);
+                PathBuf::from(name)
+            };
+            let private = suffix(".key");
+            let public = suffix(".pub");
+            for path in [&private, &public] {
+                check(path)?;
+                if path.try_exists()? {
+                    return Err("key output already exists".into());
+                }
+            }
+            let (seed, pubkey) = releases::generate_release_key()?;
+            let info = json!({"public_key":pubkey,"key_id":key_id(&public_key(&pubkey)?)});
+            publish(&private, seed.as_bytes())?;
+            publish(&public, canonical::json(&info)?.as_bytes())?;
+            info
+        }
+        args::Release::Sign { key, manifest, out } => {
+            regular(&key)?;
+            let mut f = File::open(key)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let m = f.metadata()?;
+                if !m.is_file() || m.mode() & 0o077 != 0 {
+                    return Err("release key must be owner-only (chmod 600)".into());
+                }
+            }
+            let mut seed = String::new();
+            (&mut f).take(65).read_to_string(&mut seed)?;
+            let sig = releases::sign_manifest(&seed, &bounded(&manifest, 1 << 20)?)?;
+            publish(&out, sig.as_bytes())?;
+            json!({"signature_path":out})
+        }
+    };
+    h.emit(output::attestation, summary)
+}
+
+fn checkpoint_bytes(cp: &Value) -> Result<Vec<u8>> {
+    Ok(format!("ctxbus-checkpoint-v1\n{}", canonical::json(cp)?).into_bytes())
+}
+
+fn validate_checkpoint(doc: &Value, key: &[u8; 32]) -> Result<()> {
+    let cp = &doc["checkpoint"];
+    let integer = |field: &str| cp[field].as_u64().ok_or("invalid checkpoint integer");
+    let head = integer("head_seq")?;
+    let anchor = integer("archive_anchor_seq")?;
+    if doc.as_object().is_none_or(|o| o.len() != 3)
+        || cp.as_object().is_none_or(|o| o.len() != 9)
+        || cp["format_version"] != 1
+        || cp["schema_version"] != Store::SCHEMA_VERSION
+        || integer("coordinator_epoch")? == 0
+        || integer("exported_at_ms")? == 0
+        || anchor > head
+        || WorkspaceId::new(cp["workspace_id"].as_str().ok_or("missing workspace")?).is_err()
+        || !digest(&cp["head_hash"])
+        || !digest(&cp["archive_anchor_hash"])
+        || (anchor == 0 && cp["archive_anchor_hash"] != canonical::GENESIS)
+        || (anchor == head && cp["archive_anchor_hash"] != cp["head_hash"])
+        || doc["key_id"] != key_id(key)
+        || !transport::verify(
+            key,
+            &checkpoint_bytes(cp)?,
+            doc["signature"].as_str().unwrap_or_default(),
+        )
+    {
+        return Err("invalid checkpoint schema, public key or signature".into());
+    }
+    Ok(())
+}
+
+pub fn checkpoint(h: &Home, cmd: args::Checkpoint) -> Result<()> {
+    let summary = match cmd {
+        args::Checkpoint::Export { out } => {
+            let _guard = h.activity(false)?;
+            check(&h.dir.join("T0.key"))?;
+            let db = open(h, &h.dir)?;
+            let cp = db.checkpoint()?;
+            let id = h.key(root(), false)?;
+            db.registered_peer(&root(), &id.public())?;
+            let doc = json!({"checkpoint":cp,"key_id":key_id(&id.public()),"signature":id.sign(&checkpoint_bytes(&cp)?)});
+            let path = if let Some(path) = out {
+                path
+            } else {
+                let dir = h.dir.join("checkpoints");
+                check(&dir)?;
+                private_dir(&dir)?;
+                dir.join(format!(
+                    "{}-seq{}.json",
+                    cp["exported_at_ms"], cp["head_seq"]
+                ))
+            };
+            publish(&path, canonical::json(&doc)?.as_bytes())?;
+            json!({"path":path,"public_key":releases::hex(&id.public()),"key_id":doc["key_id"],"head_seq":cp["head_seq"]})
+        }
+        args::Checkpoint::Verify {
+            path,
+            pubkey,
+            against_live,
+        } => {
+            let doc = canonical::parse(&bounded(&path, 16 * 1024)?)?;
+            validate_checkpoint(&doc, &public_key(&pubkey)?)?;
+            let cp = &doc["checkpoint"];
+            if against_live {
+                let _guard = h.activity(false)?;
+                regular(&h.path())?;
+                for name in SIDECARS {
+                    check(&h.dir.join(name))?;
+                }
+                let db = Store::open_readonly(
+                    &h.path(),
+                    StoreConfig {
+                        workspace: h.ws.clone(),
+                        now_ms: now(),
+                    },
+                )?;
+                let live = db.checkpoint()?;
+                let seq = cp["head_seq"].as_u64().ok_or("missing sequence")?;
+                if live["workspace_id"] != cp["workspace_id"]
+                    || live["coordinator_epoch"].as_u64() < cp["coordinator_epoch"].as_u64()
+                    || live["head_seq"].as_u64() < Some(seq)
+                    || db.hash_at(seq)?.as_deref() != cp["head_hash"].as_str()
+                    || db
+                        .hash_at(cp["archive_anchor_seq"].as_u64().ok_or("missing anchor")?)?
+                        .as_deref()
+                        != cp["archive_anchor_hash"].as_str()
+                {
+                    return Err("checkpoint mismatch: workspace, epoch regression, rollback or history fork".into());
+                }
+            }
+            json!({"verified":true,"against_live":against_live,"head_seq":cp["head_seq"],"workspace_id":cp["workspace_id"]})
+        }
+    };
+    h.emit(output::attestation, summary)
+}

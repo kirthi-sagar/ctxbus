@@ -1,4 +1,5 @@
 //! Public release downloads use platform trust, separate from the private hub CA.
+pub use crate::signing::*;
 use std::{error::Error, time::Duration};
 type Download = Result<Vec<u8>, Box<dyn Error>>;
 

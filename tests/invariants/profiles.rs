@@ -121,7 +121,7 @@ async fn ha() {
 }
 async fn local() {
     let (d, mut db, a) = fixture();
-    db.checkpoint(&a, CheckpointMode::Truncate).unwrap();
+    db.wal_checkpoint(&a, CheckpointMode::Truncate).unwrap();
     let mut us = vec![];
     for i in 0..200 {
         let f = fact(&format!("k{i}"), "value", 0);
@@ -132,7 +132,11 @@ async fn local() {
     latency(us);
     let wal = db.wal_stats().unwrap().wal_bytes;
     let t = Instant::now();
-    assert!(!db.checkpoint(&a, CheckpointMode::Truncate).unwrap().busy);
+    assert!(
+        !db.wal_checkpoint(&a, CheckpointMode::Truncate)
+            .unwrap()
+            .busy
+    );
     println!("wal_bytes={wal} truncate_us={}", t.elapsed().as_micros());
     let cache = BenchmarkCache(d.path().into());
     let key = hardware().cache_key();

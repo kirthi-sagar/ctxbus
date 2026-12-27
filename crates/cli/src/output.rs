@@ -789,3 +789,11 @@ pub fn prune(v: &Value) {
         v["counts"]
     );
 }
+
+pub fn attestation(v: &Value) {
+    if let Some(fields) = v.as_object() {
+        for (k, value) in fields {
+            println!("{k}: {}", text(value));
+        }
+    }
+}

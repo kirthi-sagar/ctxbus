@@ -2,6 +2,7 @@
 use super::*;
 use std::io::{Read, Write};
 use std::process::{Command as Process, Stdio};
+use transport::releases;
 
 const CURRENT: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const ARCHIVE_LIMIT: usize = 128 << 20;
@@ -375,7 +376,13 @@ pub(super) fn maintain() -> Result<()> {
     sweep(&dest)
 }
 
-pub async fn run(h: &Home, check: bool, to: Option<&str>) -> Result<()> {
+pub async fn run(
+    h: &Home,
+    check: bool,
+    to: Option<&str>,
+    require_signed: bool,
+    pin: Option<&str>,
+) -> Result<()> {
     let target = platform(std::env::consts::OS, std::env::consts::ARCH)?;
     let dest = std::env::current_exe()?.canonicalize()?;
     let _guard = if check {
@@ -387,7 +394,17 @@ pub async fn run(h: &Home, check: bool, to: Option<&str>) -> Result<()> {
     if !check {
         sweep(&dest)?;
     }
-    let result = apply(&dest, target, check, to, transport::releases::download).await?;
+    let id;
+    let pinned;
+    let keys = if let Some(pin) = pin {
+        id = releases::key_id(&releases::public_key(pin)?);
+        pinned = [(id.as_str(), pin)];
+        &pinned[..]
+    } else {
+        releases::TRUSTED_RELEASE_KEYS
+    };
+    let signed = (require_signed || !keys.is_empty()).then_some(keys);
+    let result = apply(&dest, target, check, to, signed, releases::download).await?;
     report(h, check, result);
     Ok(())
 }
@@ -403,19 +420,54 @@ async fn apply(
     target: &str,
     check: bool,
     to: Option<&str>,
+    signed: Option<&[(&str, &str)]>,
     mut download: impl AsyncFnMut(&str, usize) -> Result<Vec<u8>>,
 ) -> Result<Outcome> {
     let base = to.map_or_else(|| "latest/download".to_owned(), |v| format!("download/{v}"));
-    let sums = download(&format!("{base}/SHA256SUMS"), 64 << 10).await?;
-    let release = select(std::str::from_utf8(&sums)?, target, to)?;
-    let change = available(CURRENT, &release.tag, to.is_some())?;
-    let updated = change && !check;
-    if updated {
+    let (release, verified) = if let Some(keys) = signed {
+        let manifest = download(&format!("{base}/RELEASE_MANIFEST.json"), 1 << 20).await?;
+        let (version, index) = releases::manifest_index(&manifest)?;
+        if to.is_some_and(|want| want != version) {
+            return Err("unexpected release tag".into());
+        }
+        let release = select(&index, target, Some(&version))?;
+        let sig = download(&format!("download/{version}/RELEASE_MANIFEST.sig"), 128).await?;
+        if keys.is_empty() {
+            return Err("no trusted release key; supply --release-pubkey".into());
+        }
         let bytes = download(
-            &format!("download/{}/{}", release.tag, release.archive),
+            &format!("download/{version}/{}", release.archive),
             ARCHIVE_LIMIT,
         )
         .await?;
+        releases::verify_signed_manifest(
+            &manifest,
+            &sig,
+            &version,
+            &release.archive,
+            &bytes,
+            keys,
+        )?;
+        (release, Some(bytes))
+    } else {
+        eprintln!(
+            "Note: unsigned SHA256SUMS release verification (no release signing public key enrolled yet)."
+        );
+        let sums = download(&format!("{base}/SHA256SUMS"), 64 << 10).await?;
+        (select(std::str::from_utf8(&sums)?, target, to)?, None)
+    };
+    let change = available(CURRENT, &release.tag, to.is_some())?;
+    let updated = change && !check;
+    if updated {
+        let bytes = if let Some(bytes) = verified {
+            bytes
+        } else {
+            download(
+                &format!("download/{}/{}", release.tag, release.archive),
+                ARCHIVE_LIMIT,
+            )
+            .await?
+        };
         install(dest, &release, &bytes)?;
     }
     Ok(Outcome {
@@ -533,7 +585,8 @@ mod tests {
                     o.command,
                     Command::Update {
                         check: true,
-                        to: Some(_)
+                        to: Some(_),
+                        ..
                     }
                 )
         );
@@ -557,6 +610,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pinned_check_authenticates_download_and_rejects_tampering() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ctxbus");
+        fs::write(&dest, b"old").unwrap();
+        let (seed, pin) = releases::generate_release_key().unwrap();
+        let id = releases::key_id(&releases::public_key(&pin).unwrap());
+        let keys = [(id.as_str(), pin.as_str())];
+        let name = format!("ctxbus-v99.0.0-{LINUX}.tar.gz");
+        let manifest = json!({"format_version":1,"tag":"v99.0.0","commit_sha":"a".repeat(40),
+            "key_id":id,"created_at_utc":"2026-01-02T03:04:05Z",
+            "assets":[{"name":name,"size_bytes":3,"sha256":canonical::digest("abc")}]})
+        .to_string();
+        let sig = releases::sign_manifest(&seed, manifest.as_bytes()).unwrap();
+        for check in [true, false] {
+            let result = apply(
+                &dest,
+                LINUX,
+                check,
+                None,
+                Some(&keys),
+                async |path, _| match path {
+                    "latest/download/RELEASE_MANIFEST.json" => Ok(manifest.as_bytes().to_vec()),
+                    "download/v99.0.0/RELEASE_MANIFEST.sig" => Ok(sig.as_bytes().to_vec()),
+                    _ => {
+                        assert_eq!(path, format!("download/v99.0.0/{name}"));
+                        Ok(if check { b"abc" } else { b"abd" }.to_vec())
+                    }
+                },
+            )
+            .await;
+            if check {
+                assert!(result.unwrap().change);
+            } else {
+                assert!(result.err().unwrap().to_string().contains("signed asset"));
+            }
+            assert_eq!(fs::read(&dest).unwrap(), b"old");
+        }
+    }
+
+    #[tokio::test]
+    async fn required_manifest_missing_never_falls_back() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ctxbus");
+        fs::write(&dest, b"old").unwrap();
+        let opts = Options::try_parse_from(["ctxbus", "update", "--require-signed"]).unwrap();
+        assert!(matches!(
+            opts.command,
+            Command::Update {
+                require_signed: true,
+                ..
+            }
+        ));
+        assert!(
+            apply(&dest, LINUX, false, None, Some(&[]), async |path, _| {
+                assert_eq!(path, "latest/download/RELEASE_MANIFEST.json");
+                Err("missing manifest".into())
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read(dest).unwrap(), b"old");
+    }
+
+    #[tokio::test]
     async fn check_and_current_only_fetch_manifest() {
         let d = tempfile::tempdir().unwrap();
         let dest = d.path().join("ctxbus");
@@ -565,7 +682,7 @@ mod tests {
             ("v99.0.0", true, true),
             ("v0.0.1", false, false),
         ] {
-            let result = apply(&dest, LINUX, check, None, async |path, _| {
+            let result = apply(&dest, LINUX, check, None, None, async |path, _| {
                 assert_eq!(path, "latest/download/SHA256SUMS");
                 Ok(manifest(v, b"").into_bytes())
             })
@@ -583,7 +700,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let dest = d.path().join("ctxbus");
         fs::write(&dest, b"old").unwrap();
-        let err = apply(&dest, LINUX, false, None, async |path, _| {
+        let err = apply(&dest, LINUX, false, None, None, async |path, _| {
             if path.ends_with("SHA256SUMS") {
                 Ok(manifest("v99.1.0", b"good").into_bytes())
             } else {
@@ -650,14 +767,21 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o751)).unwrap();
         }
-        let result = apply(&dest, target, false, Some("v0.0.1"), async |path, _| {
-            if path == "download/v0.0.1/SHA256SUMS" {
-                Ok(format!("{}  {archive}", canonical::digest(&bytes)).into_bytes())
-            } else {
-                assert_eq!(path, format!("download/v0.0.1/{archive}"));
-                Ok(bytes.clone())
-            }
-        })
+        let result = apply(
+            &dest,
+            target,
+            false,
+            Some("v0.0.1"),
+            None,
+            async |path, _| {
+                if path == "download/v0.0.1/SHA256SUMS" {
+                    Ok(format!("{}  {archive}", canonical::digest(&bytes)).into_bytes())
+                } else {
+                    assert_eq!(path, format!("download/v0.0.1/{archive}"));
+                    Ok(bytes.clone())
+                }
+            },
+        )
         .await
         .unwrap();
         assert!(result.updated);

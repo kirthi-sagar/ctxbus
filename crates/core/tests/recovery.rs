@@ -123,10 +123,10 @@ fn busy_reader_defers_truncation_without_losing_commits() {
     let stats = db.wal_stats().unwrap();
     assert_eq!(stats.page_size, 4096);
     assert!(stats.wal_bytes > 0 && stats.db_bytes > 0);
-    let stats = db.checkpoint(&root, CheckpointMode::Truncate).unwrap();
+    let stats = db.wal_checkpoint(&root, CheckpointMode::Truncate).unwrap();
     assert!(stats.busy && stats.last_checkpoint_busy);
     conn.execute_batch("ROLLBACK").unwrap();
-    let stats = db.checkpoint(&root, CheckpointMode::Truncate).unwrap();
+    let stats = db.wal_checkpoint(&root, CheckpointMode::Truncate).unwrap();
     assert!(!stats.busy);
     assert_eq!(stats.wal_bytes, 0);
     assert_eq!(stats.pending_frames, 0);
@@ -452,4 +452,23 @@ fn restore_retries_partial_staging_and_preserves_existing_segments() {
     fs::write(&path, b"different").unwrap();
     assert!(matches!(dest.install_image(&image),Err(Error::Integrity(seq)) if seq==n));
     assert_eq!(fs::read(path).unwrap(), b"different");
+}
+
+#[test]
+fn checkpoint_hashes_span_archive_and_live_tail() {
+    let (_dir, mut db, a) = fixture();
+    assert_eq!(db.checkpoint().unwrap()["head_hash"], GENESIS);
+    let mut hashes = vec![GENESIS.to_owned()];
+    for i in 0..3 {
+        db.put_fact(&a, fact("x", "value", i)).unwrap();
+        hashes.push(db.verify_chain().unwrap().hash);
+    }
+    db.archive(&a, 2).unwrap();
+    let cp = db.checkpoint().unwrap();
+    assert_eq!(cp["head_hash"], hashes[3]);
+    assert_eq!(cp["archive_anchor_hash"], hashes[2]);
+    for (i, h) in hashes.into_iter().enumerate() {
+        assert_eq!(db.hash_at(i as u64).unwrap(), Some(h));
+    }
+    assert_eq!(db.hash_at(4).unwrap(), None);
 }

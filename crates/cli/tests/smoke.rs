@@ -1919,3 +1919,136 @@ fn operator_prunes_spool_without_following_links() {
     #[cfg(unix)]
     assert!(dir.join("link-0.md").is_symlink());
 }
+
+#[test]
+fn offline_release_helpers_protect_seed_and_verify_signature() {
+    use ctxbus_transport::releases;
+    let h = Home::new();
+    let prefix = h.root().join("offline");
+    let key = prefix.with_extension("key");
+    let public = prefix.with_extension("pub");
+    let sig = prefix.with_extension("sig");
+    let manifest = prefix.with_extension("json");
+    let generate = ["release", "keygen", "--out", prefix.to_str().unwrap()];
+    let generated = h.raw(&generate);
+    assert!(generated.status.success());
+    assert!(!h.raw(&generate).status.success());
+    let info: Value = serde_json::from_slice(&fs::read(public).unwrap()).unwrap();
+    let seed = fs::read_to_string(&key).unwrap();
+    assert_eq!(seed.len(), 64);
+    let doc = json!({"format_version":1,"tag":"v0.8.0","commit_sha":"a".repeat(40),"key_id":info["key_id"],"created_at_utc":"2026-01-02T03:04:05Z","assets":[{"name":"a.zip","size_bytes":3,"sha256":ctxbus_core::canonical::digest("abc")}]});
+    fs::write(&manifest, doc.to_string()).unwrap();
+    let sign = [
+        "release",
+        "sign",
+        "--key",
+        key.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--out",
+        sig.to_str().unwrap(),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(key.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!h.raw(&sign).status.success());
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let signed = h.raw(&sign);
+    assert!(signed.status.success());
+    assert!(!h.raw(&sign).status.success());
+    for bytes in [
+        generated.stdout,
+        generated.stderr,
+        signed.stdout,
+        signed.stderr,
+    ] {
+        assert!(!String::from_utf8_lossy(&bytes).contains(&seed));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(sig.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    releases::verify_signed_manifest(
+        &fs::read(manifest).unwrap(),
+        &fs::read(sig).unwrap(),
+        "v0.8.0",
+        "a.zip",
+        b"abc",
+        &[(
+            info["key_id"].as_str().unwrap(),
+            info["public_key"].as_str().unwrap(),
+        )],
+    )
+    .unwrap();
+}
+
+#[test]
+fn checkpoint_detects_rollback_fork_and_epoch_regression() {
+    let h = three_threads();
+    assert!(
+        !h.raw(&["--as-peer", "T1", "checkpoint", "export"])
+            .status
+            .success()
+    );
+    let saved = h.ok(&["--operator", "backup", "create"]);
+    let send = |text: &str| h.ok(&["--as-peer", "T1", "send", "--to", "general", text]);
+    send("original");
+    let export = || h.ok(&["--operator", "checkpoint", "export"]);
+    let first = export();
+    let path = first["path"].as_str().unwrap();
+    let key = first["public_key"].as_str().unwrap();
+    let live = |p: &str| {
+        h.raw(&["checkpoint", "verify", p, "--pubkey", key, "--against-live"])
+            .status
+            .success()
+    };
+    assert_eq!(
+        h.ok(&["checkpoint", "verify", path, "--pubkey", key])["verified"],
+        true
+    );
+    assert!(live(path));
+    assert!(
+        !h.raw(&["--operator", "checkpoint", "export", "--out", path])
+            .status
+            .success()
+    );
+    let (_, other) = ctxbus_transport::releases::generate_release_key().unwrap();
+    assert!(
+        !h.raw(&["checkpoint", "verify", path, "--pubkey", &other])
+            .status
+            .success()
+    );
+    let bad = h.root().join("bad.json");
+    let mut copy: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    copy["checkpoint"]["exported_at_ms"] = json!(1);
+    fs::write(&bad, copy.to_string()).unwrap();
+    assert!(!live(bad.to_str().unwrap()));
+    send("next");
+    assert!(live(path));
+    let epoch = |n: &str| {
+        rusqlite::Connection::open(h.root().join("local/bus.db"))
+            .unwrap()
+            .execute(
+                "UPDATE cluster_meta SET meta_value=? WHERE meta_key='coordinator_epoch'",
+                [n],
+            )
+            .unwrap();
+    };
+    epoch("2");
+    let newer = export();
+    epoch("1");
+    assert!(!live(newer["path"].as_str().unwrap()));
+    h.ok(&[
+        "--operator",
+        "restore",
+        "--from",
+        saved["path"].as_str().unwrap(),
+    ]);
+    assert!(!live(path));
+    send("fork");
+    assert!(!live(path));
+}

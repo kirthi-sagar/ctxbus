@@ -125,6 +125,34 @@ impl Store {
             hash: meta(&self.db, "archive_anchor_hash")?,
         })
     }
+    pub fn checkpoint(&self) -> Result<Value> {
+        let _read = self.db.unchecked_transaction()?;
+        let head = self.walk_snapshot(|_| Ok(()))?;
+        let anchor = self.archive_anchor()?;
+        let exported_at_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::Invalid("clock"))?
+                .as_millis(),
+        )
+        .map_err(|_| Error::Overflow)?;
+        Ok(
+            object!({"format_version":1,"workspace_id":self.workspace,"schema_version":Self::SCHEMA_VERSION,
+          "coordinator_epoch":self.epoch()?,"head_seq":head.seq,"head_hash":head.hash,
+          "archive_anchor_seq":anchor.seq,"archive_anchor_hash":anchor.hash,"exported_at_ms":exported_at_ms}),
+        )
+    }
+
+    pub fn hash_at(&self, seq: Seq) -> Result<Option<String>> {
+        let mut hash = (seq == 0).then(|| canonical::GENESIS.to_owned());
+        self.walk_verified(|event| {
+            if event.seq == seq {
+                hash = Some(event.event_hash.clone());
+            }
+            Ok(())
+        })?;
+        Ok(hash)
+    }
     pub fn verify_chain(&self) -> Result<ArchiveAnchor> {
         self.verified_archive.replace(None);
         let boundary = (self.epoch()?, self.archive_anchor()?);
@@ -148,9 +176,17 @@ impl Store {
     }
     pub(super) fn walk_verified(
         &self,
-        mut visit: impl FnMut(&ContextEvent) -> Result<()>,
+        visit: impl FnMut(&ContextEvent) -> Result<()>,
     ) -> Result<ArchiveAnchor> {
         let _read = self.db.unchecked_transaction()?;
+        self.walk_snapshot(visit)
+    }
+
+    /// The caller holds a read transaction spanning the chain and metadata.
+    fn walk_snapshot(
+        &self,
+        mut visit: impl FnMut(&ContextEvent) -> Result<()>,
+    ) -> Result<ArchiveAnchor> {
         let anchor = self.archive_anchor()?;
         let mut seq = 1u64;
         let mut epoch = 1u64;
@@ -349,7 +385,11 @@ impl Store {
             last_checkpoint_busy: counter(&self.db, "last_checkpoint_busy")? != 0,
         })
     }
-    pub fn checkpoint(&mut self, auth: &CommitAuthority, mode: CheckpointMode) -> Result<WalStats> {
+    pub fn wal_checkpoint(
+        &mut self,
+        auth: &CommitAuthority,
+        mode: CheckpointMode,
+    ) -> Result<WalStats> {
         admin(&principal(&self.db, &auth.peer_id)?)?;
         if self.epoch()? != auth.coordinator_epoch {
             return Err(Error::StaleEpoch);

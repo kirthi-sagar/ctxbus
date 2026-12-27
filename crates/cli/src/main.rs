@@ -73,7 +73,8 @@ async fn run(mut o: Options) -> Result<()> {
     let administrative = matches!(&o.command,Command::Work{action,..} if matches!(action.as_str(),"reconcile"|"abandon"))
         || matches!(
             o.command,
-            Command::Prune { .. }
+            Command::Checkpoint(args::Checkpoint::Export { .. })
+                | Command::Prune { .. }
                 | Command::Backup(_)
                 | Command::Restore { .. }
                 | Command::Group(args::Group::Add { .. })
@@ -101,7 +102,7 @@ async fn run(mut o: Options) -> Result<()> {
             )
         {
             return Err(
-                "--operator applies to prune, backup, restore, activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
+                "--operator applies to checkpoint export, prune, backup, restore, activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());
@@ -136,7 +137,9 @@ async fn run(mut o: Options) -> Result<()> {
     let h = Home::paths(ws, o.json)?;
     let _activity = if matches!(
         o.command,
-        Command::Restore { .. }
+        Command::Release(_)
+            | Command::Checkpoint(_)
+            | Command::Restore { .. }
             | Command::Backup(_)
             | Command::Update { .. }
             | Command::Uninstall { .. }
@@ -205,6 +208,8 @@ async fn run(mut o: Options) -> Result<()> {
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
+        Command::Release(cmd) => backup::release(&h, cmd),
+        Command::Checkpoint(cmd) => backup::checkpoint(&h, cmd),
         Command::Backup(cmd) => backup::run(&h, cmd),
         Command::Restore { from } => backup::restore(&h, &from),
         Command::Uninstall { dry_run, purge } => uninstall::run(&h, dry_run, purge).await,
@@ -226,7 +231,21 @@ async fn run(mut o: Options) -> Result<()> {
         | Command::Dm { .. }
         | Command::Group(_)
         | Command::Outcome(_) => channels::run(&h, h.selected(o.as_peer)?, o.command).await,
-        Command::Update { check, to } => update::run(&h, check, to.as_deref()).await,
+        Command::Update {
+            check,
+            to,
+            require_signed,
+            release_pubkey,
+        } => {
+            update::run(
+                &h,
+                check,
+                to.as_deref(),
+                require_signed,
+                release_pubkey.as_deref(),
+            )
+            .await
+        }
         Command::Setup {
             display,
             foreground,

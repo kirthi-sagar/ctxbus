@@ -24,6 +24,12 @@ pub struct Options {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// Offline release key generation and signing.
+    #[command(subcommand)]
+    Release(Release),
+    /// Export or verify an external T0-signed history checkpoint.
+    #[command(subcommand)]
+    Checkpoint(Checkpoint),
     /// Operator only. Private database bundles exclude CA and signing keys.
     #[command(subcommand)]
     Backup(Backup),
@@ -103,7 +109,13 @@ pub enum Command {
     Thread(Thread),
     /// Check for or install a verified GitHub release.
     Update {
-        /// Report availability without downloading the archive.
+        /// Require a signed manifest even before a trusted key is built in.
+        #[arg(long)]
+        require_signed: bool,
+        /// Pin this Ed25519 public key (64 lowercase hex characters) for this update.
+        #[arg(long)]
+        release_pubkey: Option<String>,
+        /// Report availability without installing. Signed checks download the archive.
         #[arg(long)]
         check: bool,
         /// Select an exact release tag, including older versions.
@@ -477,4 +489,35 @@ fn env_name(name: &str) -> Result<String, String> {
         return Err("invalid or reserved environment variable name".into());
     }
     Ok(name.into())
+}
+
+#[derive(Subcommand)]
+pub enum Release {
+    Keygen {
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
+    Sign {
+        #[arg(long)]
+        key: std::path::PathBuf,
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
+}
+#[derive(Subcommand)]
+pub enum Checkpoint {
+    /// Operator only. Copy the file and public key to independent custody.
+    Export {
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+    Verify {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        pubkey: String,
+        #[arg(long)]
+        against_live: bool,
+    },
 }

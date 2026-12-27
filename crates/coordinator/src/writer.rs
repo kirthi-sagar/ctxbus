@@ -423,9 +423,9 @@ impl Writer {
                 let result = (|| {
                     w.check(Priority::P0)?;
                     let a = w.auth();
-                    let stats = db.checkpoint(&a, CheckpointMode::Passive)?;
+                    let stats = db.wal_checkpoint(&a, CheckpointMode::Passive)?;
                     if !stats.busy && stats.pending_frames == 0 {
-                        Ok(db.checkpoint(&a, CheckpointMode::Truncate)?)
+                        Ok(db.wal_checkpoint(&a, CheckpointMode::Truncate)?)
                     } else {
                         Ok(stats)
                     }
