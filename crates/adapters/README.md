@@ -3,10 +3,10 @@
 The CLI launches this adapter library for local and joined terminals. The [agent skill](skills/ctxbus/SKILL.md) describes the
 tool protocol for an enrolled coding CLI.
 
-## MCP over stdio in v0.6.2
+## MCP over stdio in v0.7.0
 
 Run `ctxbus mcp` under the enrolled client. Both local and joined sessions
-advertise the same fourteen tools. The server name is `ctxbus` and its version
+advertise the same sixteen tools. The server name is `ctxbus` and its version
 comes from the workspace package version. Stdout carries JSON-RPC only.
 
 - [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
@@ -26,6 +26,9 @@ Tool errors use a bounded message without internal diagnostics.
 | ctxbus_channels | channels array with channel, kind, label, member_count and unread_count |
 | ctxbus_dm_open | channel for the caller and peer_id |
 | ctxbus_group_create | new channel for the caller and members, named by label |
+| ctxbus_submit | seq, message_id, correlation_id, client_op_id, delivery_mode, effect_class, attempt_state, display_block |
+| ctxbus_work | work object with the requested listing or lease action result |
+| ctxbus_journal | entries array of authorized delivery phases |
 | ctxbus_send | message_id, correlation_id, event_id, seq, duplicate |
 | ctxbus_publish | Fact record including room_id, fact_key, version and conflict_set |
 | ctxbus_poll | through_seq, confidence, entries |
