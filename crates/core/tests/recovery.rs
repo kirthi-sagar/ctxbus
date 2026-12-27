@@ -432,3 +432,24 @@ fn advancing_archive_boundary_requires_fresh_verification() {
     fs::write(next.path, b"invalid").unwrap();
     assert!(db.verified_boundary().is_err());
 }
+
+#[test]
+fn restore_retries_partial_staging_and_preserves_existing_segments() {
+    let (_source, mut source, admin) = fixture();
+    let n = submit(&mut source, &admin, &message()).unwrap().seq;
+    let segment = source.archive(&admin, n).unwrap();
+    let bytes = fs::read(&segment.path).unwrap();
+    let image = source.image().unwrap();
+    let (dir, mut dest, _) = fixture();
+    let archives = dir.path().join("bus.db.archives");
+    fs::create_dir_all(&archives).unwrap();
+    fs::write(archives.join(".interrupted.tmp"), b"partial").unwrap();
+    let path = archives.join(segment.path.file_name().unwrap());
+    dest.install_image(&image).unwrap();
+    dest.install_image(&image).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(dest.verify_chain().unwrap().seq, n);
+    fs::write(&path, b"different").unwrap();
+    assert!(matches!(dest.install_image(&image),Err(Error::Integrity(seq)) if seq==n));
+    assert_eq!(fs::read(path).unwrap(), b"different");
+}

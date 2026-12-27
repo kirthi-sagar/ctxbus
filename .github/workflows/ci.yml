@@ -43,7 +43,8 @@ jobs:
           fixture=$(mktemp -d "$RUNNER_TEMP/ctxbus.XXXXXXXX")
           export fixture
           trap 'rm -rf "$fixture"' EXIT
-          export HOME="$fixture/home" TMPDIR="$fixture/tmp" CTXBUS_VERSION=v0.0.0
+          built=$(target/release/ctxbus --version)
+          export HOME="$fixture/home" TMPDIR="$fixture/tmp" CTXBUS_VERSION="v${built#ctxbus }"
           mkdir "$HOME" "$TMPDIR"
           case "$(uname -s)/$(uname -m)" in
             Linux/x86_64) target=x86_64-unknown-linux-gnu ;;
@@ -52,7 +53,7 @@ jobs:
           esac
           name="ctxbus-$CTXBUS_VERSION-$target"
           mkdir "$fixture/$name"
-          printf '%s\n' '#!/bin/sh' 'test "$1" = --version'  > "$fixture/$name/ctxbus"
+          cp target/release/ctxbus "$fixture/$name/ctxbus"
           tar -czf "$fixture/$name.tar.gz" -C "$fixture" "$name"
           (cd "$fixture" && shasum -a 256 "$name.tar.gz" > SHA256SUMS)
           cat > "$fixture/curl" <<'SH'
@@ -71,12 +72,18 @@ jobs:
           if sh install.sh 2>"$fixture/error"; then exit 1; fi
           grep -F 'SHA-256 mismatch' "$fixture/error"
           cmp "$fixture/$name/ctxbus" "$installed"
-          printf '%s\n' '#!/bin/sh' 'exit 1' > "$fixture/$name/ctxbus"
-          tar -czf "$fixture/$name.tar.gz" -C "$fixture" "$name"
-          (cd "$fixture" && shasum -a 256 "$name.tar.gz" > SHA256SUMS)
+          test -z "$(ls -A "$TMPDIR")"
+          export CTXBUS_VERSION=v0.0.0
+          wrong="ctxbus-$CTXBUS_VERSION-$target"
+          mkdir "$fixture/$wrong"
+          cp target/release/ctxbus "$fixture/$wrong/ctxbus"
+          tar -czf "$fixture/$wrong.tar.gz" -C "$fixture" "$wrong"
+          (cd "$fixture" && shasum -a 256 "$wrong.tar.gz" > SHA256SUMS)
           if sh install.sh 2>"$fixture/error"; then exit 1; fi
-          grep -F 'Cannot run ctxbus' "$fixture/error"
-          "$installed" --version
+          grep -F 'version mismatch' "$fixture/error"
+          cmp "$fixture/$name/ctxbus" "$installed"
+          test "$("$installed" --version)" = "$built"
+          test "$(ls -A "$HOME/.local/bin")" = ctxbus
           test -z "$(ls -A "$TMPDIR")"
       - name: Smoke test Windows installer
         if: runner.os == 'Windows'

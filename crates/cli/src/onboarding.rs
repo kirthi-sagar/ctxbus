@@ -153,6 +153,34 @@ fn selected_room(h: &Home, choice: Option<String>) -> Result<(PeerId, RoomId, bo
     let p = h.db()?.registered_peer(&id.peer, &id.public())?;
     Ok((id.peer.clone(), p.room, false))
 }
+pub(super) struct Binding {
+    installed: Option<String>,
+    pending: Option<String>,
+    pub selected: Option<String>,
+}
+pub(super) fn binding_selection(h: &Home, target: &str, choice: Option<String>) -> Result<Binding> {
+    let binding = h.dir.join(format!("connect-{target}"));
+    // The path binds the intent to the workspace and CLI. The only data
+    // needed to rebuild the managed entry is the reserved peer ID.
+    let journal = binding.with_extension("txn");
+    let pending = read(&journal)?;
+    let installed = read(&binding)?;
+    if let (Some(a), Some(b)) = (&pending, &installed)
+        && a != b
+    {
+        return Err("interrupted connect disagrees with current binding".into());
+    }
+    let selected = choice
+        .or_else(|| std::env::var("CTXBUS_PEER").ok())
+        .or_else(|| installed.clone().or_else(|| pending.clone()))
+        .or(read(&h.dir.join("current"))?);
+    Ok(Binding {
+        installed,
+        pending,
+        selected,
+    })
+}
+
 pub async fn connect(
     h: &Home,
     target: &str,
@@ -173,21 +201,13 @@ pub async fn connect(
         return Err("existing ctxbus skill differs, refusing to overwrite".into());
     }
     let binding = h.dir.join(format!("connect-{target}"));
-    // The path binds the intent to the workspace and CLI. The only data
-    // needed to rebuild the managed entry is the reserved peer ID.
     let journal = binding.with_extension("txn");
-    let pending = read(&journal)?;
-    let installed = read(&binding)?;
-    if let (Some(a), Some(b)) = (&pending, &installed)
-        && a != b
-    {
-        return Err("interrupted connect disagrees with current binding".into());
-    }
+    let Binding {
+        installed,
+        pending,
+        selected,
+    } = binding_selection(h, target, choice)?;
     let bound = installed.clone().or_else(|| pending.clone());
-    let selected = choice
-        .or_else(|| std::env::var("CTXBUS_PEER").ok())
-        .or_else(|| bound.clone())
-        .or(read(&h.dir.join("current"))?);
     if selected.is_none() && !h.path().exists() && h.dir.is_dir() {
         for entry in fs::read_dir(&h.dir)? {
             if entry?.path().extension().is_some_and(|ext| ext == "remote") {
@@ -555,6 +575,7 @@ pub async fn setup(h: &Home, display: &display::DisplayArgs, foreground: bool) -
         }
     };
     let install = confirm("Configure MCP and install the skill? (yes/no)", "yes")?;
+    let _activity = h.command_activity(|| Ok(mode != "join"))?;
     if mode == "lan" {
         eprintln!(
             "For a private five-minute device invite, run ctxbus --operator card --invite after setup."

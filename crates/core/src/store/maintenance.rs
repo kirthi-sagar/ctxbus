@@ -435,6 +435,9 @@ impl Store {
         })?)
     }
     /// Install only a verified checkpoint obtained from the trusted replication layer.
+    /// The caller must exclusively own the workspace and its archive directory
+    /// throughout restore, excluding other writers and migrations. No CLI command
+    /// currently invokes restore.
     pub fn install_image(&mut self, bytes: &[u8]) -> Result<()> {
         let image: RecoveryImage = serde_json::from_slice(bytes)?;
         if image.workspace != self.workspace
@@ -467,15 +470,22 @@ impl Store {
                 return Err(Error::Schema);
             }
             let path = self.archive_dir.join(name);
-            if path.exists() {
-                if fs::read(path)? != data {
+            if path.try_exists()? || path.is_symlink() {
+                if path.is_symlink() || fs::read(&path)? != data {
                     return Err(Error::Integrity(image.head));
                 }
             } else {
-                let mut file = File::create_new(path)?;
+                let stage = self.archive_dir.join(format!(".{}.tmp", Uuid::now_v7()));
+                let file = File::create_new(&stage)?;
+                let stage = Scratch(stage);
+                let mut file = file;
                 file.write_all(&data)?;
                 file.sync_all()?;
+                drop(file);
+                fs::rename(&stage.0, &path)?;
             }
+            #[cfg(unix)]
+            File::open(&self.archive_dir)?.sync_all()?;
         }
         let mut check = Self::open(
             &tmp.0,

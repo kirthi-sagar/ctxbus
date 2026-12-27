@@ -1354,3 +1354,32 @@ fn relay_after_message_ack_and_operator_orphan_recovery() {
     let record = h.ok(&["--operator", "work", "abandon", &n, "--outcome", "failed"]);
     assert_eq!(record["external_stop_confirmed"], false);
 }
+
+#[test]
+fn offline_doctor_and_active_client_leave_old_schema_untouched() {
+    use ctxbus_core::{Store, canonical};
+    let h = Home::new();
+    let db = h.root().join("local/bus.db");
+    let mut bytes = fs::read(&db).unwrap();
+    bytes[60..64].copy_from_slice(&4u32.to_be_bytes());
+    fs::write(&db, &bytes).unwrap();
+    let out = h.raw(&["doctor"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("back up"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("schema 4"));
+    assert_eq!(fs::read(&db).unwrap(), bytes);
+    let guard = fs::File::open(
+        h.root()
+            .join(format!(".activity-{}", canonical::digest("local"))),
+    )
+    .unwrap();
+    guard.lock_shared().unwrap();
+    let out = h.raw(&["init"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("active clients"),
+        "{out:?}"
+    );
+    assert_eq!(Store::file_version(&db).unwrap(), 4);
+    assert_eq!(fs::read(db).unwrap(), bytes);
+}

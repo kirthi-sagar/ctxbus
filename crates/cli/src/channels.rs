@@ -38,7 +38,7 @@ pub async fn revoke(h: &Home, target: PeerId) -> Result<()> {
     )
 }
 
-fn joined_profile(h: &Home, choice: Option<String>) -> Result<Option<Value>> {
+pub(super) fn joined_profile(h: &Home, choice: Option<String>) -> Result<Option<Value>> {
     let selected = choice
         .or_else(|| std::env::var("CTXBUS_PEER").ok())
         .or(onboarding::read(&h.dir.join("current"))?);

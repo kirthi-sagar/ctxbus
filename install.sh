@@ -4,6 +4,11 @@ set -eu
 fail() { printf 'ctxbus: %s\n' "$*" >&2; exit 1; }
 download() { curl -qfsSL --proto '=https' --proto-redir '=https' -o "$2" "$1"; }
 
+check_version() {
+    output=$("$1" --version) || return 1
+    [ "${output%"$cr"}" = "ctxbus ${version#v}" ]
+}
+
 main() {
     os=$(uname -s)
     arch=$(uname -m)
@@ -54,10 +59,28 @@ main() {
     tar -xOzf "$tmp/archive" "${file%.tar.gz}/ctxbus" > "$stage"
     [ -s "$stage" ] || fail "Missing executable"
     chmod 755 "$stage"
-    "$stage" --version >/dev/null || fail "Cannot run ctxbus on $os/$arch. Check architecture and Linux glibc (ldd --version), or build from source."
-    mv -f "$stage" "$bin/ctxbus"
+    cr=$(printf '\r')
+    check_version "$stage" || fail "Cannot run ctxbus or version mismatch (expected ctxbus ${version#v}). Check architecture and Linux glibc (ldd --version), or build from source."
+    # Keep a same-filesystem rollback link until the final path also passes.
+    backup=$(mktemp -d "$bin/.ctxbus-backup.XXXXXXXX")
+    if [ -e "$bin/ctxbus" ] || [ -L "$bin/ctxbus" ]; then
+        ln "$bin/ctxbus" "$backup/old" || { rmdir "$backup"; fail "Cannot preserve existing executable"; }
+    fi
+    if ! mv -f "$stage" "$bin/ctxbus"; then
+        rm -rf "$backup"
+        fail "Cannot install ctxbus"
+    fi
     stage=''
-    "$bin/ctxbus" --version >/dev/null || fail "Installed binary failed --version. Check mount permissions, architecture and Linux glibc, or build from source."
+    if ! check_version "$bin/ctxbus"; then
+        if [ -e "$backup/old" ] || [ -L "$backup/old" ]; then
+            mv -f "$backup/old" "$bin/ctxbus" || fail "Restore the previous executable from $backup/old"
+        else
+            rm -f "$bin/ctxbus"
+        fi
+        rmdir "$backup"
+        fail "Installed binary failed --version (expected ctxbus ${version#v})"
+    fi
+    rm -rf "$backup"
     printf 'Installed ctxbus %s at %s/ctxbus\n' "$version" "$bin"
     case ":${PATH}:" in
         *:"$bin":*) ;;

@@ -514,15 +514,24 @@ pub async fn doctor(h: &Home) -> Result<()> {
     if !leaves.is_empty() && !h.path().exists() {
         return h.emit(output::doctor, json!({"leaves":leaves,"remote_only":true}));
     }
-    let online = running(h);
-    let versions = daemon::versions(h, online);
-    if online && h.path().is_file() && Store::file_version(&h.path())? < Store::SCHEMA_VERSION {
-        h.emit(output::doctor, versions)?;
-        return Err(
-            "Old schema on live hub. Stop the hub, back up the workspace, then restart.".into(),
-        );
+    if !h.path().is_file() {
+        return Err("Workspace not initialized. Run ctxbus setup or ctxbus init first.".into());
     }
-    let db = h.db()?;
+    let online = running(h);
+    let mut versions = daemon::versions(h, online);
+    let schema = Store::file_version(&h.path())?;
+    if schema < Store::SCHEMA_VERSION {
+        versions["database_schema"] = json!(schema);
+        h.emit(output::doctor, versions)?;
+        return Err(format!("Database schema {schema} requires schema {}. Stop the hub and close active clients, back up the workspace, then upgrade with ctxbus init.",Store::SCHEMA_VERSION).into());
+    }
+    let db = Store::open_readonly(
+        &h.path(),
+        StoreConfig {
+            workspace: h.ws.clone(),
+            now_ms: now(),
+        },
+    )?;
     db.integrity_check()?;
     let verified = db.verify_chain()?;
     let wal = db.wal_stats()?;

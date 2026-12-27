@@ -130,11 +130,34 @@ async fn run(mut o: Options) -> Result<()> {
     let h = Home::paths(ws, o.json)?;
     let _activity = if matches!(
         o.command,
-        Command::Update { .. } | Command::Uninstall { .. }
+        Command::Update { .. } | Command::Uninstall { .. } | Command::Setup { .. }
     ) {
         None
     } else {
-        Some(h.activity(false)?)
+        let local = || {
+            Ok(match &o.command {
+                Command::Doctor
+                | Command::Stop
+                | Command::Join { .. }
+                | Command::Demo
+                | Command::Promote { .. } => false,
+                Command::Init | Command::Start { .. } | Command::Register { .. } => true,
+                _ if administrative => true,
+                Command::Connect { target, .. } => {
+                    let selected =
+                        onboarding::binding_selection(&h, target, o.as_peer.clone())?.selected;
+                    !selected
+                        .is_some_and(|id| h.dir.join(format!("{}.remote", id.trim())).is_file())
+                }
+                Command::Thread(args::Thread::Register { .. }) if h.path().is_file() => {
+                    channels::joined_profile(&h, o.as_peer.clone())?.is_none()
+                }
+                _ => !h
+                    .selected_peer(o.as_peer.clone())
+                    .is_ok_and(|id| h.dir.join(format!("{id}.remote")).is_file()),
+            })
+        };
+        Some(h.command_activity(local)?)
     };
     if matches!(o.command, Command::Start { .. }) {
         h.check_socket()?;
@@ -314,6 +337,9 @@ async fn run(mut o: Options) -> Result<()> {
                 || h.path().canonicalize().ok() == Some(standby_db.canonicalize()?)
             {
                 return Err("select the separate synchronized standby file".into());
+            }
+            if Store::file_version(&standby_db)? != Store::SCHEMA_VERSION {
+                return Err("Upgrade the standby under exclusive access before promotion".into());
             }
             let db = Store::open(
                 &standby_db,

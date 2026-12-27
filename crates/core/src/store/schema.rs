@@ -17,18 +17,40 @@ impl Store {
         Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
     }
     pub fn open(path: &Path, config: StoreConfig) -> Result<Self> {
+        Self::open_mode(path, config, false)
+    }
+    /// Validate the current schema without creating, upgrading or writing the database.
+    pub fn open_readonly(path: &Path, config: StoreConfig) -> Result<Self> {
+        Self::open_mode(path, config, true)
+    }
+    fn open_mode(path: &Path, config: StoreConfig, readonly: bool) -> Result<Self> {
         SecretScrubber.safe_identifier(config.workspace.as_str())?;
-        let mut db = Connection::open(path)?;
+        let mut db = if readonly {
+            let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+            db
+        } else {
+            Connection::open(path)?
+        };
         db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+        if !readonly {
+            db.execute_batch("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
             PRAGMA wal_autocheckpoint=1000; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;
             PRAGMA journal_size_limit=16777216;")?;
+        }
         let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         if mode != "wal" {
             return Err(Error::Schema);
         }
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = db.transaction_with_behavior(if readonly {
+            TransactionBehavior::Deferred
+        } else {
+            TransactionBehavior::Immediate
+        })?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if readonly && version != Self::SCHEMA_VERSION {
+            return Err(Error::Schema);
+        }
         let checksum = canonical::digest(SCHEMA);
         match version {
             0 => {

@@ -49,10 +49,10 @@ impl Home {
             .open(path)?;
         if exclusive {
             file.try_lock()
-                .map_err(|_| "workspace in use. Close active clients before purging")?;
+                .map_err(|_| "workspace in use. Close active clients, stop the hub, back up the workspace and retry")?;
         } else {
             file.try_lock_shared()
-                .map_err(|_| "workspace purge in progress")?;
+                .map_err(|_| "workspace purge or migration in progress")?;
             transport::local::private_dir(&self.dir)?;
             if self.dir.join("retired").try_exists()? {
                 return Err(
@@ -62,6 +62,28 @@ impl Home {
             }
         }
         Ok(file)
+    }
+    /// Acquire exclusive access directly for an upgrade. Only after the
+    /// migration commits may a daemon or long-lived client take shared access.
+    pub fn command_activity(&self, local: impl FnOnce() -> Result<bool>) -> Result<fs::File> {
+        // An unreadable file is not an upgrade candidate. The actual opener
+        // reports the error (including the daemon log for detached startup).
+        if self.path().is_file()
+            && Store::file_version(&self.path()).is_ok_and(|v| v < Store::SCHEMA_VERSION)
+            && local()?
+        {
+            let exclusive = self.activity(true)?;
+            transport::local::private_dir(&self.dir)?;
+            if self.dir.join("retired").try_exists()? {
+                return Err("workspace retired. Finish uninstall --purge".into());
+            }
+            uninstall::check(&self.path())?;
+            if !self.path().is_file() {
+                return Err("workspace disappeared before migration".into());
+            }
+            self.open_under(Some(&exclusive))?;
+        }
+        self.activity(false)
     }
     pub fn check_socket(&self) -> Result<()> {
         #[cfg(unix)]
@@ -113,17 +135,23 @@ impl Home {
         self.open()
     }
     fn open(&self) -> Result<Store> {
+        self.open_under(None)
+    }
+    fn open_under(&self, exclusive: Option<&fs::File>) -> Result<Store> {
         // Serialize offline migrations against daemon startup. Even an old
         // daemon without runtime metadata owns this lock.
         let upgrading =
             !self.path().is_file() || Store::file_version(&self.path())? < Store::SCHEMA_VERSION;
+        if upgrading && self.path().is_file() && exclusive.is_none() {
+            return Err("Migration requires exclusive access. Close active clients, stop the hub, back up the workspace and retry ctxbus init.".into());
+        }
         let _offline = if upgrading {
             daemon::available(self)?
         } else {
             None
         };
         if upgrading && _offline.is_none() {
-            return Err("Running hub uses an older schema. Stop the hub, back up the workspace, then restart with the new binary.".into());
+            return Err("Running hub uses an older schema. Stop the hub and close active clients, back up the workspace, then restart with the new binary.".into());
         }
         Ok(Store::open(
             &self.path(),

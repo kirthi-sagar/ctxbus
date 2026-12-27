@@ -19,19 +19,43 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_BUILD_JOBS: "3"
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - name: Validate release tag
+        run: '[[ "$TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - id: tag
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Require successful CI for the tagged commit
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.replace_assets) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ steps.tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          matches=$(gh run list --repo "$GH_REPO" --workflow ci.yml --commit "$COMMIT" --status success --json headSha --jq '.[].headSha')
+          grep -Fxq "$COMMIT" <<< "$matches" || { echo "No successful ci.yml run for $COMMIT" >&2; exit 1; }
   package:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Validate release tag
-        shell: bash
-        run: '[[ "$TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]'
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
       - run: cargo build --release --locked --bin ctxbus
       - name: Check executable version against tag
@@ -64,11 +88,19 @@ jobs:
           path: dist/*
           if-no-files-found: error
   publish:
-    needs: package
+    needs: [verify, package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Reject a moved tag
+        env:
+          EXPECTED: ${{ needs.verify.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: actions/download-artifact@v4
         with:
           pattern: package-*

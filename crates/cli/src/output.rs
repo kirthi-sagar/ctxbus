@@ -368,6 +368,10 @@ pub fn doctor(v: &Value) {
             text(&versions["daemon_schema"])
         );
     }
+    if let Some(schema) = versions.get("database_schema") {
+        println!("Database schema {schema} requires upgrade.");
+        return;
+    }
     if v.get("versions").is_none() && versions["mismatch"] == true {
         return;
     }

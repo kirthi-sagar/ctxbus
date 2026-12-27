@@ -184,18 +184,63 @@ fn install(dest: &Path, release: &Release, bytes: &[u8]) -> Result<()> {
     replace(&stage.0, dest)
 }
 fn verify_stage(path: &Path, tag: &str) -> Result<()> {
+    verify_stage_with_timeout(path, tag, std::time::Duration::from_secs(15))
+}
+
+fn verify_stage_with_timeout(path: &Path, tag: &str, timeout: std::time::Duration) -> Result<()> {
+    use std::time::{Duration, Instant};
+    // Drain both streams concurrently. Reject excessive output, and never
+    // wait indefinitely for EOF if a descendant inherits either pipe.
+    const LIMIT: u64 = 4096;
+    fn drain(
+        pipe: impl Read + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe.take(LIMIT + 1).read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(result);
+        });
+        rx
+    }
     let expected = format!("ctxbus {}", tag.strip_prefix('v').ok_or("invalid version")?);
-    let output = Process::new(path)
+    let deadline = Instant::now() + timeout;
+    let mut child = Process::new(path)
         .arg("--version")
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| {
             format!("cannot run staged {expected} ({e}). Check OS and runtime compatibility. Existing binary unchanged")
         })?;
-    if !output.status.success()
-        || std::str::from_utf8(&output.stdout)?.trim_end_matches(['\r', '\n']) != expected
+    let stdout = drain(child.stdout.take().expect("piped stdout"));
+    let stderr = drain(child.stderr.take().expect("piped stderr"));
+    let timeout_error = "staged --version timed out. Existing binary unchanged";
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            result => {
+                let _ = child.kill();
+                child.wait()?;
+                result?;
+                return Err(timeout_error.into());
+            }
+        }
+    };
+    let stdout = stdout
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| timeout_error)??;
+    let stderr = stderr
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| timeout_error)??;
+    if !status.success()
+        || stdout.len() as u64 > LIMIT
+        || stderr.len() as u64 > LIMIT
+        || std::str::from_utf8(&stdout)?.trim_end_matches(['\r', '\n']) != expected
     {
-        return Err(format!("staged executable failed --version (expected {expected}, status {}). Check runtime compatibility. Existing binary unchanged",output.status).into());
+        return Err(format!("staged executable failed --version (expected {expected}, status {status}). Check runtime compatibility. Existing binary unchanged").into());
     }
     Ok(())
 }
@@ -628,6 +673,26 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hanging_stage_is_killed_before_replacement() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            time::{Duration, Instant},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("ctxbus");
+        let stage = dir.path().join("stage");
+        fs::write(&dest, "old").unwrap();
+        fs::write(&stage, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+        let start = Instant::now();
+        let err = verify_stage_with_timeout(&stage, "v0.0.1", Duration::from_secs(1))
+            .and_then(|_| replace(&stage, &dest))
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out") && start.elapsed() < Duration::from_secs(5));
+        assert_eq!(fs::read(dest).unwrap(), b"old");
+    }
     #[cfg(unix)]
     #[test]
     fn failed_stage_or_incorrect_version_preserves_install() {
