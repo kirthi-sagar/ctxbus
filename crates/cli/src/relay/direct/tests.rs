@@ -1,0 +1,441 @@
+use super::*;
+use std::cell::{Cell, RefCell};
+fn options(extra: &[&str]) -> Relay {
+    let Command::Relay(o) = Options::parse_from(
+        ["ctxbus", "relay", "--pane", "%0"]
+            .into_iter()
+            .chain(extra.iter().copied()),
+    )
+    .command
+    else {
+        panic!()
+    };
+    o
+}
+fn home(path: &Path) -> Home {
+    Home {
+        dir: path.canonicalize().unwrap(),
+        ws: WorkspaceId::default(),
+        json: false,
+    }
+}
+#[test]
+fn sanitize_and_policy() {
+    let text = "\x1b[31m🦀\x1b[0m\x1b]title\x07\x1bPcmd\x1b\\\x1b_hidden\x1b\\\x00\x08\x07\n\t'\"";
+    assert_eq!(sanitize(text, true), "🦀\n\t'\"");
+    let o = options(&["--trust-peer", "T1,T2", "--allow-slash", "plan"]);
+    let internal = TaintLevel::InternalAgent;
+    assert_eq!(
+        pause(&o, "T1", internal, " \n /approve all").unwrap().0,
+        "paused_slash"
+    );
+    assert!(pause(&o, "T2", internal, "/plan task").is_none());
+    assert_eq!(
+        pause(&o, "T3", internal, "ok").unwrap().0,
+        "paused_untrusted_peer"
+    );
+    assert_eq!(
+        pause(&o, "T2", TaintLevel::UntrustedExternal, "/plan")
+            .unwrap()
+            .0,
+        "paused_taint"
+    );
+    assert_eq!(
+        prompt(
+            Path::new("."),
+            "[ctxbus]",
+            &fixtures::room(),
+            1,
+            " /plan task",
+            &o
+        )
+        .unwrap(),
+        "/plan [ctxbus]\ntask"
+    );
+}
+#[test]
+fn private_spool_and_inspected_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(dir.path());
+    let mut o = options(&["--trust-peer", "T2"]);
+    let room = fixtures::room();
+    let text = "🙂".repeat(5000);
+    let summary = prompt(&h.dir, "[ctxbus]", &room, 7, &text, &o).unwrap();
+    let path = h
+        .dir
+        .join("spool")
+        .join(format!("{}-7.md", canonical::digest(room.canonical())));
+    assert!(
+        summary.ends_with(&"🙂".repeat(512))
+            && summary.contains("20000 bytes seq=7")
+            && summary.contains(path.to_str().unwrap())
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        fs::remove_file(&path).unwrap();
+        symlink(h.dir.join("other"), &path).unwrap();
+        assert!(prompt(&h.dir, "[ctxbus]", &room, 7, &text, &o).is_err());
+    }
+    let mut d = Delivery::open(&h, &root(), &o).unwrap();
+    d.entries.insert(7, (room, vec![("pasted".into(), now())]));
+    d.save().unwrap();
+    drop(d);
+    assert!(Delivery::open(&h, &root(), &o).is_err());
+    o.clear_pending_paste = true;
+    assert!(!Delivery::open(&h, &root(), &o).unwrap().seen(7));
+}
+
+#[derive(Default)]
+struct Fake {
+    payload: RefCell<String>,
+    enters: Cell<usize>,
+    tail: RefCell<String>,
+}
+impl TerminalDriver for Fake {
+    fn verify_owner(&self) -> Result<()> {
+        Ok(())
+    }
+    fn capture_tail(&self) -> Result<String> {
+        Ok(self.tail.borrow().clone())
+    }
+    fn send_enter(&self) -> Result<()> {
+        self.enters.set(self.enters.get() + 1);
+        Ok(())
+    }
+    fn send_literal(&self, _: &str) -> Result<()> {
+        panic!()
+    }
+    fn paste_buffer(&self, text: &str) -> Result<()> {
+        self.payload.replace(text.to_owned());
+        self.tail.replace(format!("> {text}"));
+        Ok(())
+    }
+}
+#[test]
+fn ambiguous_echo_and_human_input_never_submit() {
+    let d = Fake::default();
+    let o = options(&[]);
+    for screen in [
+        ">",
+        "> other",
+        "> hello [y/n]",
+        "> Password:",
+        "> [Pasted text] draft",
+    ] {
+        d.tail.replace(screen.into());
+        assert!(confirm(&d, &o, ">", "hello").is_err());
+    }
+    assert_eq!(d.enters.get(), 0);
+    d.tail.replace("> [Pasted text #1 +4 lines]".into());
+    confirm(&d, &o, ">", "hello").unwrap();
+    assert_eq!(d.enters.get(), 1);
+}
+
+fn member(db: &mut Store, root: &CommitAuthority, name: &str) -> (Arc<Identity>, CommitAuthority) {
+    let mut reg = fixtures::peer(name, "A:a", AccessTier::Member);
+    let id = Arc::new(Identity::generate(reg.id.clone()).unwrap());
+    reg.public_key = id.public();
+    db.register_peer(root, &reg).unwrap();
+    (id, fixtures::auth(&reg))
+}
+fn message(a: &CommitAuthority, b: &CommitAuthority, text: &str) -> Envelope {
+    let mut e = fixtures::message();
+    e.origin_peer_id = a.peer_id.clone();
+    e.access_tier = AccessTier::Member;
+    e.target_peer_id = Some(b.peer_id.clone());
+    e.payload.text = text.into();
+    e
+}
+
+async fn roundtrip(
+    left: &dyn TerminalDriver,
+    right: &dyn TerminalDriver,
+    preview: bool,
+) -> Vec<String> {
+    let (dir, mut db, root) = fixtures::fixture();
+    let (one, a) = member(&mut db, &root, "T1");
+    let (two, b) = member(&mut db, &root, "T2");
+    let h = home(dir.path());
+    let room = fixtures::room();
+    let mut o = options(&["--trust-peer", "T1,T2", "--allow-slash", "plan"]);
+    o.dry_run = preview;
+    let mut expected = Vec::new();
+    for (author, target, id, driver, text) in [
+        (&a, &b, two, right, "review 'quotes' \"now\"\n```\n🦀\n```"),
+        (&b, &a, one, left, "reply\n🙂"),
+    ] {
+        let mut e = message(author, target, text);
+        let parent = if expected.is_empty() {
+            "none"
+        } else {
+            e.set_reply_parent(1).unwrap();
+            "1"
+        };
+        let seq = fixtures::submit(&mut db, author, &e).unwrap().seq;
+        let mut src = Source::Local(Box::new(fixtures::reopen(&dir)), id);
+        let row = src.batch(Some(&room), 6).await.unwrap().remove(0);
+        let mut cursor = Cursor::default();
+        cursor.observe(src.peer(), &row, 6);
+        let bell = cursor.pending.unwrap();
+        let mut delivery = Delivery::open(&h, src.peer(), &o).unwrap();
+        assert!(
+            delivery
+                .deliver(&mut src, &room, bell, (!preview).then_some(driver), ">", &o)
+                .await
+                .unwrap()
+        );
+        assert!(delivery.seen(seq));
+        assert_eq!(src.batch(Some(&room), 6).await.unwrap()[0].applied_seq, 0);
+        if !preview {
+            let page = src
+                .get(R::Events {
+                    after: 0,
+                    limit: 10,
+                })
+                .await
+                .unwrap();
+            src.get(R::AckPage {
+                seq,
+                page_receipt: page["page_receipt"].as_str().unwrap().into(),
+                receipt: None,
+            })
+            .await
+            .unwrap();
+            let row = src.batch(Some(&room), 6).await.unwrap().remove(0);
+            delivery.observe(&mut src, &row).await.unwrap();
+            assert_eq!(phase_of(&delivery.entries[&seq]), "acknowledged");
+            assert_eq!(
+                src.get(R::Journal { seq: Some(seq) })
+                    .await
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                4
+            );
+        }
+        expected.push(format!("[ctxbus from={}(cli) channel=local:A:a seq={seq} thread=corr-01 reply_to={parent}]\n{text}",author.peer_id));
+    }
+    expected
+}
+#[tokio::test]
+async fn symmetric_delivery_and_preview() {
+    let a = Fake::default();
+    let b = Fake::default();
+    a.tail.replace(">".into());
+    b.tail.replace(">".into());
+    roundtrip(&a, &b, true).await;
+    assert_eq!(a.enters.get() + b.enters.get(), 0);
+    let sent = roundtrip(&a, &b, false).await;
+    assert_eq!(*b.payload.borrow(), sent[0]);
+    assert_eq!(*a.payload.borrow(), sent[1]);
+    assert_eq!(a.enters.get() + b.enters.get(), 2);
+}
+
+#[cfg(unix)]
+struct Isolated(String);
+#[cfg(unix)]
+impl Drop for Isolated {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &self.0, "kill-server"])
+            .output();
+    }
+}
+#[cfg(unix)]
+impl Isolated {
+    fn pane(&self, file: &Path, prompt: &str) -> TmuxDriver {
+        // A real raw PTY consumer. Only accept bracketed input and a separate Enter.
+        let script = r#"import os,sys,tty
+tty.setraw(0)
+os.write(1,b'\x1b[?2004h'+sys.argv[2].encode())
+data=b''
+while True:
+    c=os.read(0,1)
+    if not c: break
+    data+=c
+    with open(sys.argv[1],'ab') as f: f.write(c)
+    if data.endswith(b'\x1b[201~'): os.write(1,b' [Pasted text +2 lines]')
+"#;
+        let out = std::process::Command::new("tmux")
+            .args([
+                "-L",
+                &self.0,
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "python3",
+                "-c",
+                script,
+            ])
+            .arg(file)
+            .arg(prompt)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "isolated tmux failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pane = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        TmuxDriver::validate(&pane).unwrap();
+        let mut driver = TmuxDriver(pane, String::new(), None, Some(self.0.clone()));
+        for _ in 0..100 {
+            if driver.capture_tail().unwrap() == prompt {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(driver.capture_tail().unwrap(), prompt);
+        driver.1 = driver.owner().unwrap();
+        driver.2 = foreground(driver.1.split_once(':').unwrap().0);
+        driver.verify_owner().unwrap();
+        driver
+    }
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn live_isolated_tmux_roundtrip() {
+    let version = match std::process::Command::new("tmux").arg("-V").output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("tmux absent");
+            return;
+        }
+        v => v.unwrap(),
+    };
+    eprintln!("Testing {}", String::from_utf8_lossy(&version.stdout));
+    let server = Isolated(format!("ctxbus-test-{}", MessageId::fresh()));
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("sender");
+    let b = tmp.path().join("recipient");
+    let one = server.pane(&a, ">");
+    let two = server.pane(&b, ">");
+    let sent = roundtrip(&one, &two, false).await;
+    let check = |p: &Path, msg: &str| {
+        let wanted = format!("\x1b[200~{msg}\x1b[201~\r");
+        for _ in 0..100 {
+            if fs::read(p).unwrap_or_default() == wanted.as_bytes() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read(p).unwrap(), wanted.as_bytes());
+    };
+    check(&b, &sent[0]);
+    check(&a, &sent[1]);
+    let o = options(&["--trust-peer", "T1", "--allow-slash", "plan"]);
+    let bell = Bell {
+        seq: 1,
+        generation: None,
+        hops: 0,
+        limit: 6,
+    };
+    for screen in ["> human draft", "⠦ >", "[y/n]"] {
+        let file = tmp.path().join(MessageId::fresh().to_string());
+        let d = server.pane(&file, screen);
+        let tail = d.capture_tail().unwrap();
+        assert_eq!(
+            decide_action(
+                &o,
+                "local:A:a",
+                bell,
+                Gate {
+                    auto: true,
+                    held: false,
+                    tail: &tail,
+                    stable_ms: 5000,
+                    elapsed_ms: 5000
+                }
+            ),
+            Action::Wait
+        );
+        assert!(!file.exists());
+    }
+    let h = home(tmp.path());
+    let room = fixtures::room();
+    let blocked = tmp.path().join("blocked");
+    let pane = server.pane(&blocked, ">");
+    paused_delivery(&pane).await;
+    assert!(!blocked.exists());
+    for text in ["/plan changes".to_owned(), "🙂".repeat(5000)] {
+        assert!(pause(&o, "T1", TaintLevel::InternalAgent, &text).is_none());
+        let path = tmp.path().join(MessageId::fresh().to_string());
+        let d = server.pane(&path, ">");
+        let payload = prompt(&h.dir, "[ctxbus]", &room, 8, &text, &o).unwrap();
+        d.paste_buffer(&payload).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        confirm(&d, &o, ">", &payload).unwrap();
+        check(&path, &payload);
+        if text.starts_with('/') {
+            assert!(payload.starts_with("/plan "))
+        } else {
+            assert!(payload.contains("seq=8") && payload.contains("spool/"))
+        }
+    }
+    private_spool_and_inspected_recovery();
+}
+
+async fn paused_delivery(driver: &dyn TerminalDriver) {
+    let (dir, mut db, root) = fixtures::fixture();
+    let (_, a) = member(&mut db, &root, "T1");
+    let (id, b) = member(&mut db, &root, "T2");
+    let (_, c) = member(&mut db, &root, "T3");
+    let mut source = Source::Local(Box::new(fixtures::reopen(&dir)), id);
+    let o = options(&["--trust-peer", "T1", "--allow-slash", "plan"]);
+    let mut journal = Delivery::open(&home(dir.path()), &b.peer_id, &o).unwrap();
+    let room = fixtures::room();
+    for (from, taint, text, phase) in [
+        (
+            &a,
+            TaintLevel::UntrustedExternal,
+            "evidence",
+            "paused_taint",
+        ),
+        (
+            &c,
+            TaintLevel::InternalAgent,
+            "hello",
+            "paused_untrusted_peer",
+        ),
+        (
+            &a,
+            TaintLevel::InternalAgent,
+            "\x1b[31m/approve",
+            "paused_slash",
+        ),
+    ] {
+        let mut e = message(from, &b, text);
+        e.taint_level = taint;
+        let seq = fixtures::submit(&mut db, from, &e).unwrap().seq;
+        let row = source.batch(Some(&room), 6).await.unwrap().remove(0);
+        let mut cursor = Cursor::default();
+        cursor.observe(&b.peer_id, &row, 6);
+        let bell = cursor.pending.unwrap();
+        assert_eq!(bell.seq, seq);
+        assert!(
+            !journal
+                .deliver(&mut source, &room, bell, Some(driver), ">", &o)
+                .await
+                .unwrap()
+        );
+        assert_eq!(phase_of(&journal.entries[&seq]), phase);
+        let entries = source.get(R::Journal { seq: Some(seq) }).await.unwrap();
+        assert_eq!(entries[0]["phase"], phase);
+        assert_eq!(entries[0]["peer_id"], "T2");
+    }
+}
+#[tokio::test]
+async fn paused_messages_never_paste_or_submit() {
+    let d = Fake::default();
+    d.tail.replace(">".into());
+    paused_delivery(&d).await;
+    assert!(d.payload.borrow().is_empty());
+    assert_eq!(d.enters.get(), 0);
+}

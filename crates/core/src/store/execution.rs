@@ -99,10 +99,56 @@ impl Intent {
     }
 }
 impl Store {
+    pub(super) fn record_phase(
+        &mut self,
+        a: &CommitAuthority,
+        room: &RoomId,
+        seq: Seq,
+        phase: &str,
+        detail: &str,
+    ) -> Result<Value> {
+        if !matches!(
+            phase,
+            "prepared"
+                | "pasted"
+                | "submitted"
+                | "acknowledged"
+                | "paused_taint"
+                | "paused_untrusted_peer"
+                | "paused_slash"
+                | "paused_ambiguous"
+        ) {
+            return Err(Error::Invalid("delivery phase"));
+        }
+        let detail: String = SecretScrubber
+            .scrub_text(&crate::display_block::sanitize(detail, false))
+            .chars()
+            .take(256)
+            .collect();
+        let session = self.session;
+        self.write(a,|tx,p|{
+            let access=policy(tx,p,room)?;
+            if !access.capabilities.read || seq<=channels::joined(tx,&p.peer_id,room)?{return Err(Error::Denied)}
+            // Free-form notes are content. Fixed relay phase markers carry no prose.
+            if !detail.is_empty(){session.guard(tx,a,room,None)?;}
+            let n=tx.execute("INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms)
+            SELECT ?1,?2,?3,?4,'direct',?5,?6,e.taint_level,?7
+            FROM (SELECT ?1 AS workspace_id,?2 AS room_id,?3 AS seq) s
+            LEFT JOIN work_items w USING(workspace_id,room_id,seq)
+            LEFT JOIN context_events e USING(workspace_id,room_id,seq)
+            WHERE coalesce(w.visibility,e.visibility_tier)>=?8
+              AND (coalesce(w.origin,e.origin_peer_id)=?4 OR
+                coalesce(CASE WHEN w.seq IS NOT NULL THEN w.recipient ELSE json_extract(e.payload_json,'$.data.target_peer_id') END,?4)=?4)",
+            params![room.workspace().as_str(),room.canonical(),seq,p.peer_id.as_str(),phase,detail,a.now_ms,access.tier as u8])?;
+            if n!=1{return Err(Error::Denied)}
+            Ok(object!({"recorded":true}))
+        })
+    }
     pub(super) fn journal(&self, p: &Principal, room: &RoomId, seq: Option<Seq>) -> Result<Value> {
-        let mut stmt = self.db.prepare(
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let mut stmt = tx.prepare(
             "WITH visible AS (
-                SELECT j.*, coalesce(w.origin,e.origin_peer_id) AS origin,
+                SELECT j.*, coalesce(w.visibility,e.visibility_tier) AS tier, coalesce(w.origin,e.origin_peer_id) AS origin,
                     CASE WHEN w.seq IS NOT NULL THEN w.recipient
                          ELSE json_extract(e.payload_json,'$.data.target_peer_id') END AS recipient
                 FROM delivery_journal j
@@ -116,11 +162,36 @@ impl Store {
                   AND json_extract(a.capabilities_json,'$.read') AND j.seq>a.joined_seq
                   AND coalesce(w.visibility,e.visibility_tier)>=max(a.access_tier,p.access_tier)
             )
-            SELECT id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms FROM visible
+            SELECT id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms,tier FROM visible
             WHERE recipient IS NULL OR recipient=?3 OR origin=?3
             ORDER BY id DESC LIMIT 64",
         )?;
-        let rows=stmt.query_map(params![room.workspace().as_str(),room.canonical(),p.peer_id.as_str(),seq],|r|Ok(object!({"id":r.get::<_,u64>(0)?,"seq":r.get::<_,Seq>(1)?,"peer_id":r.get::<_,String>(2)?,"mode":r.get::<_,String>(3)?,"phase":r.get::<_,String>(4)?,"detail":r.get::<_,String>(5)?,"taint_level":r.get::<_,Option<String>>(6)?,"created_at_ms":r.get::<_,i64>(7)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = Vec::new();
+        let mut cursor = stmt.query(params![
+            room.workspace().as_str(),
+            room.canonical(),
+            p.peer_id.as_str(),
+            seq
+        ])?;
+        while let Some(r) = cursor.next()? {
+            let seq: Seq = r.get(1)?;
+            let detail: String = r.get(5)?;
+            // Journal details may contain peer-authored free text.
+            if !detail.is_empty() {
+                self.session.record(
+                    &tx,
+                    &p.peer_id,
+                    room,
+                    seq,
+                    seq,
+                    r.get::<_, u8>(8)?.try_into()?,
+                )?;
+            }
+            rows.push(object!({"id":r.get::<_,u64>(0)?,"seq":seq,"peer_id":r.get::<_,String>(2)?,"mode":r.get::<_,String>(3)?,"phase":r.get::<_,String>(4)?,"detail":detail,"taint_level":r.get::<_,Option<String>>(6)?,"created_at_ms":r.get::<_,i64>(7)?}));
+        }
+        drop(cursor);
+        drop(stmt);
+        self.finish_read(tx)?;
         Ok(object!(rows))
     }
     pub(super) fn page_receipt(

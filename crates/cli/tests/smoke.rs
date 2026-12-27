@@ -725,6 +725,9 @@ impl Preview {
         Self::for_peer(h, "T1", extra)
     }
     fn for_peer(h: &Home, peer: &str, extra: &[&str]) -> Self {
+        Self::launch(h, peer, &[&["--mode", "wake"][..], extra].concat())
+    }
+    fn launch(h: &Home, peer: &str, extra: &[&str]) -> Self {
         let mut child = h
             .command()
             .args([
@@ -766,6 +769,28 @@ fn three_threads() -> Home {
         h.ok(&["thread", "register", "--label", label]);
     }
     h
+}
+#[test]
+fn direct_default_preview_shows_fenced_prompt_and_requires_live_trust() {
+    let h = three_threads();
+    let failure = h.raw(&["--as-peer", "T1", "relay", "--pane", "%0"]);
+    assert!(
+        !failure.status.success()
+            && String::from_utf8_lossy(&failure.stderr).contains("--trust-peer")
+    );
+    let preview = Preview::launch(&h, "T1", &["--trust-peer", "T2"]);
+    h.ok(&["--as-peer", "T2", "dm", "T1", "review ``` 🙂"]);
+    assert!(preview.next().starts_with("Direct delivery seq="));
+    assert_eq!(preview.next(), "````");
+    let header = preview.next();
+    assert!(
+        header.starts_with("[ctxbus from=T2(")
+            && header.contains("channel=local:dm:")
+            && header.ends_with("reply_to=none]"),
+        "{header}"
+    );
+    assert_eq!(preview.next(), "review ``` 🙂");
+    assert_eq!(preview.next(), "````");
 }
 #[test]
 fn relay_after_archive_wakes_new_dm_without_tainting_other_sends() {
@@ -824,6 +849,8 @@ fn relay_after_archive_wakes_new_dm_without_tainting_other_sends() {
             "--as-peer",
             "T3",
             "relay",
+            "--mode",
+            "wake",
             "--dry-run",
             "--channel",
             &room.canonical()

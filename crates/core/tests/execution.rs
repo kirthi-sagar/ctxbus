@@ -404,3 +404,64 @@ fn direct_event_journal_requires_backing_audience_visibility_and_floor() {
     .unwrap();
     assert_eq!(count(&mut db, &b), 0);
 }
+
+#[test]
+fn direct_phase_is_authenticated_scoped_bounded_and_scrubbed() {
+    let (dir, mut db, root) = fixture();
+    let b = join(&mut db, &root, "B", "A:a");
+    let c = join(&mut db, &root, "C", "A:a");
+    let mut e = message();
+    e.target_peer_id = Some(b.peer_id.clone());
+    let mut restricted = fact("decision", "test", 0);
+    restricted.visibility_tier = Some(AccessTier::Member);
+    e.payload.facts.push(restricted);
+    let seq = submit(&mut db, &root, &e).unwrap().seq;
+    let phase = |name: &str, mode: &str| R::RecordPhase {
+        seq,
+        phase: name.into(),
+        mode: mode.into(),
+        detail: format!("\x1b[31mred\x1b[0m\n password=hunter2 {}", "🙂".repeat(300)),
+    };
+    assert!(!format!("{:?}", phase("pasted", "direct")).contains("hunter2"));
+    assert!(serde_json::from_value::<R>(serde_json::json!({"RecordPhase":{"seq":seq,"mode":"direct","phase":"pasted","detail":"","peer_id":"T0"}})).is_err());
+    for name in [
+        "prepared",
+        "pasted",
+        "submitted",
+        "acknowledged",
+        "paused_taint",
+        "paused_untrusted_peer",
+        "paused_slash",
+        "paused_ambiguous",
+    ] {
+        db.room_request(&b, phase(name, "direct")).unwrap();
+    }
+    let rows = db
+        .room_request(&root, R::Journal { seq: Some(seq) })
+        .unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 8);
+    let detail = rows[0]["detail"].as_str().unwrap();
+    assert_eq!(rows[0]["peer_id"], "B");
+    assert_eq!(detail.chars().count(), 256);
+    assert!(
+        detail.starts_with("red ")
+            && !detail.contains("hunter2")
+            && !detail.chars().any(char::is_control)
+    );
+    assert!(db.room_request(&b, phase("forged", "direct")).is_err());
+    assert!(db.room_request(&b, phase("submitted", "runner")).is_err());
+    assert!(db.room_request(&c, phase("prepared", "direct")).is_err());
+    for update in [
+        "access_tier=3",
+        "access_tier=2,joined_seq=1",
+        "joined_seq=0,revoked_at_ms=1",
+    ] {
+        raw(&dir)
+            .execute(
+                &format!("UPDATE room_acl SET {update} WHERE peer_id='B'"),
+                [],
+            )
+            .unwrap();
+        assert!(db.room_request(&b, phase("prepared", "direct")).is_err());
+    }
+}

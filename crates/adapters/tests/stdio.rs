@@ -32,7 +32,7 @@ async fn main() {
     for inline in [false, true] {
         exercise(inline).await;
     }
-    eprintln!("test live_stdio_all_fifteen_tools ... ok");
+    eprintln!("test live_stdio_all_sixteen_tools ... ok");
 }
 
 async fn exercise(inline: bool) {
@@ -71,7 +71,7 @@ async fn exercise(inline: bool) {
     }
     let list = c.request("tools/list", json!({})).await;
     let tools = list["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     for t in tools {
         let name = t["name"].as_str().unwrap().strip_prefix("ctxbus_").unwrap();
         assert!(t["title"].as_str().is_some_and(|s| !s.trim().is_empty()));
@@ -80,7 +80,7 @@ async fn exercise(inline: bool) {
             hints["readOnlyHint"],
             matches!(
                 name,
-                "poll" | "snapshot" | "peers" | "changelog" | "conflicts" | "channels"
+                "poll" | "snapshot" | "peers" | "changelog" | "conflicts" | "channels" | "journal"
             )
         );
         assert_eq!(
@@ -330,6 +330,11 @@ async fn exercise(inline: bool) {
     let submitted = c.tool("submit", request.clone()).await;
     assert!(submitted["display_block"].is_string());
     assert_eq!(submitted["attempt_state"], "submitted");
+    assert_eq!(
+        c.tool("journal", json!({"channel":dm,"seq":submitted["seq"]}))
+            .await["entries"][0]["phase"],
+        "submitted"
+    );
     assert_eq!(submitted, c.tool("submit", request).await);
     for (name, args) in [
         ("send", json!({"channel":group,"text":"private plan"})),

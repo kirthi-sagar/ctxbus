@@ -33,6 +33,12 @@ pub enum RoomRequest {
         page_receipt: String,
         receipt: Option<(RoomId, FactKey)>,
     },
+    RecordPhase {
+        seq: Seq,
+        mode: String,
+        phase: String,
+        detail: String,
+    },
     Journal {
         seq: Option<Seq>,
     },
@@ -250,6 +256,7 @@ impl Store {
                     | Submit { .. }
                     | ClaimOp { .. }
                     | AckPage { .. }
+                    | RecordPhase { .. }
                     | Journal { .. }
                     | Search { .. }
                     | Work { .. }
@@ -297,6 +304,17 @@ impl Store {
                     return Err(Error::Invalid("fact receipts use Ack"));
                 }
                 object!(self.ack_page(a, room, seq, &page_receipt)?)
+            }
+            RecordPhase {
+                seq,
+                mode,
+                phase,
+                detail,
+            } => {
+                if mode != "direct" {
+                    return Err(Error::Denied);
+                }
+                self.record_phase(a, room, seq, &phase, &detail)?
             }
             Journal { seq } => self.journal(&p, room, seq)?,
             Channels => object!(self.list_channels(id)?),

@@ -1054,6 +1054,7 @@ fn mutation_id(request: &store::RoomRequest) -> Option<String> {
         Work { action, .. } if *action != store::WorkAction::List => Some("work transition".into()),
         Submit { client_op_id, .. } => Some(client_op_id.clone()),
         ClaimOp { claim_op_id, .. } => Some(claim_op_id.clone()),
+        RecordPhase { .. } => Some("delivery phase".into()),
         AckPage { .. } => Some("page acknowledgement".into()),
         Once { request_id, .. } => Some(request_id.to_string()),
         InChannel { request, .. } => mutation_id(request),

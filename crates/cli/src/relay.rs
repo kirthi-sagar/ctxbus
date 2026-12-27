@@ -1,4 +1,5 @@
-//! Opt-in wake hints. No message content is ever passed to the terminal.
+//! Direct prompt delivery or metadata-only wake hints.
+mod direct;
 use super::*;
 use args::Relay;
 use std::{
@@ -19,11 +20,12 @@ trait TerminalDriver {
     }
     fn capture_tail(&self) -> Result<String>;
     fn send_literal(&self, line: &str) -> Result<()>;
+    fn paste_buffer(&self, payload: &str) -> Result<()>;
     fn send_enter(&self) -> Result<()>;
 }
 
 #[cfg(unix)]
-struct TmuxDriver(String, String, Option<String>);
+struct TmuxDriver(String, String, Option<String>, Option<String>);
 #[cfg(target_os = "linux")]
 fn foreground(pid: &str) -> Option<String> {
     // pane_pid can remain the shell. tpgid identifies the foreground job.
@@ -79,7 +81,7 @@ impl TmuxDriver {
     }
     fn new(pane: &str, profile: &str) -> Result<Self> {
         Self::validate(pane)?;
-        let mut driver = Self(pane.into(), String::new(), None);
+        let mut driver = Self(pane.into(), String::new(), None, None);
         let meta = driver.owner()?;
         let (pid, command) = meta.split_once(':').ok_or("missing tmux owner")?;
         if !pid.parse::<u32>().is_ok_and(|n| n > 0)
@@ -114,8 +116,15 @@ impl TmuxDriver {
             .ok_or("dead or unknown tmux pane; reattach to a live coding CLI")?
             .to_owned())
     }
+    fn command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new("tmux");
+        if let Some(label) = &self.3 {
+            cmd.args(["-L", label]);
+        }
+        cmd
+    }
     fn call(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let out = std::process::Command::new("tmux").args(args).output()?;
+        let out = self.command().args(args).output()?;
         if !out.status.success() {
             return Err("tmux command failed; check the pane ID".into());
         }
@@ -144,6 +153,34 @@ impl TerminalDriver for TmuxDriver {
         let start = tail.rmatch_indices('\n').nth(9).map_or(0, |(i, _)| i + 1);
         Ok(tail[start..].to_owned())
     }
+    fn paste_buffer(&self, payload: &str) -> Result<()> {
+        use std::{io::Write, process::Stdio};
+        let name = format!("ctxbus-{}", MessageId::fresh());
+        let result = (|| -> Result<()> {
+            let mut child = self
+                .command()
+                .args(["load-buffer", "-b", &name, "-"])
+                .stdin(Stdio::piped())
+                .spawn()?;
+            let written = child
+                .stdin
+                .take()
+                .ok_or("missing tmux stdin")?
+                .write_all(payload.as_bytes());
+            let status = child.wait()?;
+            written?;
+            if !status.success() {
+                return Err("tmux load-buffer failed".into());
+            }
+            self.verify_owner()?;
+            self.call(&["paste-buffer", "-p", "-d", "-r", "-t", &self.0, "-b", &name])?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.call(&["delete-buffer", "-b", &name]);
+        }
+        result
+    }
     fn send_literal(&self, line: &str) -> Result<()> {
         self.call(&["send-keys", "-t", &self.0, "-l", "--", line])?;
         Ok(())
@@ -162,7 +199,7 @@ fn driver(o: &Relay) -> Result<Option<Box<dyn TerminalDriver>>> {
     if o.dry_run {
         Ok(None)
     } else {
-        Err("live relay requires Unix tmux and --pane %ID; use --dry-run for preview".into())
+        Err("live relay requires Unix tmux and --pane %ID; Windows awaits a ConPTY or hook driver. Use --dry-run for preview".into())
     }
 }
 
@@ -195,6 +232,7 @@ fn blocked(tail: &str, o: &Relay) -> bool {
             _ => "working",
         });
     lower.contains(&busy.to_lowercase())
+        || tail.chars().any(|c| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(c))
         || [
             "[y/n]",
             "(y/n)",
@@ -616,6 +654,14 @@ impl Progress {
 }
 
 async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
+    if o.mode == "direct" {
+        if !o.dry_run && o.trust_peer.is_empty() && !o.trust_all_room_peers {
+            return Err("direct delivery requires --trust-peer ID or --trust-all-room-peers. Use --mode wake for metadata only".into());
+        }
+        for id in &o.trust_peer {
+            PeerId::new(id)?;
+        }
+    }
     let driver = driver(&o)?;
     if idle(&o).is_empty() || idle(&o).chars().any(char::is_control) {
         return Err("invalid idle prefix".into());
@@ -632,9 +678,20 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             1000,
         )
     } else {
-        (Source::Local(Box::new(h.db()?), id), 250)
+        if service::running(h) {
+            let mut s = transport::Transport::default().local(h.socket(), id.clone());
+            let (_, epoch) = s.local_actor(None).await?;
+            (Source::Remote(Box::new(s), epoch, id.peer.clone()), 250)
+        } else {
+            (Source::Local(Box::new(h.db()?), id), 250)
+        }
     };
     let progress = Progress::open(h, source.peer(), o.dry_run)?;
+    let mut direct = if o.mode == "direct" {
+        Some(direct::Delivery::open(h, source.peer(), &o)?)
+    } else {
+        None
+    };
     let mut warned = false;
     let mut cursors = BTreeMap::new();
     let mut work_attempts = BTreeMap::<String, Cursor>::new();
@@ -711,6 +768,9 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             if row.state == NotificationState::Denied {
                 return Err("relay notification access denied".into());
             }
+            if let Some(d) = &mut direct {
+                d.observe(&mut source, &row).await?;
+            }
             let budget = row.budget;
             let warning = budget.exhausted().then_some((
                 row.held,
@@ -754,7 +814,9 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             let elapsed_ms = cursor.last.map_or(u128::MAX, |t| t.elapsed().as_millis());
             let mut key = channel.clone();
             let mut lane = &mut *cursor;
-            if let Some(b) = Cursor::work_bell(&row) {
+            if let Some(b) = Cursor::work_bell(&row)
+                && direct.as_ref().is_none_or(|d| !d.seen(b.seq))
+            {
                 let k = format!("*work:{channel}:{}:{}", b.seq, row.work_generation);
                 let w = active_work
                     .entry(k.clone())
@@ -768,7 +830,10 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 }
             }
             let Some(b) = lane.pending else { continue };
-            if !lane.attempts.due(b.seq, now() as u64) {
+            if direct.as_ref().is_some_and(|d| d.seen(b.seq)) {
+                continue;
+            }
+            if direct.is_none() && !lane.attempts.due(b.seq, now() as u64) {
                 if let Some(reason) = lane.escalation(b.seq) {
                     eprintln!("{channel} {reason}");
                 }
@@ -802,6 +867,23 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 Action::Skip => lane.pending = None,
                 Action::Ring(line) => {
                     let live = driver.as_ref().filter(|_| !o.dry_run);
+                    if let Some(d) = &mut direct {
+                        if d.deliver(
+                            &mut source,
+                            room,
+                            b,
+                            live.map(|driver| driver.as_ref()),
+                            &tail,
+                            &o,
+                        )
+                        .await?
+                        {
+                            cursor.last = Some(Instant::now());
+                            rang = true;
+                            changed = Instant::now();
+                        }
+                        continue;
+                    }
                     if let Some(d) = live {
                         if !retry(async || source.ready(room, b, o.max_hops).await).await? {
                             continue;
@@ -871,6 +953,9 @@ mod tests {
             }
             fn capture_tail(&self) -> Result<String> {
                 Ok(">".into())
+            }
+            fn paste_buffer(&self, _: &str) -> Result<()> {
+                panic!("unexpected paste")
             }
             fn send_literal(&self, _: &str) -> Result<()> {
                 self.writes.set(1);

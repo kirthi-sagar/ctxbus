@@ -24,7 +24,7 @@ pub struct Options {
 }
 #[derive(Subcommand)]
 pub enum Command {
-    /// Ring a fixed doorbell in an idle coding CLI pane for new authorized messages.
+    /// Deliver trusted prompts to an idle coding CLI or use --mode wake for metadata only.
     Relay(Relay),
     /// List this peer's channels and unread counts.
     Channels,
@@ -359,6 +359,20 @@ pub enum Thread {
 
 #[derive(Args, Debug)]
 pub struct Relay {
+    /// Direct pastes authorized prompts. Wake types only a fixed poll reminder.
+    #[arg(long,default_value="direct",value_parser=["direct","wake"])]
+    pub mode: String,
+    #[arg(long, value_delimiter = ',')]
+    pub trust_peer: Vec<String>,
+    #[arg(long)]
+    pub trust_all_room_peers: bool,
+    #[arg(long, value_delimiter = ',')]
+    pub allow_slash: Vec<String>,
+    #[arg(long, default_value_t = 16384)]
+    pub max_inline_bytes: usize,
+    /// Inspect and clear any unsent text in the pane before authorizing a retry.
+    #[arg(long)]
+    pub clear_pending_paste: bool,
     /// Exact tmux pane ID, e.g. %3. Omit only for a policy preview.
     #[arg(long, required_unless_present = "dry_run")]
     pub pane: Option<String>,
@@ -380,7 +394,7 @@ pub struct Relay {
     /// Skip missed work and reset the selected relay checkpoint to the current head.
     #[arg(long)]
     pub from_head: bool,
-    /// Print metadata-only decisions. Without a pane, preview assuming an idle prompt.
+    /// Preview without sending keys. Direct mode reads content. Without a pane, preview assuming an idle prompt.
     #[arg(long)]
     pub dry_run: bool,
 }
