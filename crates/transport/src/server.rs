@@ -60,6 +60,8 @@ impl StoreBackend for Mutex<Store> {
     }
 }
 pub struct Hub {
+    #[cfg(test)]
+    pub(crate) page_padding: Option<String>,
     slots: Slots,
     dashboard: std::sync::OnceLock<DashboardRotation>,
     db: Arc<dyn StoreBackend>,
@@ -93,6 +95,8 @@ impl Hub {
         operator: PeerId,
     ) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(test)]
+            page_padding: None,
             slots: Arc::new(tokio::sync::Semaphore::new(ADMISSION_LIMIT)),
             dashboard: Default::default(),
             db: backend,
@@ -294,6 +298,17 @@ impl Hub {
         {
             return Err(Failure::Auth);
         }
+        #[cfg(not(test))]
+        let frame_page = room_frame;
+        #[cfg(test)]
+        let frame_page = |mut page: serde_json::Value, read, offset, digest| {
+            if let Some(padding) = &self.page_padding
+                && page["events"].is_array()
+            {
+                page["padding"] = serde_json::Value::String(padding.clone());
+            }
+            room_frame(page, read, offset, digest)
+        };
         match b.op {
             Op::RotateDashboard { epoch: expected } => {
                 if !matches!(remote, Remote::Local)
@@ -320,7 +335,7 @@ impl Hub {
                 let value = db.room_request_verified(&auth, *request, |_, data, sig| {
                     verify(&b.key, data, sig)
                 })?;
-                room_frame(value, may_page, 0, None)
+                frame_page(value, may_page, 0, None)
             }
             Op::RoomMore {
                 epoch: expected,
@@ -335,7 +350,7 @@ impl Hub {
                     return Err(Failure::Auth);
                 }
                 // Recheck signature, ACLs and content taint for every fragment.
-                room_frame(
+                frame_page(
                     db.room_request_verified(&auth, *request, |_, data, sig| {
                         verify(&b.key, data, sig)
                     })?,

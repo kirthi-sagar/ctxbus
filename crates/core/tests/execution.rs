@@ -243,3 +243,164 @@ fn display_fences() {
         );
     }
 }
+
+#[test]
+fn repeated_polls_survive_ack_and_reopen() {
+    let (dir, mut db, root) = fixture();
+    submit(&mut db, &root, &message()).unwrap();
+    let poll = || R::Events {
+        after: 0,
+        limit: 10,
+    };
+    let page = db.room_request(&root, poll()).unwrap();
+    let token = page["page_receipt"].as_str().unwrap();
+    assert_eq!(page, db.room_request(&root, poll()).unwrap());
+    db.room_request(
+        &root,
+        R::AckPage {
+            seq: 1,
+            page_receipt: token.into(),
+            receipt: None,
+        },
+    )
+    .unwrap();
+    drop(db);
+    let mut db = reopen(&dir);
+    let mut later = root.clone();
+    later.now_ms += 1234;
+    assert_eq!(page, db.room_request(&later, poll()).unwrap());
+    let sql = raw(&dir);
+    let (count, hash, consumed): (i64, String, i64) = sql
+        .query_row(
+            "SELECT count(*),receipt_hash,consumed_at_ms FROM delivery_receipts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (count, hash, consumed),
+        (1, canonical::digest(token), root.now_ms)
+    );
+    let key: String = sql
+        .query_row(
+            "SELECT meta_value FROM cluster_meta WHERE meta_key='page_receipt_key'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(key.len(), 64);
+    for value in [
+        page,
+        db.room_request(&later, R::Status { state: None }).unwrap(),
+        db.status_metadata(&later, true).unwrap(),
+    ] {
+        assert!(!value.to_string().contains(&key));
+    }
+}
+
+#[test]
+fn receipt_scope_tracks_policy_epoch_session_and_range() {
+    let (dir, mut db, root) = fixture();
+    let mut b = join(&mut db, &root, "B", "A:a");
+    for _ in 0..2 {
+        submit(&mut db, &root, &message()).unwrap();
+    }
+    let poll = || R::Events {
+        after: 0,
+        limit: 10,
+    };
+    let base = db.room_request(&b, poll()).unwrap();
+    let token = &base["page_receipt"];
+    let ack = || R::AckPage {
+        seq: 2,
+        page_receipt: token.as_str().unwrap().into(),
+        receipt: None,
+    };
+    let changed = |page: serde_json::Value| {
+        assert!(page["page_receipt"].is_string());
+        assert_ne!(token, &page["page_receipt"]);
+    };
+    changed(
+        db.room_request(
+            &b,
+            R::Events {
+                after: 1,
+                limit: 10,
+            },
+        )
+        .unwrap(),
+    );
+    let short = db
+        .room_request(&b, R::Events { after: 0, limit: 1 })
+        .unwrap();
+    assert!(
+        db.room_request(
+            &b,
+            R::AckPage {
+                seq: 2,
+                page_receipt: short["page_receipt"].as_str().unwrap().into(),
+                receipt: None
+            }
+        )
+        .is_err()
+    );
+    changed(short);
+    let id = db.issue_execution(&root, &b.peer_id).unwrap();
+    db.with_execution(&b.peer_id, &id, |db| {
+        changed(db.room_request(&b, poll()).unwrap());
+        assert!(db.room_request(&b, ack()).is_err());
+    })
+    .unwrap();
+    let sql = raw(&dir);
+    for update in ["access_tier=3", "access_tier=2,joined_seq=1"] {
+        sql.execute(
+            &format!("UPDATE room_acl SET {update} WHERE peer_id='B'"),
+            [],
+        )
+        .unwrap();
+        changed(db.room_request(&b, poll()).unwrap());
+        assert!(db.room_request(&b, ack()).is_err());
+    }
+    sql.execute("UPDATE room_acl SET joined_seq=0 WHERE peer_id='B'", [])
+        .unwrap();
+    db.advance_epoch(&root, 2).unwrap();
+    b.coordinator_epoch = 2;
+    changed(db.room_request(&b, poll()).unwrap());
+    assert!(db.room_request(&b, ack()).is_err());
+}
+
+#[test]
+fn direct_event_journal_requires_backing_audience_visibility_and_floor() {
+    let (dir, mut db, root) = fixture();
+    let b = join(&mut db, &root, "B", "A:a");
+    let c = join(&mut db, &root, "C", "A:a");
+    let mut e = message();
+    e.target_peer_id = Some(b.peer_id.clone());
+    let mut restricted = fact("decision", "test", 0);
+    restricted.visibility_tier = Some(AccessTier::Member);
+    e.payload.facts.push(restricted);
+    submit(&mut db, &root, &e).unwrap();
+    let sql = raw(&dir);
+    for seq in [1, 99] {
+        sql.execute("INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,created_at_ms) VALUES('local','local:A:a',?1,'T0','direct','submitted','accepted',1000)",[seq]).unwrap();
+    }
+    let count = |db: &mut Store, a: &store::CommitAuthority| {
+        db.room_request(a, R::Journal { seq: None })
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(count(&mut db, &root), 1);
+    assert_eq!(count(&mut db, &b), 1);
+    assert_eq!(count(&mut db, &c), 0);
+    sql.execute("UPDATE room_acl SET access_tier=3 WHERE peer_id='B'", [])
+        .unwrap();
+    assert_eq!(count(&mut db, &b), 0);
+    sql.execute(
+        "UPDATE room_acl SET access_tier=2,joined_seq=1 WHERE peer_id='B'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(count(&mut db, &b), 0);
+}

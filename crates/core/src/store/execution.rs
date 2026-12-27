@@ -100,12 +100,26 @@ impl Intent {
 }
 impl Store {
     pub(super) fn journal(&self, p: &Principal, room: &RoomId, seq: Option<Seq>) -> Result<Value> {
-        let mut stmt=self.db.prepare("SELECT j.id,j.seq,j.peer_id,j.mode,j.phase,j.detail,j.taint_level,j.created_at_ms FROM delivery_journal j JOIN work_items w USING(workspace_id,room_id,seq) JOIN room_acl a USING(workspace_id,room_id) JOIN peers p ON p.peer_id=a.peer_id AND p.workspace_id=a.workspace_id
-          WHERE j.workspace_id=?1 AND j.room_id=?2 AND a.peer_id=?3 AND (?4 IS NULL OR j.seq=?4)
-          AND a.revoked_at_ms IS NULL AND p.revoked_at_ms IS NULL AND json_extract(a.capabilities_json,'$.read')
-          AND j.seq>a.joined_seq AND w.visibility>=max(a.access_tier,p.access_tier)
-          AND (w.recipient IS NULL OR w.recipient=a.peer_id OR w.origin=a.peer_id)
-          ORDER BY j.id DESC LIMIT 64")?;
+        let mut stmt = self.db.prepare(
+            "WITH visible AS (
+                SELECT j.*, coalesce(w.origin,e.origin_peer_id) AS origin,
+                    CASE WHEN w.seq IS NOT NULL THEN w.recipient
+                         ELSE json_extract(e.payload_json,'$.data.target_peer_id') END AS recipient
+                FROM delivery_journal j
+                LEFT JOIN work_items w USING(workspace_id,room_id,seq)
+                LEFT JOIN context_events e USING(workspace_id,room_id,seq)
+                JOIN room_acl a USING(workspace_id,room_id)
+                JOIN peers p ON p.peer_id=a.peer_id AND p.workspace_id=a.workspace_id
+                WHERE j.workspace_id=?1 AND j.room_id=?2 AND a.peer_id=?3
+                  AND (?4 IS NULL OR j.seq=?4) AND (w.seq IS NOT NULL OR e.seq IS NOT NULL)
+                  AND a.revoked_at_ms IS NULL AND p.revoked_at_ms IS NULL
+                  AND json_extract(a.capabilities_json,'$.read') AND j.seq>a.joined_seq
+                  AND coalesce(w.visibility,e.visibility_tier)>=max(a.access_tier,p.access_tier)
+            )
+            SELECT id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms FROM visible
+            WHERE recipient IS NULL OR recipient=?3 OR origin=?3
+            ORDER BY id DESC LIMIT 64",
+        )?;
         let rows=stmt.query_map(params![room.workspace().as_str(),room.canonical(),p.peer_id.as_str(),seq],|r|Ok(object!({"id":r.get::<_,u64>(0)?,"seq":r.get::<_,Seq>(1)?,"peer_id":r.get::<_,String>(2)?,"mode":r.get::<_,String>(3)?,"phase":r.get::<_,String>(4)?,"detail":r.get::<_,String>(5)?,"taint_level":r.get::<_,Option<String>>(6)?,"created_at_ms":r.get::<_,i64>(7)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(object!(rows))
     }
@@ -118,9 +132,6 @@ impl Store {
         scope: (AccessTier, Seq),
     ) -> Result<String> {
         let session = self.session.0.to_string();
-        let mut bytes = [0; 32];
-        getrandom::fill(&mut bytes).map_err(|_| Error::Invalid("OS randomness"))?;
-        let token = canonical::hex(&bytes);
         self.write(a, |tx, p| {
             let access = policy(tx, p, room)?;
             if !access.capabilities.read
@@ -128,8 +139,21 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
+            // RoomMore regenerates the same authorized page for every fragment.
+            let token = canonical::digest(json(&(
+                receipt_key(tx, a.now_ms)?,
+                room.workspace().as_str(),
+                room.canonical(),
+                p.peer_id.as_str(),
+                &session,
+                a.coordinator_epoch,
+                access.tier as u8,
+                scope.1,
+                after,
+                through,
+            ))?);
             tx.execute(
-                "INSERT INTO delivery_receipts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL)",
+                "INSERT OR IGNORE INTO delivery_receipts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL)",
                 params![
                     canonical::digest(&token),
                     room.workspace().as_str(),
@@ -138,7 +162,7 @@ impl Store {
                     session,
                     a.coordinator_epoch,
                     access.tier as u8,
-                    channels::joined(tx, &p.peer_id, room)?,
+                    scope.1,
                     after,
                     through,
                     a.now_ms
@@ -159,9 +183,36 @@ impl Store {
             let access=policy(tx,p,room)?;
             if !access.capabilities.read || tx.execute("UPDATE delivery_receipts SET consumed_at_ms=coalesce(consumed_at_ms,?1)
              WHERE receipt_hash=?2 AND workspace_id=?3 AND room_id=?4 AND peer_id=?5 AND session_id=?6 AND epoch=?7
-             AND access_tier>=?8 AND joined_seq=?9 AND through_seq=?10",params![a.now_ms,canonical::digest(token),room.workspace().as_str(),room.canonical(),p.peer_id.as_str(),session,a.coordinator_epoch,access.tier as u8,channels::joined(tx,&p.peer_id,room)?,seq])?!=1{return Err(Error::Denied)}
+             AND access_tier=?8 AND joined_seq=?9 AND through_seq=?10",params![a.now_ms,canonical::digest(token),room.workspace().as_str(),room.canonical(),p.peer_id.as_str(),session,a.coordinator_epoch,access.tier as u8,channels::joined(tx,&p.peer_id,room)?,seq])?!=1{return Err(Error::Denied)}
             Self::advance_in(tx,p,a,room,seq)?;
             Ok(true)
         })
     }
+}
+
+// Only absence permits initialization. Invalid key material and read errors fail closed.
+fn receipt_key(tx: &Transaction<'_>, now: i64) -> Result<String> {
+    const KEY: &str = "page_receipt_key";
+    let key: Option<String> = tx
+        .query_row(
+            "SELECT meta_value FROM cluster_meta WHERE meta_key=?1",
+            [KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(key) = key {
+        if key.len() != 64
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(Error::Schema);
+        }
+        return Ok(key);
+    }
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Invalid("OS randomness"))?;
+    let key = canonical::hex(&bytes);
+    set_meta(tx, KEY, &key, now)?;
+    Ok(key)
 }

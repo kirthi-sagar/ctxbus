@@ -335,6 +335,80 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn fragmented_events_have_stable_receipt_and_digest() {
+        use store::RoomRequest as R;
+        let (dir, mut db, root) = fixture();
+        let mut reg = fixtures::peer("reader", "A:a", AccessTier::Member);
+        let id = Identity::generate(reg.id.clone()).unwrap();
+        reg.public_key = id.public();
+        db.register_peer(&root, &reg).unwrap();
+        fixtures::submit(&mut db, &root, &message()).unwrap();
+        let request = || {
+            Box::new(R::Events {
+                after: 0,
+                limit: 10,
+            })
+        };
+        let mut expected = db.room_request(&fixtures::auth(&reg), *request()).unwrap();
+        // Event data is capped at 320 KiB. Simulate larger page metadata
+        // without relaxing the production event budget or transport frame limit.
+        let padding = "x".repeat(MAX);
+        expected["padding"] = serde_json::Value::String(padding.clone());
+        let mut hub = Hub::new(
+            db,
+            Authority::initialize(&dir.path().join("ca")).unwrap(),
+            root.peer_id,
+        );
+        Arc::get_mut(&mut hub).unwrap().page_padding = Some(padding);
+        let call = |op| hub.clone().dispatch(Remote::Local, frame(&id, op));
+        let bytes = encode(&expected).unwrap();
+        assert!(bytes.len() > MAX);
+        let hash = canonical::digest(&bytes);
+        let mut buf = Vec::new();
+        let mut op = Op::Room {
+            epoch: 1,
+            request: request(),
+        };
+        loop {
+            let Reply::Portion {
+                digest,
+                data,
+                next_offset,
+            } = call(op).await
+            else {
+                panic!("missing Events fragment at {}", buf.len())
+            };
+            assert_eq!(digest, hash);
+            buf.extend(B64.decode(data).unwrap());
+            let Some(offset) = next_offset else { break };
+            assert_eq!(offset, buf.len());
+            op = Op::RoomMore {
+                epoch: 1,
+                request: request(),
+                offset,
+                digest,
+            };
+        }
+        assert_eq!(buf, bytes);
+        let page = client::verified_room(&buf, &hash).unwrap();
+        let ack = R::AckPage {
+            seq: page["through_seq"].as_u64().unwrap(),
+            page_receipt: page["page_receipt"].as_str().unwrap().into(),
+            receipt: None,
+        };
+        assert!(
+            matches!(call(Op::Room{epoch:1,request:Box::new(ack)}).await,Reply::Room(v) if v==true)
+        );
+        assert_eq!(
+            fixtures::raw(&dir)
+                .query_row("SELECT count(*) FROM delivery_receipts", [], |row| row
+                    .get::<_, usize>(0))
+                .unwrap(),
+            1
+        );
+    }
+
     async fn enrolled(hub: &Arc<Hub>, name: &str) -> (Identity, Vec<u8>, Token, DeviceId) {
         let t = hub
             .token(
