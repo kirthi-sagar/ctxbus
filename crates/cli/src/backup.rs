@@ -451,6 +451,30 @@ pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub fn release(h: &Home, cmd: args::Release) -> Result<()> {
     let summary = match cmd {
+        args::Release::Manifest {
+            tag,
+            commit,
+            key_id,
+            dir,
+            out,
+        } => {
+            update::tag(&tag)?;
+            check(&dir)?;
+            let mut assets = Vec::new();
+            for name in entries(&dir)? {
+                let path = dir.join(&name);
+                let size = regular(&path)?;
+                if !name.ends_with(".zip") && !name.ends_with(".tar.gz") {
+                    return Err("expected only .zip and .tar.gz release archives".into());
+                }
+                assets.push(
+                    json!({"name":name,"size_bytes":size,"sha256":Store::file_sha256(&path)?}),
+                );
+            }
+            let bytes = releases::manifest_bytes(&tag, &commit, &key_id, assets)?;
+            publish(&out, &bytes)?;
+            json!({"path":out,"tag":tag})
+        }
         args::Release::Keygen { out } => {
             let suffix = |ext: &str| {
                 let mut name = out.clone().into_os_string();

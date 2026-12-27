@@ -127,9 +127,20 @@ The runner uses a detached worktree under its own `local/worktrees/`. It capture
 
 ## 5. Keep decisions with the operator
 
-**Class B has a local artifact boundary.** The hub records metadata. The runner retains `local/patches/SEQ-GENERATION.patch` and its sibling `.binding` file. The operator can inspect `ctxbus --operator patch list` and reject with `ctxbus --operator patch reject SEQ --reason "declined"`. Built-in `patch show` and `patch apply` require the recorded patch path to match the hub's local path. Apply also checks the local binding, completed generation, clean repository, base commit and exact digest. Two private homes on the same machine do **not** satisfy that path requirement.
+**Class B requires operator review.** The hub stores metadata. Transfer only the worker's `local/patches/SEQ-GENERATION.patch` through an authorized private channel into an operator-owned directory (0700, patch 0600). Keep the original bytes. Do not copy the worker's Git metadata or binding, link home directories or share T0 credentials.
 
-For isolated accounts, transfer only the proposal through an authorized private channel into an operator-owned review directory. Treat it as untrusted. Compare its SHA-256 with the hub record using `sha256sum` on Linux or `shasum -a 256` on macOS. The operator alone should inspect the complete diff, verify the clean base in a separate trusted clone, run `git apply --check` and decide whether to apply manually. A manual application leaves ctxbus without an applied decision. Record it separately. If a built-in applied record is mandatory, stop here. Never bridge the homes with symlinks, edit bindings, share T0 or relax directory access.
+In the operator login, identify the submission, then substitute its sequence and full SHA-256 for `SEQ` and `DIGEST`. Choose your own trusted clean clone at the recorded base commit.
+
+```sh
+ctxbus --operator patch list
+ctxbus --operator patch show SEQ --file "$HOME/review/proposal.patch"
+# Only after inspecting the entire untrusted diff
+ctxbus --operator patch apply SEQ --sha256 DIGEST --file "$HOME/review/proposal.patch" --repo "$HOME/trusted-clone"
+```
+
+Show records the content read. Both commands check the regular file (maximum 1 MiB), byte length and SHA-256 against the hub record. A matching digest confirms the proposal's identity. It says nothing about code safety. To decline, use `ctxbus --operator patch reject SEQ --reason "declined"`.
+
+Imported apply requires both paths. It checks readiness, cleanliness and HEAD, marks a changed base stale, checks the diff with Git, then applies it without committing and records the decision. Avoid concurrent edits. If recording fails after application, inspect the checkout and hub before retrying. Without `--file`, review uses the hub-local path and apply still requires its local `.binding`.
 
 **Class C stays on the hub.** A submission with `--effect external-approval` does not wake Direct or run through the runner. Only the operator should review the original request, compare its canonical payload digest with `ctxbus --operator approvals list`, then choose `ctxbus --operator approvals approve SEQ --digest DIGEST` or `ctxbus --operator approvals deny SEQ --reason "declined"`. Approval permits a manual claim. It does not execute an action or constrain what an independent shell can do.
 

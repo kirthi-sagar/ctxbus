@@ -502,6 +502,19 @@ fn env_name(name: &str) -> Result<String, String> {
 
 #[derive(Subcommand)]
 pub enum Release {
+    /// Build a canonical inventory of offline release archives.
+    Manifest {
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        key_id: String,
+        #[arg(long)]
+        dir: std::path::PathBuf,
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
     Keygen {
         #[arg(long)]
         out: std::path::PathBuf,
@@ -536,11 +549,20 @@ pub enum Patch {
     List,
     Show {
         seq: u64,
+        /// Review an imported patch against the hub digest.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
     },
     Apply {
         seq: u64,
+        /// Review an imported patch against the hub digest.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
         #[arg(long)]
         sha256: String,
+        /// Trusted clean checkout, required only with --file.
+        #[arg(long)]
+        repo: Option<std::path::PathBuf>,
     },
     Reject {
         seq: u64,

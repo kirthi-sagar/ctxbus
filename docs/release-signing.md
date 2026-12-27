@@ -13,30 +13,27 @@ This creates `release.key` (64 lowercase hex characters, owner-only on Unix) and
 
 ## Sign a reviewed build
 
-1. Transfer the final archives, exact tag and full source commit to the offline machine. Independently validate the build provenance, compute each archive's SHA-256 and length in bytes, and check the release tag against the source. Signing authenticates the reviewed inventory. It cannot establish how a binary was built.
-2. Prepare `RELEASE_MANIFEST.json` with exactly these fields. Replace all placeholders. List each downloadable platform archive once using its exact basename. Use ASCII letters, digits, dot, underscore and hyphen. Avoid double dots and paths.
-
-```json
-{
-  "format_version": 1,
-  "tag": "v0.8.0",
-  "commit_sha": "<40 lowercase hex digits>",
-  "key_id": "<16 lowercase hex digits from release.pub>",
-  "created_at_utc": "2026-12-27T12:00:00Z",
-  "assets": [
-    {
-      "name": "ctxbus-v0.8.0-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "<64 lowercase hex digits>",
-      "size_bytes": 12345678
-    }
-  ]
-}
-```
-
-3. Sign only after reviewing the inventory. The helper validates the schema and key ID. It does not read or hash archives for you.
+1. On the connected release host, download the published archives into a fresh directory. Run from the intended GitHub repository.
 
 ```sh
+gh release download v0.8.0 --pattern '*.tar.gz' --pattern '*.zip' --dir dist
+```
+
+2. Transfer the archives to the offline signer. Independently confirm the complete platform inventory, build provenance, tag and source commit. Set `COMMIT` to the verified 40-character lowercase commit SHA and `KEY_ID` to the 16-character lowercase hex ID from `release.pub`. The builder accepts only regular `.tar.gz` and `.zip` files in a nonempty flat directory. Keep checksums and manifest files outside it. Use ASCII letters, digits, dot, underscore and hyphen without double dots. Symlinks and subdirectories are refused. Check the offline clock before building.
+
+```sh
+ctxbus release manifest --tag v0.8.0 --commit "$COMMIT" --key-id "$KEY_ID" --dir dist --out RELEASE_MANIFEST.json
+cat RELEASE_MANIFEST.json
+# Review the sorted names, SHA-256 hashes, lengths, commit, tag and UTC timestamp before signing.
 ctxbus release sign --key release.key --manifest RELEASE_MANIFEST.json --out RELEASE_MANIFEST.sig
+```
+
+The builder hashes the archives. The signer validates the manifest and key ID without rereading the archives. Neither command overwrites existing output.
+
+3. Transfer only the manifest and signature back to the connected host. Confirm that the published archives still match the signed inventory, then attach both files.
+
+```sh
+gh release upload v0.8.0 RELEASE_MANIFEST.json RELEASE_MANIFEST.sig
 ```
 
 The signed bytes are ASCII `ctxbus-release-manifest-v1`, one LF, then ctxbus canonical JSON of the manifest. The detached signature is exactly 128 lowercase hex characters without a trailing newline. Publish the JSON and signature beside the archives and SHA256SUMS. Publication is a separate manual step. Never upload the private seed.

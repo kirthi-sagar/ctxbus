@@ -155,6 +155,28 @@ fn safe_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
+/// Use the same calendar and strict schema as the offline signer.
+pub fn manifest_bytes(
+    tag: &str,
+    commit: &str,
+    id: &str,
+    assets: Vec<serde_json::Value>,
+) -> Checked<Vec<u8>> {
+    let now = time::OffsetDateTime::from(std::time::SystemTime::now());
+    let utc = format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        now.date(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    let value = serde_json::json!({"format_version":1,"tag":tag,"commit_sha":commit,"key_id":id,"created_at_utc":utc,"assets":assets});
+    let bytes = canonical::json(&value)
+        .map_err(|_| "invalid manifest")?
+        .into_bytes();
+    parse(&bytes)?;
+    Ok(bytes)
+}
 pub fn sign_manifest(seed: &str, bytes: &[u8]) -> Checked<String> {
     let (m, data) = parse(bytes)?;
     let key = SigningKey::from_bytes(&decode(seed)?);

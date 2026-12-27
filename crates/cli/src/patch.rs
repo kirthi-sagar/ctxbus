@@ -46,6 +46,9 @@ fn read_git(cmd: &mut Git) -> Result<String> {
 }
 pub fn base(repo: &Path) -> Result<String> {
     check(repo)?;
+    if !repo.is_dir() {
+        return Err("expected repository directory".into());
+    }
     if !read_git(git(repo).args(["rev-parse", "--show-prefix"]))?
         .trim()
         .is_empty()
@@ -216,7 +219,7 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
     let (mut db, a) = channels::local_operator(h, h.key(root(), false)?.as_ref())?;
     let seq = match cmd {
         Patch::List => return h.emit(output::review, db.reviews(&a, true, None)?),
-        Patch::Show { seq } | Patch::Apply { seq, .. } | Patch::Reject { seq, .. } => seq,
+        Patch::Show { seq, .. } | Patch::Apply { seq, .. } | Patch::Reject { seq, .. } => seq,
     };
     let rows = db.reviews(&a, true, Some(seq))?;
     let row = &rows[0];
@@ -227,19 +230,40 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
             db.decide_patch(&a, seq, sha, "rejected", reason.as_deref().unwrap_or(""))?,
         );
     }
-    let path = h
-        .dir
-        .canonicalize()?
-        .join("patches")
-        .join(format!("{seq}-{}.patch", row["generation"]));
-    if Some(path.as_path()) != row["patch_path"].as_str().map(Path::new) {
-        return Err("patch is not local to this hub".into());
-    }
+    let path = match &cmd {
+        Patch::Apply {
+            file: Some(_),
+            repo: None,
+            ..
+        } => return Err("--file requires --repo for apply".into()),
+        Patch::Apply {
+            file: None,
+            repo: Some(_),
+            ..
+        } => return Err("--repo requires --file".into()),
+        Patch::Show {
+            file: Some(path), ..
+        }
+        | Patch::Apply {
+            file: Some(path), ..
+        } => path.clone(),
+        _ => {
+            let path = h
+                .dir
+                .canonicalize()?
+                .join("patches")
+                .join(format!("{seq}-{}.patch", row["generation"]));
+            if Some(path.as_path()) != row["patch_path"].as_str().map(Path::new) {
+                return Err("patch is not local to this hub".into());
+            }
+            path
+        }
+    };
     let diff = file(&path)?;
     if canonical::digest(&diff) != sha || row["patch_bytes"] != diff.len() {
         return Err("patch digest or size mismatch".into());
     }
-    let Patch::Apply { sha256, .. } = cmd else {
+    let Patch::Apply { sha256, repo, .. } = cmd else {
         db.record_patch_read(&a, seq)?;
         return h.emit(
             output::review,
@@ -249,13 +273,19 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
     if row["state"] != "staged" || row["ready"] != 1 || sha256 != sha {
         return Err("patch not ready or incorrect SHA-256".into());
     }
-    let repo = row["repo_path"].as_str().ok_or("invalid repository")?;
     let expected = row["base_commit_sha"].as_str().ok_or("invalid base")?;
-    if file(&path.with_extension("binding"))? != canonical::json(&(repo, expected, sha))?.as_bytes()
-    {
-        return Err("local patch binding mismatch".into());
-    }
-    let repo = Path::new(repo);
+    let repo = if let Some(path) = repo.as_deref() {
+        path
+    } else {
+        let repo = row["repo_path"].as_str().ok_or("invalid repository")?;
+
+        if file(&path.with_extension("binding"))?
+            != canonical::json(&(repo, expected, sha))?.as_bytes()
+        {
+            return Err("local patch binding mismatch".into());
+        }
+        Path::new(repo)
+    };
     if base(repo)? != expected {
         db.decide_patch(&a, seq, sha, "stale", "")?;
         return Err("HEAD changed; patch is stale".into());

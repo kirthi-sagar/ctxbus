@@ -1783,7 +1783,7 @@ mod supervised {
             &h,
             "cat >/dev/null; echo changed >tracked; echo extra >extra",
         );
-        for decision in ["reject", "stale", "apply"] {
+        for decision in ["import", "import-stale", "reject", "stale", "apply"] {
             let seq = submit(&h, "staged-patch")["seq"].to_string();
             assert_eq!(h.ok(&runner)["state"], "completed");
             assert_eq!(fs::read_to_string(&tracked).unwrap(), "original\n");
@@ -1800,6 +1800,61 @@ mod supervised {
             let sha = item["patch_sha256"].as_str().unwrap();
             let path = std::path::Path::new(item["patch_path"].as_str().unwrap());
             assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            if decision.starts_with("import") {
+                let clone = h.root().join(decision);
+                let dest = clone.to_str().unwrap();
+                git(&["clone", ".", dest]);
+                let copy = clone.with_extension("patch");
+                let name = copy.to_str().unwrap();
+                let show = ["--operator", "patch", "show", &seq, "--file", name];
+                let apply = [
+                    "--operator",
+                    "patch",
+                    "apply",
+                    &seq,
+                    "--sha256",
+                    sha,
+                    "--file",
+                    name,
+                    "--repo",
+                    dest,
+                ];
+                let refuse = |args: &[&str]| assert!(!h.raw(args).status.success(), "{args:?}");
+                let data = fs::read(path).unwrap();
+                fs::write(&copy, "tampered").unwrap();
+                refuse(&show);
+                refuse(&apply);
+                fs::remove_file(&copy).unwrap();
+                std::os::unix::fs::symlink(path, &copy).unwrap();
+                refuse(&show);
+                refuse(&apply);
+                fs::remove_file(&copy).unwrap();
+                fs::rename(path, &copy).unwrap();
+                fs::remove_file(path.with_extension("binding")).unwrap();
+                assert_eq!(h.ok(&show)["diff"], String::from_utf8(data).unwrap());
+                let sql = rusqlite::Connection::open(h.root().join("local/bus.db")).unwrap();
+                assert!(sql.query_row("SELECT EXISTS(SELECT 1 FROM session_taint WHERE peer_id='T0' AND last_seq>=?1)",[seq.parse::<i64>().unwrap()],|r|r.get::<_,bool>(0)).unwrap());
+                refuse(&apply[..8]);
+                refuse(&[&apply[..6], &apply[8..]].concat());
+                fs::write(clone.join("dirty"), "x").unwrap();
+                refuse(&apply);
+                fs::remove_file(clone.join("dirty")).unwrap();
+                if decision == "import-stale" {
+                    git(&["-C", dest, "commit", "--allow-empty", "-m", "advance"]);
+                    refuse(&apply);
+                    assert_eq!(list()[0]["state"], "stale");
+                } else {
+                    assert_eq!(h.ok(&apply)["state"], "applied");
+                    assert_eq!(
+                        fs::read_to_string(clone.join("tracked")).unwrap(),
+                        "changed\n"
+                    );
+                    git(&["-C", dest, "restore", "tracked"]);
+                    refuse(&apply);
+                }
+                assert_eq!(fs::read_to_string(&tracked).unwrap(), "original\n");
+                continue;
+            }
             let show = ["--operator", "patch", "show", &seq];
             let diff = h.ok(&show)["diff"].as_str().unwrap().to_string();
             assert_eq!(canonical::digest(&diff), sha);
@@ -2113,8 +2168,50 @@ fn offline_release_helpers_protect_seed_and_verify_signature() {
     let info: Value = serde_json::from_slice(&fs::read(public).unwrap()).unwrap();
     let seed = fs::read_to_string(&key).unwrap();
     assert_eq!(seed.len(), 64);
-    let doc = json!({"format_version":1,"tag":"v0.8.0","commit_sha":"a".repeat(40),"key_id":info["key_id"],"created_at_utc":"2026-01-02T03:04:05Z","assets":[{"name":"a.zip","size_bytes":3,"sha256":ctxbus_core::canonical::digest("abc")}]});
-    fs::write(&manifest, doc.to_string()).unwrap();
+    let dir = h.root().join("dist");
+    fs::create_dir(&dir).unwrap();
+    let commit = "a".repeat(40);
+    let build = [
+        "release",
+        "manifest",
+        "--tag",
+        "v0.8.0",
+        "--commit",
+        &commit,
+        "--key-id",
+        info["key_id"].as_str().unwrap(),
+        "--dir",
+        dir.to_str().unwrap(),
+        "--out",
+        manifest.to_str().unwrap(),
+    ];
+    assert!(!h.raw(&build).status.success());
+    fs::write(dir.join("z.tar.gz"), b"xyz").unwrap();
+    fs::write(dir.join("a.zip"), b"abc").unwrap();
+    for (index, bad) in [(3, "bad"), (5, "123"), (7, "AAAAAAAAAAAAAAAA")] {
+        let mut invalid = build;
+        invalid[index] = bad;
+        assert!(!h.raw(&invalid).status.success());
+    }
+    fs::create_dir(dir.join("sub.zip")).unwrap();
+    assert!(!h.raw(&build).status.success());
+    fs::remove_dir(dir.join("sub.zip")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("a.zip"), dir.join("link.zip")).unwrap();
+        assert!(!h.raw(&build).status.success());
+        fs::remove_file(dir.join("link.zip")).unwrap();
+    }
+    h.ok(&build);
+    assert!(!h.raw(&build).status.success());
+    let bytes = fs::read(&manifest).unwrap();
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(doc["assets"][0]["name"], "a.zip");
+    assert_eq!(doc["assets"][1]["name"], "z.tar.gz");
+    assert_eq!(
+        ctxbus_core::canonical::json(&doc).unwrap().as_bytes(),
+        bytes
+    );
     let sign = [
         "release",
         "sign",
@@ -2149,18 +2246,21 @@ fn offline_release_helpers_protect_seed_and_verify_signature() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(sig.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
-    releases::verify_signed_manifest(
-        &fs::read(manifest).unwrap(),
-        &fs::read(sig).unwrap(),
-        "v0.8.0",
-        "a.zip",
-        b"abc",
-        &[(
-            info["key_id"].as_str().unwrap(),
-            info["public_key"].as_str().unwrap(),
-        )],
-    )
-    .unwrap();
+    let verify = |archive: &[u8]| {
+        releases::verify_signed_manifest(
+            &bytes,
+            &fs::read(&sig).unwrap(),
+            "v0.8.0",
+            "a.zip",
+            archive,
+            &[(
+                info["key_id"].as_str().unwrap(),
+                info["public_key"].as_str().unwrap(),
+            )],
+        )
+    };
+    verify(b"abc").unwrap();
+    assert!(verify(b"abd").is_err());
 }
 
 #[test]
