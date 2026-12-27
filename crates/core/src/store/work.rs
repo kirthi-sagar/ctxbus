@@ -15,6 +15,7 @@ pub enum WorkAction {
 
 const LEASE_MS: i64 = 60_000;
 struct Item {
+    cleared: bool,
     intent: [Option<String>; 4],
     seq: Seq,
     origin: String,
@@ -123,7 +124,10 @@ fn transition(
             return Err(Error::Conflict);
         }
     }
-    let mut stmt=tx.prepare("SELECT seq,w.origin,recipient,state,owner,generation,token_hash,until_ms,epoch,i.delivery_mode,i.effect_class,i.attempt_state,i.process_state FROM work_items w LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
+    let mut stmt=tx.prepare("SELECT seq,w.origin,recipient,w.state,owner,generation,token_hash,until_ms,epoch,i.delivery_mode,i.effect_class,i.attempt_state,i.process_state,
+            i.effect_class IS NOT 'external_approval' OR d.state IS 'approved'
+            FROM work_items w LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
+            LEFT JOIN approval_decisions d USING(workspace_id,room_id,seq)
             WHERE workspace_id=?1 AND room_id=?2 AND seq>?3 AND visibility>=?4 AND (recipient IS NULL OR recipient=?5 OR w.origin=?5)
             AND (?6 OR seq=?7) ORDER BY seq LIMIT 65")?;
     let mut items = stmt
@@ -148,6 +152,7 @@ fn transition(
                     hash: r.get(6)?,
                     until: r.get(7)?,
                     epoch: r.get(8)?,
+                    cleared: r.get(13)?,
                     intent: [r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?],
                 })
             },
@@ -174,6 +179,7 @@ fn transition(
             }
             item["claimable"] = object!(
                 !held
+                    && w.cleared
                     && matches!(w.state(a), "accepted" | "expired")
                     && w.recipient.as_deref().is_none_or(|target| target == id)
             );
@@ -186,6 +192,9 @@ fn transition(
         return Ok(object!({"items":rows,"held":held,"next_after_seq":next}));
     }
     let mut w = items.pop().ok_or(Error::Denied)?;
+    if action == Claim && !w.cleared {
+        return Err(Error::Denied);
+    }
     let mut secret = None;
     match action {
         Mark => return Ok(w.view(a)),
@@ -472,6 +481,7 @@ pub(super) fn claimable_count(
         AND (w.recipient IS NULL OR w.recipient=r.peer_id)
         AND w.visibility>=max(r.access_tier,?3) AND w.seq>r.joined_seq
         AND json_extract(r.capabilities_json,'$.read') AND json_extract(r.capabilities_json,'$.send')
+        AND NOT EXISTS(SELECT 1 FROM execution_intents i LEFT JOIN approval_decisions d USING(seq) WHERE i.seq=w.seq AND i.effect_class='external_approval' AND d.state IS NOT 'approved')
         AND (w.state='accepted' OR (w.state IN ('claimed','running') AND (w.epoch IS NOT ?4 OR coalesce(w.until_ms,0)<=?5)))
         AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||w.room_id) AND meta_value='1')",
         params![p.peer_id.as_str(),room.map(RoomId::canonical),p.tier as u8,a.coordinator_epoch,a.now_ms],|r|r.get(0))?)

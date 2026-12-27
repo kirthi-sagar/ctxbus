@@ -117,7 +117,7 @@ fn upgrade_v4_preserves_history_receipts_and_membership() {
     submit(&mut db, &a, &message()).unwrap();
     let head = db.verify_chain().unwrap();
     drop(db);
-    raw(&dir).execute_batch("DROP TABLE execution_intents; DROP TABLE claim_operations; DROP TABLE delivery_receipts; DROP TABLE delivery_journal; ALTER TABLE fact_delivery_receipts RENAME TO delivery_receipts; DELETE FROM schema_migrations WHERE version=6; DROP TABLE work_items; DELETE FROM schema_migrations WHERE version=5; PRAGMA user_version=4;
+    raw(&dir).execute_batch("DROP TABLE staged_patches; DROP TABLE approval_decisions; DELETE FROM schema_migrations WHERE version=7; DROP TABLE execution_intents; DROP TABLE claim_operations; DROP TABLE delivery_receipts; DROP TABLE delivery_journal; ALTER TABLE fact_delivery_receipts RENAME TO delivery_receipts; DELETE FROM schema_migrations WHERE version=6; DROP TABLE work_items; DELETE FROM schema_migrations WHERE version=5; PRAGMA user_version=4;
     INSERT INTO delivery_receipts VALUES('local','local:A:a','k','local:A:a',1,'42',1,1000);").unwrap();
     let db = reopen(&dir);
     assert_eq!(db.verify_chain().unwrap().hash, head.hash);
@@ -132,7 +132,7 @@ fn upgrade_v4_preserves_history_receipts_and_membership() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
             .unwrap(),
-        6
+        7
     );
     assert_eq!(
         conn.query_row(

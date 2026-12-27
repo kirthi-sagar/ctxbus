@@ -1661,6 +1661,183 @@ mod supervised {
         );
     }
     #[test]
+    fn approval_decisions_require_operator_and_exact_digest() {
+        let h = three_threads();
+        for command in ["patch", "approvals"] {
+            assert!(
+                !h.raw(&["--as-peer", "T1", command, "list"])
+                    .status
+                    .success()
+            );
+            assert!(
+                !h.raw(&["--as-peer", "T1", command, "list", "--operator"])
+                    .status
+                    .success()
+            );
+        }
+        for approve in [true, false] {
+            let seq = submit(&h, "external-approval")["seq"].to_string();
+            let list = h.ok(&["--operator", "approvals", "list"]);
+            assert_eq!(list[0]["state"], "pending");
+            let digest = list[0]["payload_digest"].as_str().unwrap();
+            let args = [
+                "--operator",
+                "approvals",
+                "approve",
+                &seq,
+                "--digest",
+                digest,
+            ];
+            assert!(
+                !h.raw(&[
+                    "--operator",
+                    "approvals",
+                    "approve",
+                    &seq,
+                    "--digest",
+                    &"0".repeat(64)
+                ])
+                .status
+                .success()
+            );
+            if approve {
+                assert_eq!(h.ok(&args)["state"], "approved");
+            } else {
+                assert_eq!(
+                    h.ok(&[
+                        "--operator",
+                        "approvals",
+                        "deny",
+                        &seq,
+                        "--reason",
+                        "declined"
+                    ])["state"],
+                    "denied"
+                );
+            }
+            assert!(!h.raw(&args).status.success());
+            assert_eq!(run(&h, "/missing", "1")["decision"], "no eligible work");
+        }
+    }
+
+    #[test]
+    fn staged_patch_is_isolated_bound_and_applied_once() {
+        let h = three_threads();
+        let repo = h.root().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "user.name=Tester",
+                    "-c",
+                    "user.email=test@example.org",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init"]);
+        let tracked = repo.join("tracked");
+        fs::write(&tracked, "original\n").unwrap();
+        git(&["add", "tracked"]);
+        git(&["commit", "-m", "base"]);
+        let exe = program(
+            &h,
+            "cat >/dev/null; echo changed >tracked; echo extra >extra",
+        );
+        let runner = [
+            "--as-peer",
+            "T2",
+            "runner",
+            "--trust-peer",
+            "T1",
+            "--once",
+            "--exec",
+            &exe,
+            "--effect",
+            "staged-patch",
+            "--repo",
+            repo.to_str().unwrap(),
+        ];
+        let list = || h.ok(&["--operator", "patch", "list"]);
+        submit(&h, "staged-patch");
+        program(&h, "cat >/dev/null; echo password=example123 >tracked");
+        let refusal = h.raw(&runner);
+        assert!(
+            String::from_utf8_lossy(&refusal.stderr).contains("secret detected"),
+            "{refusal:?}"
+        );
+        assert_eq!(list(), json!([]));
+        assert_eq!(
+            fs::read_dir(h.root().join("local/patches"))
+                .unwrap()
+                .count(),
+            0
+        );
+        program(
+            &h,
+            "cat >/dev/null; echo changed >tracked; echo extra >extra",
+        );
+        for decision in ["reject", "stale", "apply"] {
+            let seq = submit(&h, "staged-patch")["seq"].to_string();
+            assert_eq!(h.ok(&runner)["state"], "completed");
+            assert_eq!(fs::read_to_string(&tracked).unwrap(), "original\n");
+            assert!(!repo.join("extra").exists());
+            assert_eq!(
+                fs::read_dir(h.root().join("local/worktrees"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+            let records = list();
+            let item = &records[0];
+            assert_eq!(item["state"], "staged");
+            let sha = item["patch_sha256"].as_str().unwrap();
+            let path = std::path::Path::new(item["patch_path"].as_str().unwrap());
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            let show = ["--operator", "patch", "show", &seq];
+            let diff = h.ok(&show)["diff"].as_str().unwrap().to_string();
+            assert_eq!(canonical::digest(&diff), sha);
+            let apply = ["--operator", "patch", "apply", &seq, "--sha256", sha];
+            fs::write(path, "tampered").unwrap();
+            assert!(!h.raw(&show).status.success());
+            assert!(!h.raw(&apply).status.success());
+            fs::write(path, diff).unwrap();
+            fs::write(repo.join("dirty"), "x").unwrap();
+            assert!(!h.raw(&apply).status.success());
+            assert!(!h.raw(&runner).status.success());
+            fs::remove_file(repo.join("dirty")).unwrap();
+            match decision {
+                "reject" => assert_eq!(
+                    h.ok(&[
+                        "--operator",
+                        "patch",
+                        "reject",
+                        &seq,
+                        "--reason",
+                        "declined"
+                    ])["state"],
+                    "rejected"
+                ),
+                "stale" => {
+                    git(&["commit", "--allow-empty", "-m", "advance"]);
+                    assert!(!h.raw(&apply).status.success());
+                    assert_eq!(list()[0]["state"], "stale");
+                }
+                _ => {
+                    assert_eq!(h.ok(&apply)["state"], "applied");
+                    assert_eq!(fs::read_to_string(&tracked).unwrap(), "changed\n");
+                    assert!(!h.raw(&apply).status.success());
+                }
+            }
+        }
+    }
+    #[test]
     fn refuses_untrusted_or_unsupported() {
         let h = three_threads();
         submit(&h, "staged-patch");

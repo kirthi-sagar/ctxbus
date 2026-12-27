@@ -433,7 +433,7 @@ fn bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
 }
 
 // Hard-link publication is atomic and never replaces an existing name.
-fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     check(path)?;
     let parent = path
         .parent()

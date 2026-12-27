@@ -103,7 +103,7 @@ impl Store {
                  AND wi.visibility>=max(a.access_tier,?4) AND wi.origin<>a.peer_id
                  AND (wi.recipient IS NULL OR wi.recipient=a.peer_id)
                  AND (wi.state='accepted' OR (wi.state IN ('claimed','running') AND (wi.epoch IS NOT ?11 OR coalesce(wi.until_ms,0)<=?12)))
-                 AND NOT EXISTS(SELECT 1 FROM execution_intents i WHERE i.seq=m.seq AND i.delivery_mode='runner')
+                 AND NOT EXISTS(SELECT 1 FROM execution_intents i WHERE i.seq=m.seq AND (i.delivery_mode='runner' OR i.effect_class='external_approval'))
                  AND m.hop_count<min(m.max_hops,?5)
                  AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn:'||m.room_id||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=?10)
                  AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn_floor:'||m.room_id||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=m.seq)
@@ -116,7 +116,7 @@ impl Store {
                  AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn_floor:'||m.room_id||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=m.seq)
                  AND m.visibility_tier>=max(a.access_tier,?4)
                  AND m.event_kind='user_input' AND m.origin_peer_id<>a.peer_id
-                 AND NOT EXISTS(SELECT 1 FROM execution_intents i WHERE i.seq=m.seq AND i.delivery_mode='runner')
+                 AND NOT EXISTS(SELECT 1 FROM execution_intents i WHERE i.seq=m.seq AND (i.delivery_mode='runner' OR i.effect_class='external_approval'))
                  AND m.hop_count<min(m.max_hops,?5)
                  AND json_extract(m.payload_json,'$.data.delivery_mode')='auto'
                  AND coalesce(json_extract(m.payload_json,'$.data.target_peer_id'),a.peer_id)=a.peer_id

@@ -642,6 +642,8 @@ impl Store {
                 ("delivery_receipts",a.now_ms.saturating_sub(7*day),"created_at_ms < ?1"),
                 ("delivery_journal",a.now_ms.saturating_sub(30*day),
                  "(created_at_ms < ?1 OR id <= (SELECT id FROM delivery_journal ORDER BY id DESC LIMIT 1 OFFSET 50000))
+                  AND NOT EXISTS (SELECT 1 FROM staged_patches s WHERE s.seq=delivery_journal.seq AND s.state='staged')
+                  AND NOT EXISTS (SELECT 1 FROM approval_decisions d WHERE d.seq=delivery_journal.seq AND d.state='pending')
                   AND NOT EXISTS (SELECT 1 FROM work_items w WHERE w.seq=delivery_journal.seq AND w.state NOT IN ('completed','failed'))
                   AND NOT EXISTS (SELECT 1 FROM execution_intents i WHERE i.seq=delivery_journal.seq AND i.attempt_state NOT IN ('completed','failed','cancelled'))"),
                 ("cluster_meta",anchor,

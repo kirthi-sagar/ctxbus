@@ -797,3 +797,18 @@ pub fn attestation(v: &Value) {
         }
     }
 }
+
+pub fn review(v: &Value) {
+    if let Some(diff) = v["diff"].as_str() {
+        print!("{}", corebus::display_block::sanitize(diff, true));
+    } else if let Some(rows) = v.as_array() {
+        if rows.is_empty() {
+            println!("No review records.");
+        }
+        for row in rows {
+            println!("{row}");
+        }
+    } else {
+        println!("{v}");
+    }
+}

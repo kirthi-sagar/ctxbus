@@ -549,7 +549,7 @@ pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
     }
 }
 
-fn local_operator(h: &Home, id: &Identity) -> Result<(Store, CommitAuthority)> {
+pub(super) fn local_operator(h: &Home, id: &Identity) -> Result<(Store, CommitAuthority)> {
     if h.dir.join(format!("{}.remote", id.peer)).try_exists()? {
         return Err("run this operator action on the hub".into());
     }

@@ -33,6 +33,16 @@ pub enum RoomRequest {
         page_receipt: String,
         receipt: Option<(RoomId, FactKey)>,
     },
+    StagePatch {
+        seq: Seq,
+        token: String,
+        generation: u64,
+        repo_path: String,
+        base_commit_sha: String,
+        patch_path: String,
+        patch_sha256: String,
+        patch_bytes: u64,
+    },
     RunnerState {
         seq: Seq,
         token: String,
@@ -273,6 +283,7 @@ impl Store {
                     | Submit { .. }
                     | ClaimOp { .. }
                     | AckPage { .. }
+                    | StagePatch { .. }
                     | RunnerState { .. }
                     | RunnerFinish { .. }
                     | RecordPhase { .. }
@@ -324,6 +335,7 @@ impl Store {
                 }
                 object!(self.ack_page(a, room, seq, &page_receipt)?)
             }
+            op @ StagePatch { .. } => self.stage_patch(a, room, op)?,
             RunnerState {
                 seq,
                 token,

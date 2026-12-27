@@ -32,7 +32,7 @@ fn upgrade_v5_retains_work_history_acl_and_fact_receipts() {
     let head = db.verify_chain().unwrap();
     drop(db);
     let sql = raw(&dir);
-    sql.execute_batch("DROP TABLE execution_intents; DROP TABLE claim_operations; DROP TABLE delivery_receipts; DROP TABLE delivery_journal; ALTER TABLE fact_delivery_receipts RENAME TO delivery_receipts; DELETE FROM schema_migrations WHERE version=6; PRAGMA user_version=5;
+    sql.execute_batch("DROP TABLE staged_patches; DROP TABLE approval_decisions; DELETE FROM schema_migrations WHERE version=7; DROP TABLE execution_intents; DROP TABLE claim_operations; DROP TABLE delivery_receipts; DROP TABLE delivery_journal; ALTER TABLE fact_delivery_receipts RENAME TO delivery_receipts; DELETE FROM schema_migrations WHERE version=6; PRAGMA user_version=5;
 INSERT INTO delivery_receipts VALUES('local','local:A:a','k','local:A:a',1,'42',1,1000);").unwrap();
     let db = reopen(&dir);
     assert_eq!(db.verify_chain().unwrap().hash, head.hash);
@@ -47,7 +47,7 @@ INSERT INTO delivery_receipts VALUES('local','local:A:a','k','local:A:a',1,'42',
     assert_eq!(
         sql.query_row("PRAGMA user_version", [], |r| r.get::<_, usize>(0))
             .unwrap(),
-        6
+        7
     );
 }
 
@@ -525,6 +525,21 @@ fn runner_scope_and_activity() {
             )
             .unwrap();
         assert!(notice[0]["claimable_work_seq"].is_null() && notice[0]["latest"].is_null());
+        if effect == "external_approval" {
+            assert_eq!(item["claimable"], false);
+            assert!(
+                db.room_request(
+                    &b,
+                    R::ClaimOp {
+                        seq,
+                        claim_op_id: "op".into(),
+                        token_hash: canonical::digest("blocked")
+                    }
+                )
+                .is_err()
+            );
+            continue;
+        }
         let secret = "private-proof";
         db.room_request(
             &b,
@@ -553,10 +568,7 @@ fn runner_scope_and_activity() {
             db.room_request(&b, state(secret, 2, "running", "alive"))
                 .is_err()
         );
-        if effect != "read_only" {
-            assert!(db.room_request(&b, start()).is_err());
-            continue;
-        }
+
         for _ in 0..130 {
             db.room_request(&b, start()).unwrap();
         }
@@ -722,4 +734,171 @@ fn journal_retention_preserves_unfinished_work_outside_newest_fifty_thousand() {
         .unwrap(),
         50001
     );
+}
+
+fn intent(effect: &str, mode: &str) -> R {
+    let mut req = request(message());
+    if let R::Submit {
+        effect_class,
+        delivery_mode,
+        ..
+    } = &mut req
+    {
+        *effect_class = effect.into();
+        *delivery_mode = mode.into();
+    }
+    req
+}
+#[test]
+fn upgrade_v6_preserves_submission_and_receipts() {
+    let (dir, mut db, a) = fixture();
+    let req = request(message());
+    let receipt = db
+        .room_request_verified(&a, req.clone(), |_, _, _| true)
+        .unwrap();
+    let events = R::Events {
+        after: 0,
+        limit: 10,
+    };
+    let poll = db.room_request(&a, events.clone()).unwrap();
+    let head = db.verify_chain().unwrap();
+    drop(db);
+    let sql = raw(&dir);
+    sql.execute_batch("DROP TABLE staged_patches; DROP TABLE approval_decisions; DELETE FROM schema_migrations WHERE version=7; PRAGMA user_version=6;").unwrap();
+    let mut db = reopen(&dir);
+    assert_eq!(db.verify_chain().unwrap(), head);
+    assert_eq!(
+        db.room_request_verified(&a, req, |_, _, _| true).unwrap(),
+        receipt
+    );
+    assert!(sql.prepare("SELECT 1 FROM work_items JOIN execution_intents USING(seq) CROSS JOIN delivery_receipts").unwrap().exists([]).unwrap());
+    assert_eq!(
+        db.room_request(&a, events).unwrap()["page_receipt"],
+        poll["page_receipt"]
+    );
+    assert_eq!(Store::file_version(&dir.path().join("bus.db")).unwrap(), 7);
+}
+#[test]
+fn external_approval_never_rings_and_requires_exact_payload() {
+    for approve in [false, true] {
+        let (dir, mut db, mut a) = fixture();
+        let b = join(&mut db, &a, "B", "A:a");
+        let req = intent("external_approval", "direct");
+        let R::Submit { ref envelope, .. } = req else {
+            unreachable!()
+        };
+        let digest = canonical::digest(canonical::json(&envelope.payload).unwrap());
+        let seq = db.room_request_verified(&a, req, |_, _, _| true).unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        let notice = db
+            .room_request(
+                &b,
+                R::Notifications {
+                    only: Some(room()),
+                    after: None,
+                    max_hops: 6,
+                },
+            )
+            .unwrap();
+        assert!(notice[0]["latest"].is_null() && notice[0]["claimable_work_seq"].is_null());
+        let rows = db.reviews(&a, false, None).unwrap();
+        assert_eq!(rows[0]["state"], "pending");
+        assert_eq!(rows[0]["payload_digest"], digest);
+        assert!(db.decide_approval(&b, seq, Some(&digest), "").is_err());
+        assert!(db.decide_approval(&a, seq, Some("wrong"), "").is_err());
+        let sql = raw(&dir);
+        assert!(
+            sql.prepare("SELECT 1 FROM delivery_journal WHERE phase='approval_required'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        if approve {
+            let forged = canonical::digest("forged");
+            sql.execute("UPDATE approval_decisions SET payload_digest=?1", [&forged])
+                .unwrap();
+            assert!(db.decide_approval(&a, seq, Some(&forged), "").is_err());
+            sql.execute("UPDATE approval_decisions SET payload_digest=?1", [&digest])
+                .unwrap();
+        }
+        let result = db
+            .decide_approval(&a, seq, approve.then_some(&digest), "reviewed")
+            .unwrap();
+        assert_eq!(result["state"], if approve { "approved" } else { "denied" });
+        assert!(db.decide_approval(&a, seq, None, "").is_err());
+        if !approve {
+            assert!(sql.prepare("SELECT 1 FROM work_items JOIN execution_intents USING(seq) WHERE state='failed' AND attempt_state='cancelled'").unwrap().exists([]).unwrap());
+            sql.execute_batch("UPDATE approval_decisions SET state='pending'")
+                .unwrap();
+            a.now_ms = 31 * 86400000;
+            assert_eq!(
+                db.prune(&a, false).unwrap()["counts"]["delivery_journal"],
+                0
+            );
+        }
+    }
+}
+#[test]
+fn stage_requires_current_class_b_lease_and_preserves_review_history() {
+    for effect in ["read_only", "staged_patch"] {
+        let (dir, mut db, mut a) = fixture();
+        let b = join(&mut db, &a, "B", "A:a");
+        let seq = db
+            .room_request_verified(&a, intent(effect, "runner"), |_, _, _| true)
+            .unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        db.room_request(
+            &b,
+            R::ClaimOp {
+                seq,
+                claim_op_id: "claim".into(),
+                token_hash: canonical::digest("secret"),
+            },
+        )
+        .unwrap();
+        let stage = |generation, token: &str, base: &str, hash: &str, patch_bytes| R::StagePatch {
+            seq,
+            generation,
+            token: token.into(),
+            repo_path: "/repo".into(),
+            patch_path: "/patch".into(),
+            base_commit_sha: base.into(),
+            patch_sha256: hash.into(),
+            patch_bytes,
+        };
+        let sha = canonical::digest("diff");
+        let base = &sha[..40];
+        let valid = stage(1, "secret", base, &sha, 10);
+        for bad in [
+            stage(2, "secret", base, &sha, 10),
+            stage(1, "bad", base, &sha, 10),
+            stage(1, "secret", "bad", &sha, 10),
+            stage(1, "secret", base, "bad", 10),
+            stage(1, "secret", base, &sha, 1048577),
+        ] {
+            assert!(db.room_request(&b, bad).is_err());
+        }
+        assert!(db.room_request(&a, valid.clone()).is_err());
+        let mut late = b.clone();
+        late.now_ms += 61000;
+        assert!(db.room_request(&late, valid.clone()).is_err());
+        if effect == "read_only" {
+            assert!(db.room_request(&b, valid).is_err());
+            continue;
+        }
+        db.room_request(&b, valid).unwrap();
+        raw(&dir).execute_batch("UPDATE work_items SET state='completed';UPDATE execution_intents SET attempt_state='completed'").unwrap();
+        a.now_ms = 31 * 86400000;
+        assert_eq!(
+            db.prune(&a, false).unwrap()["counts"]["delivery_journal"],
+            0
+        );
+        db.decide_patch(&a, seq, &sha, "rejected", "").unwrap();
+        assert_eq!(
+            db.prune(&a, false).unwrap()["counts"]["delivery_journal"],
+            2
+        );
+    }
 }

@@ -84,12 +84,19 @@ impl Intent {
         let ws = e.workspace_id.as_str();
         let room = e.to_room.canonical();
         tx.execute("INSERT INTO execution_intents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'submitted','none',?10,?10)",params![out.seq,ws,room,self.id,self.hash(hash)?,a.peer_id.as_str(),self.mode,self.effect,self.slash,a.now_ms])?;
+        if self.effect == "external_approval" {
+            let digest = approvals::payload_digest(tx, out.seq)?;
+            tx.execute("INSERT INTO approval_decisions(seq,workspace_id,room_id,payload_digest,state,created_at_ms) VALUES(?1,?2,?3,?4,'pending',?5)",params![out.seq,ws,room,digest,a.now_ms])?;
+        }
         let mode = if self.mode == "work" {
             "hub"
         } else {
             &self.mode
         };
         tx.execute("INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms) VALUES(?1,?2,?3,?4,?5,'submitted','accepted',?6,?7)",params![ws,room,out.seq,a.peer_id.as_str(),mode,e.taint_level.as_str(),a.now_ms])?;
+        if self.effect == "external_approval" {
+            approvals::journal(tx, a, &room, out.seq, "approval_required", "")?;
+        }
         Ok(())
     }
     pub fn receipt(&self, e: &Envelope, out: CommitOutcome) -> Result<Value> {
@@ -366,11 +373,12 @@ impl Runner<'_> {
             )
             .optional()?
             .ok_or(Error::Denied)?;
-        if mode != "runner" || effect != "read_only" {
+        if mode != "runner" || !matches!(effect.as_str(), "read_only" | "staged_patch") {
             return Err(Error::Invalid(
-                "runner supports only read_only runner intents",
+                "runner supports read_only or staged_patch runner intents",
             ));
         }
+        if self.attempt=="completed" && effect=="staged_patch" && !tx.prepare("SELECT 1 FROM staged_patches WHERE seq=?1 AND generation=?2 AND state='staged'")?.exists(params![self.seq,self.generation])? {return Err(Error::Conflict);}
         let stopping = matches!(self.attempt, "failed" | "effect_uncertain");
         if !matches!(
             (self.attempt, self.process),

@@ -182,6 +182,8 @@ ctxbus watch --once
 ctxbus send --to shared:general --intent review "Please review the changes"
 ```
 
+**Migration 0007 is forward-only. Stop the hub and clients and back up the entire workspace before upgrading. Restore the backup with the previous binary to roll back.** This development schema adds staged patches and external approval decisions. Keep patch files and their local bindings with the database when backing up. Database-only bundles exclude them.
+
 **Migration 0006 is forward-only. Stop the hub and clients and back up the entire workspace before upgrading to v0.7.0. Restore that backup to roll back.** Migration 0006 adds `execution_intents`, `claim_operations` and `delivery_journal`. It renames `delivery_receipts` to `fact_delivery_receipts` and creates a new `delivery_receipts` table for page-scoped acknowledgements.
 
 **Before upgrading to v0.7.0, stop the hub and back up the entire workspace. Migration 0005 adds the work lease table and indexes and is forward-only. Older binaries cannot reopen an upgraded database. Restore the backup to roll back.** Update both the hub and every client before using work claims or paginated recovery.
@@ -278,7 +280,7 @@ A successful send records admission. The bus does not run an arbitrary command f
 
 ### Assigning executable work in v0.7.0
 
-Use `ctxbus submit --to general --peer T2 --client-op-id review-42 "Review the patch"` or MCP `ctxbus_submit` to admit the message and reserve it as work atomically. Retry with the same operation ID and identical arguments. The receipt confirms submission only. Choose direct delivery for an interactive assistant or runner for a supervised read-only program. When acknowledging an unfiltered `ctxbus_poll` page, pass its `page_receipt` and `through_seq` (as `seq`) to `ctxbus_ack` in the same channel and session.
+Use `ctxbus submit --to general --peer T2 --client-op-id review-42 "Review the patch"` or MCP `ctxbus_submit` to admit the message and reserve it as work atomically. Retry with the same operation ID and identical arguments. The receipt confirms submission only. Choose direct delivery for an interactive assistant or runner for a supervised program. When acknowledging an unfiltered `ctxbus_poll` page, pass its `page_receipt` and `through_seq` (as `seq`) to `ctxbus_ack` in the same channel and session.
 
 On Unix, try a read-only round trip with a trusted program. The runner receives sanitized text on stdin. The hub commits its reply and the terminal work state together.
 
@@ -288,6 +290,20 @@ ctxbus --as-peer T2 runner --exec /bin/cat --trust-peer T1 --once
 ctxbus --as-peer T2 activity --channel general
 ctxbus --operator activity
 ```
+
+On this branch, use a trusted Unix worker and a clean Git root outside the workspace for proposed edits. The runner checks out a detached worktree, captures tracked changes up to 1 MiB, and discards untracked files after reporting their names. A worktree shares Git metadata and OS permissions. Only run programs and repositories you trust. Keep the hub and runner on the same host for local patch review and application.
+
+```sh
+ctxbus --as-peer T1 submit --to general --peer T2 --mode runner --effect staged-patch "Propose a fix"
+ctxbus --as-peer T2 runner --exec /path/to/worker --trust-peer T1 --once --effect staged-patch --repo /path/to/repo
+ctxbus --operator patch list
+ctxbus --operator patch show SEQ
+ctxbus --operator patch apply SEQ --sha256 REVIEWED_DIGEST
+```
+
+Use `ctxbus --operator patch reject SEQ --reason "needs revision"` to decline. Application changes the working tree without committing. Avoid concurrent repository edits. If interrupted during apply, inspect Git status and activity before retrying.
+
+Requests submitted with `--effect external-approval` never wake Direct or run automatically. Review the request and its canonical payload hash before using `ctxbus --operator approvals approve SEQ --digest REVIEWED_DIGEST` or `ctxbus --operator approvals deny SEQ`. Use `ctxbus --operator approvals list` to see the queue. Approval records permission for a manual claim. It does not execute the action.
 
 The runner clears the inherited environment. For programs that need PATH or HOME, explicitly add `--pass-env PATH --pass-env HOME`. Only forward trusted variables. HOME may expose your other application credentials. Missing variables remain unset.
 

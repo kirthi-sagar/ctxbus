@@ -7,6 +7,7 @@ mod notifications;
 pub use notifications::{Budget, Doorbell, NOTIFICATION_PAGE, Notification, NotificationState};
 mod pages;
 pub use pages::PAGE_BYTES;
+mod approvals;
 mod execution;
 mod work;
 pub use work::WorkAction;

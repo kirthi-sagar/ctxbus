@@ -30,6 +30,12 @@ fn save(path: &Path, v: &Value) -> Result<()> {
     Ok(())
 }
 pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()> {
+    if (o.effect == "staged-patch") != o.repo.is_some() {
+        return Err("--repo is required for staged-patch and forbidden for read-only".into());
+    }
+    if let Some(repo) = &o.repo {
+        patch::base(repo)?;
+    }
     if !o.dry_run {
         if !cfg!(unix) {
             return Err("Live runner requires Windows Job Object support. Use --dry-run.".into());
@@ -85,8 +91,8 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
                 if item["delivery_mode"] != "runner" {
                     continue;
                 }
-                if item["effect_class"] != "read_only" {
-                    eprintln!("seq={seq} runner only supports read_only");
+                if item["effect_class"] != o.effect.replace('-', "_") {
+                    eprintln!("seq={seq} skipped: runner effect mismatch");
                     continue;
                 }
                 if let Some(v) = &pending {
@@ -273,7 +279,55 @@ async fn execute(
     record["state"] = json!("starting");
     save(path, &record)?;
     let mut process = "lost";
-    let outcome = supervise(o, e, input, lease.clone(), &mut process).await;
+    let stage = o
+        .repo
+        .as_deref()
+        .map(|repo| {
+            patch::Stage::new(
+                path.parent().ok_or("missing workspace")?,
+                repo,
+                seq,
+                lease.generation,
+            )
+        })
+        .transpose();
+    let outcome = match stage {
+        Err(err) => {
+            eprintln!("Stage setup refused: {err}");
+            Ok((false, "stage setup failed".into(), 0))
+        }
+        Ok(stage) => {
+            // Checkout can take longer than a lease. Never start under a stale generation.
+            #[cfg(unix)]
+            if stage.is_some() && !lease.renew().await {
+                lease.state("effect_uncertain", "stopped").await?;
+                return Err("Lease lost during checkout; no worker started".into());
+            }
+            let result = supervise(
+                o,
+                e,
+                input,
+                lease.clone(),
+                &mut process,
+                stage.as_ref().map(|s| s.path.as_path()),
+            )
+            .await;
+            match (result, stage) {
+                (Ok((true, _, count)), Some(tree)) => match tree.capture(&lease.token) {
+                    Ok((request, summary)) => server
+                        .scoped(Some(room.clone()), request)
+                        .await
+                        .map(|_| (true, summary, count))
+                        .map_err(Into::into),
+                    Err(err) => {
+                        eprintln!("Patch refused: {err}");
+                        Ok((false, "patch refused; inspect runner alerts".into(), count))
+                    }
+                },
+                (other, _) => other,
+            }
+        }
+    };
     let (success, text, renewals) = match outcome {
         Ok(done) => done,
         Err(err) => {
@@ -337,6 +391,7 @@ async fn supervise(
     _: String,
     _: Arc<Lease>,
     _: &mut &str,
+    _: Option<&Path>,
 ) -> Result<(bool, String, u64)> {
     Err("Windows Job Object support required".into())
 }
@@ -414,13 +469,18 @@ async fn supervise(
     input: String,
     lease: Arc<Lease>,
     process: &mut &str,
+    stage: Option<&Path>,
 ) -> Result<(bool, String, u64)> {
     use std::{io::Write, os::unix::process::CommandExt, process::Stdio};
     let shutdown = shutdown();
     tokio::pin!(shutdown);
     let deadline = sleep(Duration::from_secs(o.timeout_secs));
     tokio::pin!(deadline);
-    let child = std::process::Command::new(&o.exec)
+    let mut command = std::process::Command::new(&o.exec);
+    if let Some(stage) = stage {
+        command.current_dir(stage);
+    }
+    let child = command
         .args(&o.arg)
         .env_clear()
         .envs(

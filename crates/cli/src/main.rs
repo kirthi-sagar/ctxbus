@@ -8,6 +8,7 @@ mod display;
 mod home;
 mod onboarding;
 mod output;
+mod patch;
 mod prompt;
 mod relay;
 mod remote;
@@ -73,7 +74,9 @@ async fn run(mut o: Options) -> Result<()> {
     let administrative = matches!(&o.command,Command::Work{action,..} if matches!(action.as_str(),"reconcile"|"abandon"))
         || matches!(
             o.command,
-            Command::Checkpoint(args::Checkpoint::Export { .. })
+            Command::Patch(_)
+                | Command::Approvals(_)
+                | Command::Checkpoint(args::Checkpoint::Export { .. })
                 | Command::Prune { .. }
                 | Command::Backup(_)
                 | Command::Restore { .. }
@@ -102,7 +105,7 @@ async fn run(mut o: Options) -> Result<()> {
             )
         {
             return Err(
-                "--operator applies to checkpoint export, prune, backup, restore, activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
+                "--operator applies to patch, approvals, checkpoint export, prune, backup, restore, activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());
@@ -208,6 +211,8 @@ async fn run(mut o: Options) -> Result<()> {
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
+        Command::Patch(cmd) => patch::review(&h, cmd),
+        Command::Approvals(cmd) => patch::approvals(&h, cmd),
         Command::Release(cmd) => backup::release(&h, cmd),
         Command::Checkpoint(cmd) => backup::checkpoint(&h, cmd),
         Command::Backup(cmd) => backup::run(&h, cmd),

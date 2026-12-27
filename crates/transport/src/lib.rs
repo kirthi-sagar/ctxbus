@@ -303,7 +303,7 @@ mod tests {
         let response = call(bind(session.clone(), Op::Profile)).await;
         let profile: Reply = decode(&encode(&response).unwrap()).unwrap();
         assert!(
-            matches!(profile,Reply::Profile{wire,..} if wire.schema_version==6 && wire.capabilities.contains(&"submit".to_string()))
+            matches!(profile,Reply::Profile{wire,..} if wire.schema_version==7 && wire.capabilities.contains(&"submit".to_string()))
         );
         let room = |r| Op::Room {
             epoch: 1,

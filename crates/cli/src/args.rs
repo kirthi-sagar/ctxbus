@@ -40,7 +40,13 @@ pub enum Command {
     },
     /// Deliver trusted prompts to an idle coding CLI or use --mode wake for metadata only.
     Relay(Relay),
-    /// Supervise a trusted read-only executable. Unix process groups are not a sandbox.
+    /// Operator only. Review and apply a locally staged Git diff.
+    #[command(subcommand)]
+    Patch(Patch),
+    /// Operator only. Decide a digest-bound external request without executing it.
+    #[command(subcommand)]
+    Approvals(Approvals),
+    /// Supervise a trusted executable. Unix process groups are not a sandbox.
     Runner(Runner),
     /// Prune expired operational records and spool files (operator only).
     Prune {
@@ -446,8 +452,11 @@ pub struct Runner {
     pub arg: Vec<String>,
     #[arg(long)]
     pub channel: Option<String>,
-    #[arg(long,default_value="read-only",value_parser=["read-only"])]
+    #[arg(long,default_value="read-only",value_parser=["read-only","staged-patch"])]
     pub effect: String,
+    /// Clean Git root. Required only for staged-patch.
+    #[arg(long)]
+    pub repo: Option<std::path::PathBuf>,
     #[arg(long,default_value_t=300,value_parser=clap::value_parser!(u64).range(1..))]
     pub timeout_secs: u64,
     #[arg(long,default_value_t=15,value_parser=clap::value_parser!(u64).range(1..=20))]
@@ -519,5 +528,39 @@ pub enum Checkpoint {
         pubkey: String,
         #[arg(long)]
         against_live: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Patch {
+    List,
+    Show {
+        seq: u64,
+    },
+    Apply {
+        seq: u64,
+        #[arg(long)]
+        sha256: String,
+    },
+    Reject {
+        seq: u64,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+#[derive(Subcommand)]
+pub enum Approvals {
+    List,
+    Approve {
+        seq: u64,
+        #[arg(long)]
+        digest: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    Deny {
+        seq: u64,
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
