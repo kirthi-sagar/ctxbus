@@ -36,8 +36,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
     let options = Options::parse();
     // The demo deliberately disconnects a voter during its failover exercise.
     let level = if matches!(options.command, Command::Demo) {
@@ -50,7 +49,18 @@ async fn main() -> std::process::ExitCode {
         .with_max_level(level)
         .init();
     let update_json = options.json && matches!(options.command, Command::Update { .. });
-    match run(options).await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("ctxbus: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(Box::pin(run(options))) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             if update_json {
@@ -62,6 +72,7 @@ async fn main() -> std::process::ExitCode {
         }
     }
 }
+// Keep command futures off the main thread's limited stack in Windows debug builds.
 async fn run(mut o: Options) -> Result<()> {
     let env_peer = std::env::var_os("CTXBUS_PEER");
     if let Some(peer) = &o.as_peer
@@ -127,14 +138,14 @@ async fn run(mut o: Options) -> Result<()> {
         dry_run: true,
     } = &o.command
     {
-        return onboarding::connect(
+        return Box::pin(onboarding::connect(
             &Home::paths(ws, o.json)?,
             target,
             room.as_deref(),
             o.as_peer,
             true,
             display,
-        )
+        ))
         .await;
     }
     let h = Home::paths(ws, o.json)?;
@@ -201,7 +212,7 @@ async fn run(mut o: Options) -> Result<()> {
     ) {
         let id = h.selected(o.as_peer.clone())?;
         if let Some((session, room)) = remote::open(&h, &id)? {
-            return remote::run(&h, id, session, room, o.command).await;
+            return Box::pin(remote::run(&h, id, session, room, o.command)).await;
         }
         // Reject retired identities before entering a local operator view.
         if !matches!(o.command, Command::Mcp { .. }) {
@@ -217,51 +228,72 @@ async fn run(mut o: Options) -> Result<()> {
         Command::Checkpoint(cmd) => backup::checkpoint(&h, cmd),
         Command::Backup(cmd) => backup::run(&h, cmd),
         Command::Restore { from } => backup::restore(&h, &from),
-        Command::Uninstall { dry_run, purge } => uninstall::run(&h, dry_run, purge).await,
-        Command::Runner(opts) => runner::run(&h, h.selected(o.as_peer)?, opts).await,
+        Command::Uninstall { dry_run, purge } => Box::pin(uninstall::run(&h, dry_run, purge)).await,
+        Command::Runner(opts) => Box::pin(runner::run(&h, h.selected(o.as_peer)?, opts)).await,
         Command::Prune { dry_run } => channels::prune(&h, dry_run),
         Command::Activity {
             channel,
             seq,
             before_id,
-        } => channels::activity(&h, h.selected(o.as_peer)?, scope(channel)?, seq, before_id).await,
-        Command::Relay(opts) => relay::run(&h, o.as_peer, opts).await,
-        Command::Thread(t) => channels::thread(&h, t, o.as_peer).await,
+        } => {
+            Box::pin(channels::activity(
+                &h,
+                h.selected(o.as_peer)?,
+                scope(channel)?,
+                seq,
+                before_id,
+            ))
+            .await
+        }
+        Command::Relay(opts) => Box::pin(relay::run(&h, o.as_peer, opts)).await,
+        Command::Thread(t) => Box::pin(channels::thread(&h, t, o.as_peer)).await,
         Command::Peer(args::Peer::Revoke { peer_id }) => {
-            channels::revoke(&h, PeerId::new(&peer_id)?).await
+            Box::pin(channels::revoke(&h, PeerId::new(&peer_id)?)).await
         }
         Command::Submit { .. }
         | Command::Work { .. }
         | Command::Channels
         | Command::Dm { .. }
         | Command::Group(_)
-        | Command::Outcome(_) => channels::run(&h, h.selected(o.as_peer)?, o.command).await,
+        | Command::Outcome(_) => {
+            Box::pin(channels::run(&h, h.selected(o.as_peer)?, o.command)).await
+        }
         Command::Update {
             check,
             to,
             require_signed,
             release_pubkey,
         } => {
-            update::run(
+            Box::pin(update::run(
                 &h,
                 check,
                 to.as_deref(),
                 require_signed,
                 release_pubkey.as_deref(),
-            )
+            ))
             .await
         }
         Command::Setup {
             display,
             foreground,
-        } => onboarding::setup(&h, &display, foreground).await,
-        Command::Stop => daemon::stop(&h).await,
+        } => Box::pin(onboarding::setup(&h, &display, foreground)).await,
+        Command::Stop => Box::pin(daemon::stop(&h)).await,
         Command::Connect {
             display,
             target,
             room,
             dry_run,
-        } => onboarding::connect(&h, &target, room.as_deref(), o.as_peer, dry_run, &display).await,
+        } => {
+            Box::pin(onboarding::connect(
+                &h,
+                &target,
+                room.as_deref(),
+                o.as_peer,
+                dry_run,
+                &display,
+            ))
+            .await
+        }
         Command::Card { invite, from_peer } => {
             let sender =
                 if invite {
@@ -296,21 +328,21 @@ async fn run(mut o: Options) -> Result<()> {
             if daemon_child {
                 #[cfg(unix)]
                 transport::local::detach_session()?;
-                return service::serve(&h, no_console, bind, lan, None, true).await;
+                return Box::pin(service::serve(&h, no_console, bind, lan, None, true)).await;
             }
             if invite {
                 eprintln!(
                     "Printing a public card. Run ctxbus --operator card --invite --from-peer ID for a private device invite."
                 );
             }
-            daemon::start(
+            Box::pin(daemon::start(
                 &h,
                 foreground,
                 no_console,
                 bind,
                 lan,
                 invite.then(|| h.room(&room)).transpose()?,
-            )
+            ))
             .await
             .map(|_| ())
         }
@@ -364,7 +396,7 @@ async fn run(mut o: Options) -> Result<()> {
                 None => std::env::var("CTXBUS_JOIN_TOKEN")
                     .map_err(|_| "use --token-stdin or set CTXBUS_JOIN_TOKEN")?,
             };
-            service::join(
+            Box::pin(service::join(
                 &h,
                 addr,
                 token.trim(),
@@ -372,7 +404,7 @@ async fn run(mut o: Options) -> Result<()> {
                 disk_tier,
                 &display,
                 None,
-            )
+            ))
             .await
         }
         Command::Promote {
@@ -396,8 +428,12 @@ async fn run(mut o: Options) -> Result<()> {
                 },
             )?;
             db.registered_peer(&root(), &h.key(root(), false)?.public())?;
-            let writer =
-                ctxbus_coordinator::Pair::promote_standby(db, root(), Some(fenced_epoch)).await?;
+            let writer = Box::pin(ctxbus_coordinator::Pair::promote_standby(
+                db,
+                root(),
+                Some(fenced_epoch),
+            ))
+            .await?;
             h.emit(
                 output::promote,
                 json!({"promoted":standby_db,"epoch":writer.epoch()}),
@@ -430,7 +466,7 @@ async fn run(mut o: Options) -> Result<()> {
         }
         Command::Send(s) => {
             let targeted = s.peer.is_some();
-            service::send(&h, h.selected(o.as_peer)?, s).await?;
+            Box::pin(service::send(&h, h.selected(o.as_peer)?, s)).await?;
             if targeted && !h.json {
                 println!(
                     "--peer targets a recipient in the shared room. Room readers can see it. Use ctxbus dm for privacy."
@@ -446,7 +482,7 @@ async fn run(mut o: Options) -> Result<()> {
             let room = scope(room)?.map(|r| r.canonical());
             let id = local_identity.ok_or("local identity required")?;
             let mut directory = if operator {
-                h.board()?.view(0).await?["peers"].take()
+                Box::pin(h.board()?.view(0)).await?["peers"].take()
             } else {
                 let mut db = h.db()?;
                 let p = db.registered_peer(&id.peer, &id.public())?;
@@ -547,15 +583,14 @@ async fn run(mut o: Options) -> Result<()> {
             if let Some(s) = switch {
                 h.emit(
                     output::hold,
-                    board
-                        .apply(Action::Hold {
-                            room,
-                            on: s == "on",
-                        })
-                        .await?,
+                    Box::pin(board.apply(Action::Hold {
+                        room,
+                        on: s == "on",
+                    }))
+                    .await?,
                 )
             } else {
-                let view = board.view(0).await?;
+                let view = Box::pin(board.view(0)).await?;
                 h.emit(output::hold,
                     json!({"global":view["global_hold"],"rooms":view["rooms"].as_array().into_iter().flatten().filter(|r|room.as_ref().is_none_or(|n|r["id"]==n.canonical())).map(|r|json!({"room":r["id"],"held":r["held"]})).collect::<Vec<_>>()}),
                 )
@@ -581,9 +616,9 @@ async fn run(mut o: Options) -> Result<()> {
                 json!([])
             };
             let view = json!({
-                "snapshot":remote::collect_pages(async |r|Ok(db.room_request(&a,scoped(r))?),Some(false)).await?,
+                "snapshot":Box::pin(remote::collect_pages(async |r|Ok(db.room_request(&a,scoped(r))?),Some(false))).await?,
                 "status":db.room_request(&a,scoped(R::Status{state:None}))?,
-                "peers":peers,"recent":remote::collect_pages(async |r|Ok(db.room_request(&a,scoped(r))?),None).await?
+                "peers":peers,"recent":Box::pin(remote::collect_pages(async |r|Ok(db.room_request(&a,scoped(r))?),None)).await?
             });
             let mut after = view["recent"]["through_seq"]
                 .as_u64()
@@ -593,10 +628,10 @@ async fn run(mut o: Options) -> Result<()> {
                 loop {
                     let mut page = db.room_request(&a, scoped(R::Events { after, limit: 32 }))?;
                     if let Some(anchor) = page["gap_through_seq"].as_u64() {
-                        let mut snap = remote::collect_pages(
+                        let mut snap = Box::pin(remote::collect_pages(
                             async |r| Ok(db.room_request(&a, scoped(r))?),
                             Some(false),
-                        )
+                        ))
                         .await?;
                         snap["gap_through_seq"] = json!(anchor);
                         snap["snapshot_seq"] = snap["seq"].clone();
@@ -618,15 +653,16 @@ async fn run(mut o: Options) -> Result<()> {
             }
             Ok(())
         }
-        Command::Watch { room, .. } => ctxbus_console::tui::watch(h.board()?, scope(room)?).await,
+        Command::Watch { room, .. } => {
+            Box::pin(ctxbus_console::tui::watch(h.board()?, scope(room)?)).await
+        }
         Command::Console { .. } => {
             if daemon::available(&h)?.is_some() {
                 return Err("No running hub. Use ctxbus --operator start.".into());
             }
             let mut local =
                 transport::Transport::default().local(h.socket(), h.key(root(), false)?);
-            let url = local
-                .rotate_dashboard(h.db()?.epoch()?)
+            let url = Box::pin(local.rotate_dashboard(h.db()?.epoch()?))
                 .await
                 .map_err(|e| {
                     format!(
@@ -659,8 +695,8 @@ async fn run(mut o: Options) -> Result<()> {
         }
         Command::Mcp { session } => {
             let identity = h.selected(o.as_peer)?;
-            let terminal = channels::terminal(&h, identity, session).await?;
-            ctxbus_adapters::mcp::Server::new(terminal)?.stdio().await?;
+            let terminal = Box::pin(channels::terminal(&h, identity, session)).await?;
+            Box::pin(ctxbus_adapters::mcp::Server::new(terminal)?.stdio()).await?;
             Ok(())
         }
         Command::Status { state } => service::status(&h, o.as_peer, state, operator),
@@ -669,8 +705,8 @@ async fn run(mut o: Options) -> Result<()> {
             if let Err(e) = update::maintain() {
                 eprintln!("Windows update maintenance: {e}");
             }
-            service::doctor(&h).await
+            Box::pin(service::doctor(&h)).await
         }
-        Command::Demo => demo::run(&h).await,
+        Command::Demo => Box::pin(demo::run(&h)).await,
     }
 }
