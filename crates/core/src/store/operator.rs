@@ -305,8 +305,11 @@ impl Store {
                 conflicts += row.get::<_, u64>(3)?;
             }
         }
-        let mut v = object!({"cancellation_requested":work::cancellations(&tx,&p,None,a,operator)?,"workspace":self.workspace,"peer_id":p.peer_id,"epoch":a.coordinator_epoch,"seq":seq,"held_rooms":held_rooms,"budgets":budgets,"budget_exhausted":exhausted,"conflicts":conflicts,"global_hold":held(&tx,"*")?});
+        let mut v = object!({"claimable_work_count":work::claimable_count(&tx,&p,a,None)?,"cancellation_requested":work::cancellations(&tx,&p,None,a,operator)?,"workspace":self.workspace,"peer_id":p.peer_id,"epoch":a.coordinator_epoch,"seq":seq,"held_rooms":held_rooms,"budgets":budgets,"budget_exhausted":exhausted,"conflicts":conflicts,"global_hold":held(&tx,"*")?});
         if operator {
+            let (count, first) = work::orphans(&tx, a, None)?;
+            v["orphan_work_count"] = object!(count);
+            v["first_orphan_work_seq"] = object!(first);
             v["task_summary"] = counts(&tx, &p)?;
             v["seq"] = object!(counter(&tx, "head_seq")?);
             v["mode"] = object!(meta(&tx, "node_role")?);

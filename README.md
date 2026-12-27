@@ -295,7 +295,9 @@ Only the winner receives a private lease token. Use hidden input or supply `CTXB
 - **reconciliation_required** means cancellation has no live lease. Check external effects first. On the hub, `ctxbus --operator work reconcile 42 --outcome failed` records an audited failure without confirming an external stop. Active leases cannot be reconciled. Status separates active cancellations from abandoned ones and shows their oldest known request age.
 - **completed** and **failed** are explicit owner reports. The embedded scheduler coordinates its own tasks. It cannot observe or terminate an independent coding CLI. The hub never executes message text. A worker that ignores the lease can still cause external effects.
 
-Marking atomically transfers the queued request out of the internal scheduler. An internal task already claimed cannot be marked. Marking is separate from sending. The first notification can arrive before marking. Check the work list again if necessary. There is no automatic second wake for a mark. Finish or reconcile outstanding work before archiving its source events.
+Marking atomically transfers the queued request out of the internal scheduler. An internal task already claimed cannot be marked. Marking is separate from sending. The first notification can arrive before marking. Eligible claimable work can wake a relay even after message acknowledgement. A wake identifies the newest eligible item. Check the full work list for other items. First attachment and `--from-head` skip message history but still surface outstanding work. Filtered MCP polls are search only. Never acknowledge a search cursor.
+
+Finish or reconcile outstanding work before archiving its source events. Operator status counts orphans and identifies the first blocking orphan sequence. When the sender has left or no eligible worker remains, use `ctxbus --operator work abandon 42 --outcome failed` after checking external effects. This refuses live leases and records failure without confirming an external stop.
 
 ### Recovering a channel
 

@@ -238,3 +238,107 @@ fn abandoned_cancellations_need_operator_reconciliation_before_archive() {
     );
     db.archive(&root, second).unwrap();
 }
+
+#[test]
+fn mark_after_ack_wakes_only_eligible_recipient() {
+    let (_dir, mut db, root) = fixture();
+    let a = join(&mut db, &root, "T1", "A:a");
+    let b = join(&mut db, &root, "T2", "A:a");
+    let mut e = message();
+    e.origin_peer_id = a.peer_id.clone();
+    e.access_tier = AccessTier::Member;
+    e.target_peer_id = Some(b.peer_id.clone());
+    let seq = submit(&mut db, &a, &e).unwrap().seq;
+    let page = db
+        .room_request(
+            &b,
+            R::Events {
+                after: 0,
+                limit: 10,
+            },
+        )
+        .unwrap();
+    assert_eq!(page["through_seq"], seq);
+    db.room_request(&b, R::Ack { seq, receipt: None }).unwrap();
+    let notes = || R::Notifications {
+        only: Some(room()),
+        after: None,
+        max_hops: 6,
+    };
+    let op = |action| R::Work {
+        action,
+        seq: Some(seq),
+        token: None,
+    };
+    assert_eq!(
+        db.room_request(&b, notes()).unwrap()[0]["state"],
+        "no_unread"
+    );
+    db.room_request(&a, op(Mark)).unwrap();
+    db.operator_hold(&root, None, true).unwrap();
+    assert!(db.room_request(&b, notes()).unwrap()[0]["claimable_work_seq"].is_null());
+    db.operator_hold(&root, None, false).unwrap();
+    let row = &db.room_request(&b, notes()).unwrap()[0];
+    assert!(row["latest"].is_null());
+    assert_eq!(row["claimable_work_seq"], seq);
+    assert_eq!(row["state"], "ready");
+    assert!(db.room_request(&root, notes()).unwrap()[0]["claimable_work_seq"].is_null());
+    db.room_request(&b, op(Claim)).unwrap();
+    db.revoke_peer(&root, &a.peer_id).unwrap();
+    assert!(db.abandon_work(&root, seq).is_err());
+    let mut later = b.clone();
+    later.now_ms += 60000;
+    assert_eq!(
+        db.room_request(&later, notes()).unwrap()[0]["claimable_work_seq"],
+        seq
+    );
+}
+
+#[test]
+fn abandoned_dm_can_archive_without_stop_confirmation() {
+    let (dir, mut db, root) = fixture();
+    let a = join(&mut db, &root, "T1", "A:a");
+    let b = join(&mut db, &root, "T2", "A:a");
+    let dm = db.ensure_dm(&a, &b.peer_id).unwrap();
+    let mut e = message();
+    e.origin_peer_id = a.peer_id.clone();
+    e.access_tier = AccessTier::Member;
+    e.to_room = dm.clone();
+    let seq = submit(&mut db, &a, &e).unwrap().seq;
+    db.room_request(
+        &a,
+        R::InChannel {
+            channel: Some(dm),
+            request: Box::new(R::Work {
+                action: Mark,
+                seq: Some(seq),
+                token: None,
+            }),
+        },
+    )
+    .unwrap();
+    assert!(db.abandon_work(&root, seq).is_err());
+    db.revoke_peer(&root, &a.peer_id).unwrap();
+    assert!(matches!(db.abandon_work(&b, seq), Err(Error::Denied)));
+    db.revoke_peer(&root, &b.peer_id).unwrap();
+    assert!(db.archive(&root, seq).is_err());
+    assert_eq!(
+        db.status_metadata(&root, true).unwrap()["orphan_work_count"],
+        1
+    );
+    let record = db.abandon_work(&root, seq).unwrap();
+    assert_eq!(record["external_stop_confirmed"], false);
+    assert_eq!(record["prior_state"], "accepted");
+    let audit: String = raw(&dir)
+        .query_row(
+            "SELECT meta_value FROM cluster_meta WHERE meta_key=?1",
+            [format!("work_abandoned:{seq}")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&audit).unwrap(),
+        record
+    );
+    db.archive(&root, seq).unwrap();
+}

@@ -30,9 +30,9 @@ pub enum Command {
     Channels,
     /// Mark your own admitted message as work or manage an exclusive 60s lease.
     Work {
-        #[arg(value_parser=["mark","list","claim","renew","complete","fail","cancel","reconcile"])]
+        #[arg(value_parser=["mark","list","claim","renew","complete","fail","cancel","reconcile","abandon"])]
         action: String,
-        /// Required for local operator reconciliation of abandoned cancellations.
+        /// Required for local operator reconciliation or orphan abandonment.
         #[arg(long,value_parser=["failed"])]
         outcome: Option<String>,
         /// Message sequence. For list, resume after this sequence.

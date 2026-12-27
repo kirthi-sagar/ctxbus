@@ -497,7 +497,7 @@ impl Server {
     #[tool(
         title="Read room events",
         annotations(read_only_hint=true, destructive_hint=false, idempotent_hint=true, open_world_hint=false),
-        output_schema=schema(json!({"gap_through_seq":{"type":["integer","null"]},"snapshot_required":{"type":"boolean"},"next_after_seq":{"type":["integer","null"]},"oversized":{"type":"array"},"cancellation_requested":{"type":"object"},"budget":{"type":"object"},"warning":{"type":["string","null"]},"through_seq":{"type":"integer"},"confidence":{"type":"string","enum":["supported","related","no_answer"]},"entries":{"type":"array","items":{"type":"object"}}}))
+        output_schema=schema(json!({"gap_through_seq":{"type":["integer","null"]},"snapshot_required":{"type":"boolean"},"next_after_seq":{"type":["integer","null"]},"oversized":{"type":"array"},"cancellation_requested":{"type":"object"},"budget":{"type":"object"},"warning":{"type":["string","null"]},"through_seq":{"type":["integer","null"]},"ackable":{"type":"boolean"},"search_warning":{"type":["string","null"]},"claimable_work_count":{"type":"integer"},"confidence":{"type":"string","enum":["supported","related","no_answer"]},"entries":{"type":"array","items":{"type":"object"}}}))
     )]
     async fn ctxbus_poll(&self, Parameters(x): Parameters<Poll>) -> Output {
         let result = async {
@@ -511,7 +511,7 @@ impl Server {
                 )
                 .await?;
             let events: Vec<store::ContextEvent> = serde_json::from_value(page["events"].take())?;
-            let query = x.query.unwrap_or_default().trim().to_lowercase();
+            let filtered=x.query.is_some() || x.correlation_id.is_some(); let query = x.query.unwrap_or_default().trim().to_lowercase();
             let entries = events
                 .iter()
                 .filter(|e| {
@@ -532,7 +532,9 @@ impl Server {
                 "gap_through_seq":page["gap_through_seq"],"snapshot_required":page["snapshot_required"],"next_after_seq":page["next_after_seq"],"oversized":page["oversized"],"cancellation_requested":page["cancellation_requested"],
                 "budget":page["budget"],
                 "warning":if page["budget"]["room_capped"]==true {Some("budget_exhausted: room emergency cap reached")}else if page["budget_exhausted"]==true{Some("budget_exhausted: conversation limit reached. Other conversations can still wake.")}else{None},
-                "through_seq":page["through_seq"],
+                "ackable":!filtered,"through_seq":(!filtered).then_some(&page["through_seq"]),
+                "claimable_work_count":page["claimable_work_count"],
+                "search_warning":filtered.then_some("Search only. Never pass a filtered page cursor to ctxbus_ack. Continue searching with next_after_seq."),
                 "confidence":confidence,
                 "entries":entries
             }))

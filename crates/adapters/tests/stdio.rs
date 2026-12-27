@@ -285,6 +285,22 @@ async fn exercise(inline: bool) {
     )
     .await;
     let page = c.tool("poll", json!({"channel":dm})).await;
+    assert_eq!(page["ackable"], true);
+    assert!(page["through_seq"].is_number());
+    for filtered in [
+        json!({"channel":dm,"query":"plan","limit":1}),
+        json!({"channel":dm,"correlation_id":"plan","limit":1}),
+    ] {
+        let search = c.tool("poll", filtered).await;
+        assert_eq!(search["ackable"], false);
+        assert!(search["through_seq"].is_null() && search["next_after_seq"].is_number());
+        assert!(
+            search["search_warning"]
+                .as_str()
+                .unwrap()
+                .contains("ctxbus_ack")
+        );
+    }
     assert_eq!(page["entries"].as_array().unwrap().len(), 2);
     assert!(!page.to_string().contains("decision"));
     let snap = c.tool("snapshot", json!({"channel":dm})).await;

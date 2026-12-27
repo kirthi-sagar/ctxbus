@@ -449,3 +449,96 @@ async fn internal_failure_releases_dependents_and_capacity() {
         );
     }
 }
+
+#[tokio::test]
+async fn failed_middle_reservation_preserves_active_barriers() {
+    for resource in ["path", "worker", "sender"] {
+        let (_d, id, s, _w, peers) = setup();
+        let path_job = |relation| {
+            let mut e = signed(&id, relation);
+            e.affected_paths = vec!["src/shared.rs".into()];
+            id.sign_envelope(&mut e).unwrap();
+            e
+        };
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let a = s
+            .submit(path_job(None), 0, &peers[..1], move |step| async move {
+                started.send(()).unwrap();
+                gate.await.unwrap();
+                fast(step).await
+            })
+            .await
+            .unwrap();
+        ready.await.unwrap();
+        let independent = Some(MessageRelation::Independent);
+        let parent = signed(&id, independent);
+        let target_msg_id = parent.message_id;
+        let (fail, wait) = tokio::sync::oneshot::channel();
+        let parent = s
+            .submit(parent, 0, &peers[1..], move |_| async move {
+                wait.await.unwrap();
+                Err(Fault::Closed)
+            })
+            .await
+            .unwrap();
+        let b = s
+            .submit(
+                path_job(Some(MessageRelation::FollowUp { target_msg_id })),
+                0,
+                &peers[..1],
+                fast,
+            )
+            .await
+            .unwrap();
+        fail.send(()).unwrap();
+        for t in [parent, b] {
+            assert!(
+                timeout(Duration::from_secs(5), t.wait())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        let separate = s
+            .submit(signed(&id, independent), 0, &peers[1..], fast)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), separate.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let (started, mut ready) = tokio::sync::oneshot::channel();
+        let c = s
+            .submit(
+                match resource {
+                    "path" => path_job(independent),
+                    "worker" => signed(&id, independent),
+                    _ => signed(&id, None),
+                },
+                0,
+                if resource == "worker" {
+                    &peers[..1]
+                } else {
+                    &peers[1..]
+                },
+                move |step| async move {
+                    started.send(()).unwrap();
+                    fast(step).await
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(250), &mut ready)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        a.wait().await.unwrap();
+        timeout(Duration::from_secs(5), c.wait())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

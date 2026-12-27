@@ -54,9 +54,9 @@ struct Running {
 #[derive(Default)]
 struct Queue {
     jobs: HashMap<MessageId, Running>,
-    last: HashMap<(PeerId, RoomId), MessageId>,
-    paths: HashMap<String, MessageId>,
-    workers: HashMap<PeerId, MessageId>,
+    last: HashMap<(PeerId, RoomId), Vec<MessageId>>,
+    paths: HashMap<String, Vec<MessageId>>,
+    workers: HashMap<PeerId, Vec<MessageId>>,
     balance: PeerBalancer,
     windows: HashMap<PeerId, watch::Receiver<bool>>,
 }
@@ -225,29 +225,15 @@ impl Scheduler {
             }
             deps.push(Ticket(parent.done.clone()));
         }
-        if !independent
-            && !control
-            && let Some(last) = q.last.get(&route).and_then(|i| q.jobs.get(i))
-        {
-            deps.push(Ticket(last.done.clone()))
+        // A failed dependent must release only its own reservations.
+        let ordered = !independent && !control;
+        if ordered {
+            q.last.entry(route.clone()).or_default().push(id);
         }
-        if let Some(last) = q
-            .workers
-            .insert(peer.clone(), id)
-            .and_then(|i| q.jobs.get(&i))
-        {
-            deps.push(Ticket(last.done.clone()))
-        }
+        q.workers.entry(peer.clone()).or_default().push(id);
         for path in &paths {
-            if let Some(last) = q
-                .paths
-                .insert(path.clone(), id)
-                .and_then(|i| q.jobs.get(&i))
-            {
-                deps.push(Ticket(last.done.clone()))
-            }
+            q.paths.entry(path.clone()).or_default().push(id);
         }
-        q.last.insert(route.clone(), id);
         let (tx, rx) = watch::channel(None);
         let job = Running {
             sender: sender.clone(),
@@ -277,9 +263,41 @@ impl Scheduler {
         drop(q);
         let scheduler = self.clone();
         let owner = job.peer.clone();
+        let worker_route = route.clone();
+        let worker_paths = paths.clone();
         let worker = tokio::spawn(async move {
             for dep in deps {
                 dep.wait().await?;
+            }
+            // Resource predecessors impose ordering, not success dependencies.
+            loop {
+                let barrier = {
+                    let q = scheduler.queue.lock().await;
+                    // Wait on the nearest predecessor to avoid waking the whole queue.
+                    let predecessor = |v: &Vec<MessageId>| {
+                        let pos = v.iter().rposition(|n| *n == id)?;
+                        pos.checked_sub(1).map(|i| v[i])
+                    };
+                    q.workers
+                        .get(&peer)
+                        .and_then(predecessor)
+                        .or_else(|| {
+                            if ordered {
+                                q.last.get(&worker_route).and_then(predecessor)
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            worker_paths
+                                .iter()
+                                .find_map(|path| q.paths.get(path).and_then(predecessor))
+                        })
+                        .and_then(|n| q.jobs.get(&n))
+                        .map(|j| Ticket(j.done.clone()))
+                };
+                let Some(ticket) = barrier else { break };
+                let _ = ticket.wait().await;
             }
             if let Some(mut window) = batch {
                 window
@@ -372,16 +390,24 @@ impl Scheduler {
                 }
             }
             q.jobs.remove(&id);
-            if q.last.get(&route) == Some(&id) {
-                q.last.remove(&route);
-            }
-            if q.workers.get(&owner) == Some(&id) {
-                q.workers.remove(&owner);
-            }
-            for path in paths {
-                if q.paths.get(&path) == Some(&id) {
-                    q.paths.remove(&path);
+            fn release<K: Eq + std::hash::Hash>(
+                map: &mut HashMap<K, Vec<MessageId>>,
+                key: &K,
+                id: MessageId,
+            ) {
+                if let Some(v) = map.get_mut(key) {
+                    v.retain(|n| *n != id);
+                    if v.is_empty() {
+                        map.remove(key);
+                    }
                 }
+            }
+            if ordered {
+                release(&mut q.last, &route, id);
+            }
+            release(&mut q.workers, &owner, id);
+            for path in paths {
+                release(&mut q.paths, &path, id);
             }
             if let Ok(done) = result {
                 tx.send_replace(Some(done));

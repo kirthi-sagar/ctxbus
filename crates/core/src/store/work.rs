@@ -232,20 +232,33 @@ fn transition(
 impl Store {
     /// Local operator only. This records abandonment, never a confirmed external stop.
     pub fn reconcile_work(&mut self, a: &CommitAuthority, seq: Seq) -> Result<Value> {
+        self.close_work(a, seq, false)
+    }
+    pub fn abandon_work(&mut self, a: &CommitAuthority, seq: Seq) -> Result<Value> {
+        self.close_work(a, seq, true)
+    }
+    fn close_work(&mut self, a: &CommitAuthority, seq: Seq, abandon: bool) -> Result<Value> {
         self.write(a, |tx, p| {
             admin(p)?;
             if p.peer_id.as_str() != "T0" {
                 return Err(Error::Denied);
             }
+            if abandon && orphans(tx, a, Some(seq))?.0 == 0 {
+                return Err(Error::Conflict);
+            }
+            let prior: String = tx.query_row(
+                "SELECT CASE WHEN state IN ('claimed','running') THEN 'expired' ELSE state END
+                 FROM work_items WHERE seq=?1", [seq], |r| r.get(0)
+            ).optional()?.ok_or(Error::Conflict)?;
             let changed = tx.execute(
                 "UPDATE work_items SET state='failed',token_hash=NULL,until_ms=NULL
-                 WHERE workspace_id=?1 AND seq=?2 AND state='cancellation_requested'
+                 WHERE workspace_id=?1 AND seq=?2 AND (state='cancellation_requested' OR ?5)
                  AND (owner IS NULL OR epoch IS NOT ?3 OR until_ms IS NULL OR until_ms<=?4)",
                 params![
                     p.room.workspace().as_str(),
                     seq,
                     a.coordinator_epoch,
-                    a.now_ms
+                    a.now_ms, abandon
                 ],
             )?;
             if changed != 1 {
@@ -253,12 +266,12 @@ impl Store {
             }
             let record = object!({
                 "seq":seq,"actor":p.peer_id,"epoch":a.coordinator_epoch,
-                "timestamp_ms":a.now_ms,"state":"failed","external_stop_confirmed":false,
+                "prior_state":prior,"timestamp_ms":a.now_ms,"state":"failed","external_stop_confirmed":false,
                 "note":"External stop was not confirmed"
             });
             set_meta(
                 tx,
-                &format!("work_reconciled:{seq}"),
+                &format!("work_{}:{seq}", if abandon { "abandoned" } else { "reconciled" }),
                 json(&record)?,
                 a.now_ms,
             )?;
@@ -343,4 +356,43 @@ pub(super) fn cancellations(
     let mut result = active.view();
     result["reconciliation_required"] = stale.view();
     Ok(result)
+}
+
+pub(super) fn orphans(
+    db: &Connection,
+    a: &CommitAuthority,
+    seq: Option<Seq>,
+) -> Result<(u64, Option<Seq>)> {
+    Ok(db.query_row("SELECT count(*),min(w.seq) FROM work_items w
+      WHERE (?1 IS NULL OR w.seq=?1) AND w.state NOT IN ('failed','completed')
+      AND (w.owner IS NULL OR w.epoch IS NOT ?2 OR w.until_ms IS NULL OR w.until_ms<=?3)
+      AND (NOT EXISTS(SELECT 1 FROM room_acl r JOIN peers p USING(workspace_id,peer_id)
+        WHERE r.room_id=w.room_id AND r.workspace_id=w.workspace_id AND r.peer_id=w.origin
+        AND r.revoked_at_ms IS NULL AND p.revoked_at_ms IS NULL)
+      OR NOT EXISTS(SELECT 1 FROM room_acl r JOIN peers p USING(workspace_id,peer_id)
+        WHERE r.room_id=w.room_id AND r.workspace_id=w.workspace_id
+        AND r.revoked_at_ms IS NULL AND p.revoked_at_ms IS NULL AND p.delivery_mode='auto'
+        AND (w.recipient IS NULL OR w.recipient=r.peer_id)
+        AND w.visibility>=max(r.access_tier,p.access_tier) AND w.seq>r.joined_seq
+        AND json_extract(r.capabilities_json,'$.read') AND json_extract(r.capabilities_json,'$.send')))",
+        params![seq,a.coordinator_epoch,a.now_ms],|r|Ok((r.get(0)?,r.get(1)?)))?)
+}
+
+pub(super) fn claimable_count(
+    db: &Connection,
+    p: &Principal,
+    a: &CommitAuthority,
+    room: Option<&RoomId>,
+) -> Result<u64> {
+    if p.mode != DeliveryMode::Auto {
+        return Ok(0);
+    }
+    Ok(db.query_row("SELECT count(*) FROM work_items w JOIN room_acl r USING(workspace_id,room_id)
+        WHERE r.peer_id=?1 AND r.revoked_at_ms IS NULL AND (?2 IS NULL OR w.room_id=?2)
+        AND (w.recipient IS NULL OR w.recipient=r.peer_id)
+        AND w.visibility>=max(r.access_tier,?3) AND w.seq>r.joined_seq
+        AND json_extract(r.capabilities_json,'$.read') AND json_extract(r.capabilities_json,'$.send')
+        AND (w.state='accepted' OR (w.state IN ('claimed','running') AND (w.epoch IS NOT ?4 OR coalesce(w.until_ms,0)<=?5)))
+        AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||w.room_id) AND meta_value='1')",
+        params![p.peer_id.as_str(),room.map(RoomId::canonical),p.tier as u8,a.coordinator_epoch,a.now_ms],|r|r.get(0))?)
 }

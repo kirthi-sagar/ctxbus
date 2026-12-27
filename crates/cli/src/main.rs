@@ -68,7 +68,7 @@ async fn run(mut o: Options) -> Result<()> {
     {
         return Err("conflicting T0 selection between --as-peer and CTXBUS_PEER".into());
     }
-    let administrative = matches!(&o.command,Command::Work{action,..} if action=="reconcile")
+    let administrative = matches!(&o.command,Command::Work{action,..} if matches!(action.as_str(),"reconcile"|"abandon"))
         || matches!(
             o.command,
             Command::Group(args::Group::Add { .. })
@@ -95,7 +95,7 @@ async fn run(mut o: Options) -> Result<()> {
             )
         {
             return Err(
-                "--operator applies to group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile or promote".into(),
+                "--operator applies to group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());

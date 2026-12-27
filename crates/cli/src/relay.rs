@@ -211,6 +211,7 @@ fn blocked(tail: &str, o: &Relay) -> bool {
 
 #[derive(Clone, Copy)]
 struct Bell {
+    generation: Option<u64>,
     seq: u64,
     hops: u64,
     limit: u64,
@@ -258,6 +259,17 @@ struct Cursor {
     exhausted: Option<(bool, bool, u64)>,
 }
 impl Cursor {
+    fn work_bell(row: &Notification) -> Option<Bell> {
+        if row.held || row.state != NotificationState::Ready {
+            return None;
+        }
+        Some(Bell {
+            seq: row.claimable_work_seq?,
+            generation: Some(row.work_generation),
+            hops: 0,
+            limit: 6,
+        })
+    }
     fn escalation(&mut self, seq: u64) -> Option<String> {
         if self.attempts.seq != seq || self.attempts.count < 3 || self.warned_seq == Some(seq) {
             return None;
@@ -304,6 +316,7 @@ impl Cursor {
                 && e.hop_count < e.max_hops.min(max_hops)
             {
                 self.pending = Some(Bell {
+                    generation: None,
                     seq: e.seq,
                     hops: e.hop_count.into(),
                     limit: e.max_hops.into(),
@@ -341,6 +354,12 @@ fn decide_action(o: &Relay, channel: &str, b: Bell, g: Gate<'_>) -> Action {
         || g.tail.lines().last().map(str::trim) != Some(idle(o))
     {
         return Action::Wait;
+    }
+    if b.generation.is_some() {
+        return Action::Ring(format!(
+            "ctxbus inbox channel={channel} seq={} claimable_work -- list ctxbus_work, claim before acting, reply via ctxbus_send, and summarize briefly here.",
+            b.seq
+        ));
     }
     Action::Ring(format!(
         "ctxbus inbox channel={channel} seq={} -- poll it with ctxbus_poll, claim marked work via ctxbus_work before acting, reply via ctxbus_send, and summarize briefly here.",
@@ -450,7 +469,12 @@ impl Source {
         let rows = self.batch(Some(room), max_hops).await?;
         Ok(rows[0].state == NotificationState::Ready
             && !rows[0].held
-            && rows[0].latest.as_ref().is_some_and(|e| e.seq == b.seq))
+            && match b.generation {
+                Some(g) => {
+                    rows[0].claimable_work_seq == Some(b.seq) && rows[0].work_generation == g
+                }
+                None => rows[0].latest.as_ref().is_some_and(|e| e.seq == b.seq),
+            })
     }
 }
 
@@ -515,6 +539,19 @@ impl Progress {
         })();
         self.lock.unlock()?;
         result
+    }
+    fn prune_work(&self, anchor: u64) -> Result<()> {
+        self.update(|saved| {
+            saved.retain(|key, _| {
+                // *field:*work:room:seq:generation. Archived work is terminal.
+                !key.contains(":*work:")
+                    || key
+                        .rsplit(':')
+                        .nth(1)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .is_none_or(|seq| seq > anchor)
+            })
+        })
     }
     fn attach(
         &self,
@@ -600,6 +637,8 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     let progress = Progress::open(h, source.peer(), o.dry_run)?;
     let mut warned = false;
     let mut cursors = BTreeMap::new();
+    let mut work_attempts = BTreeMap::<String, Cursor>::new();
+    let mut pruned = 0;
     let mut baseline_done = false;
     if o.dry_run {
         eprintln!(
@@ -618,6 +657,14 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     loop {
         interval.tick().await;
         let rows = retry(async || source.batch(only.as_ref(), o.max_hops).await).await?;
+        if let Some(anchor) = rows
+            .first()
+            .map(|r| r.archive_anchor_seq)
+            .filter(|n| *n > pruned)
+        {
+            progress.prune_work(anchor)?;
+            pruned = anchor;
+        }
         let rooms: BTreeMap<_, _> = rows.iter().map(|r| (&r.room_id, r)).collect();
         if !baseline_done {
             cursors = progress.attach(&rows, only.is_none(), o.from_head)?;
@@ -633,6 +680,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 false
             }
         });
+        let mut active_work = BTreeMap::new();
         let mut rang = false;
         let tail = match &driver {
             Some(d) => {
@@ -701,9 +749,27 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             if rang {
                 continue;
             }
-            let Some(b) = cursor.pending else { continue };
-            if !cursor.attempts.due(b.seq, now() as u64) {
-                if let Some(reason) = cursor.escalation(b.seq) {
+            // Work may have been marked after message delivery. Its retries are
+            // independent of applied_seq, and reset on a new lease generation.
+            let elapsed_ms = cursor.last.map_or(u128::MAX, |t| t.elapsed().as_millis());
+            let mut key = channel.clone();
+            let mut lane = &mut *cursor;
+            if let Some(b) = Cursor::work_bell(&row) {
+                let k = format!("*work:{channel}:{}:{}", b.seq, row.work_generation);
+                let w = active_work
+                    .entry(k.clone())
+                    .or_insert_with(|| work_attempts.remove(&k).unwrap_or_default());
+                if w.attempts.due(b.seq, now() as u64)
+                    || lane.pending.is_none_or(|m| m.seq == b.seq)
+                {
+                    w.pending = Some(b);
+                    key = k;
+                    lane = w;
+                }
+            }
+            let Some(b) = lane.pending else { continue };
+            if !lane.attempts.due(b.seq, now() as u64) {
+                if let Some(reason) = lane.escalation(b.seq) {
                     eprintln!("{channel} {reason}");
                 }
                 continue;
@@ -717,7 +783,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                     held: false,
                     tail: &tail,
                     stable_ms: changed.elapsed().as_millis(),
-                    elapsed_ms: cursor.last.map_or(u128::MAX, |t| t.elapsed().as_millis()),
+                    elapsed_ms,
                 },
             );
             if o.dry_run && !matches!(action, Action::Ring(_)) {
@@ -733,7 +799,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                     }
                     continue;
                 }
-                Action::Skip => cursor.pending = None,
+                Action::Skip => lane.pending = None,
                 Action::Ring(line) => {
                     let live = driver.as_ref().filter(|_| !o.dry_run);
                     if let Some(d) = live {
@@ -745,12 +811,12 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                             break;
                         }
                     }
-                    let (attempts, granted) = progress.reserve(&channel, b.seq, now() as u64)?;
-                    cursor.attempts = attempts;
+                    let (attempts, granted) = progress.reserve(&key, b.seq, now() as u64)?;
+                    lane.attempts = attempts;
                     if !granted {
                         continue;
                     }
-                    cursor.warned_seq = None;
+                    lane.warned_seq = None;
                     if let Some(d) = live {
                         if d.capture_tail()? != tail {
                             changed = Instant::now();
@@ -775,13 +841,14 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                     if o.dry_run {
                         println!("{channel} seq={} Ring({line:?})", b.seq);
                     }
-                    cursor.pending = None;
+                    lane.pending = None;
                     cursor.last = Some(Instant::now());
                     rang = true;
                     changed = Instant::now();
                 }
             }
         }
+        work_attempts = active_work;
         baseline_done = true;
     }
 }
@@ -839,6 +906,7 @@ mod tests {
     }
     const ROOM: &str = "local:shared:general";
     const BELL: Bell = Bell {
+        generation: None,
         seq: 42,
         hops: 0,
         limit: 6,
@@ -883,6 +951,8 @@ mod tests {
     fn notification(seq: u64) -> Notification {
         Notification {
             applied_seq: 0,
+            claimable_work_seq: None,
+            work_generation: 0,
             room_id: ROOM.parse().unwrap(),
             head_seq: seq,
             held: false,

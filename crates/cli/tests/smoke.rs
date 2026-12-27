@@ -1289,3 +1289,68 @@ fn only_operator_can_reconcile_abandoned_work() {
     assert_eq!(record["external_stop_confirmed"], false);
     assert_eq!(record["actor"], "T0");
 }
+
+#[test]
+fn relay_after_message_ack_and_operator_orphan_recovery() {
+    use ctxbus_core::{store::*, *};
+    let h = three_threads();
+    let preview = Preview::for_peer(&h, "T2", &[]);
+    let sent = h.ok(&[
+        "--as-peer",
+        "T1",
+        "send",
+        "--to",
+        "general",
+        "--peer",
+        "T2",
+        "review",
+    ]);
+    let seq = sent["seq"].as_u64().unwrap();
+    let n = seq.to_string();
+    assert!(preview.next().contains("Ring("));
+    {
+        let mut db = Store::open(
+            &h.root().join("local/bus.db"),
+            StoreConfig {
+                workspace: WorkspaceId::default(),
+                now_ms: 1000,
+            },
+        )
+        .unwrap();
+        let a = CommitAuthority {
+            coordinator_epoch: db.epoch().unwrap(),
+            peer_id: PeerId::new("T2").unwrap(),
+            now_ms: 1000,
+        };
+        db.room_request(
+            &a,
+            RoomRequest::Events {
+                after: 0,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        db.room_request(&a, RoomRequest::Ack { seq, receipt: None })
+            .unwrap();
+    }
+    h.ok(&["--as-peer", "T1", "work", "mark", &n]);
+    assert!(preview.next().contains(&format!("seq={n} claimable_work")));
+    drop(preview);
+    h.ok(&["--operator", "peer", "revoke", "T2"]);
+    assert_eq!(h.ok(&["--operator", "status"])["orphan_work_count"], 1);
+    assert!(
+        !h.raw(&[
+            "--as-peer",
+            "T1",
+            "work",
+            "abandon",
+            &n,
+            "--outcome",
+            "failed"
+        ])
+        .status
+        .success()
+    );
+    let record = h.ok(&["--operator", "work", "abandon", &n, "--outcome", "failed"]);
+    assert_eq!(record["external_stop_confirmed"], false);
+}

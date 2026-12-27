@@ -238,6 +238,9 @@ pub fn work(v: &Value) {
         v["generation"],
         v["lease_until_ms"]
     );
+    if let Some(x) = v.get("claimable") {
+        println!("  claimable: {x}");
+    }
     if v["state"] == "cancellation_requested" {
         println!("Stop unconfirmed. Check the worker before retrying.");
     }
@@ -246,6 +249,15 @@ pub fn work(v: &Value) {
     }
 }
 pub fn status(v: &Value) {
+    if let Some(n) = v.get("claimable_work_count") {
+        println!("Claimable work  {n}");
+    }
+    if let Some(n) = v.get("orphan_work_count") {
+        println!("Orphan work blocking archive  {n}");
+        if let Some(seq) = v["first_orphan_work_seq"].as_u64() {
+            println!("  First orphan seq {seq}. Check external effects before abandonment.");
+        }
+    }
     if let Some(summary) = v.get("task_summary") {
         println!(
             "Inbox  {} queued  {} running",

@@ -58,6 +58,10 @@ pub struct Notification {
     pub joined_seq: Seq,
     #[serde(default)]
     pub applied_seq: Seq,
+    #[serde(default)]
+    pub claimable_work_seq: Option<Seq>,
+    #[serde(default)]
+    pub work_generation: u64,
     pub latest: Option<Doorbell>,
 }
 
@@ -85,12 +89,24 @@ impl Store {
             "SELECT a.room_id,r.head_seq,a.joined_seq,
              EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||a.room_id) AND meta_value='1'),
              e.seq,e.origin_peer_id,json_extract(e.payload_json,'$.data.target_peer_id'),
-             e.hop_count,e.max_hops,CAST(coalesce(budget.meta_value,0) AS INTEGER)>=?9,CAST(coalesce(paused.meta_value,0) AS INTEGER),coalesce(c.applied_seq,0)
+             e.hop_count,e.max_hops,CAST(coalesce(budget.meta_value,0) AS INTEGER)>=?9,CAST(coalesce(paused.meta_value,0) AS INTEGER),coalesce(c.applied_seq,0),w.seq,coalesce(w.generation,0)
              FROM room_acl a JOIN rooms r USING(workspace_id,room_id)
              LEFT JOIN sync_cursors c USING(workspace_id,room_id,peer_id)
              LEFT JOIN cluster_meta budget ON budget.meta_key='exchange:'||a.room_id
              LEFT JOIN cluster_meta paused ON paused.meta_key='paused:'||a.room_id
              LEFT JOIN cluster_meta floor ON floor.meta_key='exchange_floor:'||a.room_id
+             LEFT JOIN work_items w ON CAST(coalesce(budget.meta_value,0) AS INTEGER)<?9
+               AND json_extract(a.capabilities_json,'$.send') AND w.seq=(
+               SELECT wi.seq FROM work_items wi JOIN context_events m ON m.seq=wi.seq
+               WHERE wi.workspace_id=a.workspace_id AND wi.room_id=a.room_id
+                 AND wi.seq>max(a.joined_seq,?3,CAST(coalesce(floor.meta_value,0) AS INTEGER))
+                 AND wi.visibility>=max(a.access_tier,?4) AND wi.origin<>a.peer_id
+                 AND (wi.recipient IS NULL OR wi.recipient=a.peer_id)
+                 AND (wi.state='accepted' OR (wi.state IN ('claimed','running') AND (wi.epoch IS NOT ?11 OR coalesce(wi.until_ms,0)<=?12)))
+                 AND m.hop_count<min(m.max_hops,?5)
+                 AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn:'||m.room_id||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=?10)
+                 AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn_floor:'||m.room_id||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=m.seq)
+               ORDER BY wi.seq DESC LIMIT 1)
              LEFT JOIN context_events e ON CAST(coalesce(budget.meta_value,0) AS INTEGER)<?9 AND e.seq=(
                SELECT m.seq FROM context_events m
                WHERE m.workspace_id=a.workspace_id AND m.room_id=a.room_id
@@ -117,7 +133,9 @@ impl Store {
             only.as_ref().map(RoomId::canonical),
             NOTIFICATION_PAGE,
             events::ROOM_CAP,
-            events::TURNS
+            events::TURNS,
+            a.coordinator_epoch,
+            a.now_ms
         ])?;
         let mut page = Vec::new();
         while let Some(row) = rows.next()? {
@@ -137,21 +155,30 @@ impl Store {
             } else {
                 None
             };
-            let held = row.get(3)?;
+            let held: bool = row.get(3)?;
+            let claimable_work_seq = if held { None } else { row.get(12)? };
             let budget = Budget {
                 room_capped: row.get(9)?,
                 paused_conversations: row.get(10)?,
             };
-            let state = if budget.room_capped || (budget.exhausted() && latest.is_none()) {
+            let state = if budget.room_capped
+                || (budget.exhausted() && latest.is_none() && claimable_work_seq.is_none())
+            {
                 NotificationState::BudgetExhausted
             } else if held {
                 NotificationState::Held
-            } else if latest.is_some() {
+            } else if latest.is_some() || claimable_work_seq.is_some() {
                 NotificationState::Ready
             } else {
                 NotificationState::NoUnread
             };
             page.push(Notification {
+                claimable_work_seq,
+                work_generation: if claimable_work_seq.is_some() {
+                    row.get(13)?
+                } else {
+                    0
+                },
                 state,
                 budget,
                 room_id: row.get::<_, String>(0)?.parse()?,
