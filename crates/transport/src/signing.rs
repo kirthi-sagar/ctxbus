@@ -4,7 +4,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
-pub const TRUSTED_RELEASE_KEYS: &[(&str, &str)] = &[];
+pub const TRUSTED_RELEASE_KEYS: &[(&str, &str)] = &[(
+    "cc251d9424529763",
+    "6f788a95f9e44558c7f98ac12b6c36a3982e8d75717393b2d2a90e1cab4ef63a",
+)];
 const DOMAIN: &str = "ctxbus-release-manifest-v1\n";
 type Checked<T> = Result<T, &'static str>;
 
@@ -240,6 +243,17 @@ pub fn manifest_index(bytes: &[u8]) -> Checked<(String, String)> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn trusted_release_keys_are_valid_and_unique() {
+        let mut ids = BTreeSet::new();
+        for &(id, encoded) in TRUSTED_RELEASE_KEYS {
+            let bytes = public_key(encoded).expect("invalid or weak release public key");
+            assert_eq!(key_id(&bytes), id);
+            assert!(ids.insert(id), "duplicate release key ID {id}");
+        }
+        assert!(!ids.is_empty(), "no trusted release keys enrolled");
+    }
+
     #[test]
     fn rotation_and_signed_asset_constraints() {
         let keys: Vec<_> = (0..3)

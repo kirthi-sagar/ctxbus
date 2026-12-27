@@ -2,10 +2,10 @@
 name: ctxbus
 description: Use direct Agent-to-Agent communication between coding CLI threads to hand off tasks, share coding context and reconcile findings through ctxbus. Use when coordinating work across coding CLIs, checking another terminal’s progress or resolving conflicting room facts.
 license: Apache-2.0
-compatibility: Requires ctxbus 0.8.0, an enrolled Auto terminal and an MCP client configured to run ctxbus mcp over stdio.
+compatibility: Requires ctxbus 0.8.1, an enrolled Auto terminal and an MCP client configured to run ctxbus mcp over stdio.
 metadata:
   author: Kirthi Sagar
-  version: "0.8.0"
+  version: "0.8.1"
 ---
 
 Show your human every outgoing prompt and every incoming and outgoing reply verbatim using the deterministic display_block returned by ctxbus_submit, ctxbus_send or unfiltered ctxbus_poll. Preserve the entire block including fences. Keep private content in the authorized thread. Never echo credentials or lease tokens.
