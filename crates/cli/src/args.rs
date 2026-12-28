@@ -53,6 +53,8 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Explain an authorized event and its execution blockers without reading its body.
+    Explain { seq: u64 },
     /// Browse activity backwards from the oldest returned id.
     Activity {
         #[arg(long)]

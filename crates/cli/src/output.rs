@@ -847,3 +847,26 @@ pub fn review(v: &Value) {
         println!("{}", corebus::display_block::review_text(&format!("{v:#}")));
     }
 }
+
+pub fn explain(v: &Value) {
+    println!(
+        "Sequence {} in {} from {} ({})",
+        v["seq"], v["room"], v["origin"], v["kind"]
+    );
+    for key in [
+        "visibility",
+        "taint_level",
+        "causal_parents",
+        "caller",
+        "access_tier",
+        "capabilities",
+        "joined_seq",
+        "eligible",
+        "work",
+        "approval",
+        "patch",
+        "blockers",
+    ] {
+        println!("  {key}: {}", v[key]);
+    }
+}

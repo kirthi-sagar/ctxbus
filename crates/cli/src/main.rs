@@ -110,13 +110,14 @@ async fn run(mut o: Options) -> Result<()> {
                 o.command,
                 Command::Status { .. }
                     | Command::Activity { .. }
+                    | Command::Explain { .. }
                     | Command::Start { .. }
                     | Command::Watch { .. }
                     | Command::Peers { .. }
             )
         {
             return Err(
-                "--operator applies to patch, approvals, checkpoint export, prune, backup, restore, activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
+                "--operator applies to patch, approvals, checkpoint export, prune, backup, restore, explain, activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());
@@ -252,6 +253,7 @@ async fn run(mut o: Options) -> Result<()> {
         }
         Command::Submit { .. }
         | Command::Work { .. }
+        | Command::Explain { .. }
         | Command::Channels
         | Command::Dm { .. }
         | Command::Group(_)

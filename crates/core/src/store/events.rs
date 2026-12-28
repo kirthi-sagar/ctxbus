@@ -474,17 +474,12 @@ impl Store {
         after: Seq,
         limit: usize,
         mut oversized: Option<&mut Vec<Value>>,
-    ) -> Result<(EventPage, AccessTier, Seq)> {
+    ) -> Result<(EventPage, AccessTier, Seq, u64)> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let p = principal(&tx, id)?;
-        let access = policy(&tx, &p, room)?;
-        if !access.capabilities.read {
-            return Err(Error::Denied);
-        }
+        let (access, _, floor, revision) = blackboard::snapshot_scope(&tx, id, room)?;
         if !(1..=4096).contains(&limit) {
             return Err(Error::Invalid("page size"));
         }
-        let floor = channels::joined(&tx, id, room)?;
         let after = after.max(floor);
         if after < counter(&tx, "archive_anchor_seq")? {
             return Err(Error::Invalid("snapshot required"));
@@ -555,7 +550,16 @@ impl Store {
             )?;
         }
         self.finish_read(tx)?;
-        Ok((page, access.tier, floor))
+        Ok((page, access.tier, floor, revision))
+    }
+    /// Reserve scheduler-owned inbox entries independently of delivery cursors.
+    pub fn commit_scheduled(
+        &mut self,
+        auth: &CommitAuthority,
+        e: &Envelope,
+        verify: impl FnOnce(&str, &[u8], &str) -> bool,
+    ) -> Result<CommitOutcome> {
+        self.admit(auth, e, verify, None, Admission::Scheduled)
     }
     /// Accept only envelopes verified by the embedding transport with the enrolled key.
     pub fn commit(
@@ -573,7 +577,7 @@ impl Store {
         verify: impl FnOnce(&str, &[u8], &str) -> bool,
         approval: Option<FlowApproval>,
     ) -> Result<CommitOutcome> {
-        self.admit(auth, e, verify, approval, None, None)
+        self.admit(auth, e, verify, approval, Admission::Message)
     }
     pub(super) fn admit(
         &mut self,
@@ -581,10 +585,15 @@ impl Store {
         e: &Envelope,
         verify: impl FnOnce(&str, &[u8], &str) -> bool,
         approval: Option<FlowApproval>,
-        intent: Option<&execution::Intent>,
-        runner: Option<execution::Runner<'_>>,
+        admission: Admission<'_>,
     ) -> Result<CommitOutcome> {
         let session = self.session;
+        let scheduled = matches!(admission, Admission::Scheduled);
+        let (intent, runner) = match admission {
+            Admission::Submit(i) => (Some(i), None),
+            Admission::Finish(r) => (None, Some(r)),
+            _ => (None, None),
+        };
         let bytes = e.signing_bytes()?;
         if auth.peer_id != e.origin_peer_id || e.signature.is_empty() {
             return Err(Error::Denied);
@@ -641,8 +650,11 @@ impl Store {
                 }
                 i.check(tx, p, e, &hash, access.tier)?;
             }
-            // A retry has no new effects, including rate-limit consumption.
+            // A scheduler retry may reserve a still-queued conversation, but never re-admit it.
             if let Some(mut result) = retry(tx, e, &hash)? {
+                if scheduled {
+                    tx.execute("UPDATE inbox_messages SET priority=2 WHERE created_seq=?1 AND priority=3 AND state='queued'",[result.seq])?;
+                }
                 // Older receipts did not carry the inherited correlation.
                 if result.correlation_id.is_none() {
                     let value: Option<String> = tx
@@ -714,7 +726,7 @@ impl Store {
             }
             let (out, event) = append_event(tx, auth, p, draft)?;
             allow_auto &= event.taint_level != TaintLevel::UntrustedExternal;
-            enqueue(tx, auth, e, &event, allow_auto)?;
+            enqueue(tx, auth, e, &event, allow_auto, scheduled)?;
             if let Some(i) = intent {
                 work::mark(tx, p, auth, &e.to_room, session, out.seq)?;
                 i.insert(tx, auth, &event, &out, &digest(json(&raw)?))?;
@@ -866,12 +878,19 @@ fn authorize_payload(
     }
     Ok(visibility)
 }
+pub(super) enum Admission<'a> {
+    Message,
+    Scheduled,
+    Submit(&'a execution::Intent),
+    Finish(execution::Runner<'a>),
+}
 fn enqueue(
     tx: &Transaction<'_>,
     auth: &CommitAuthority,
     e: &Envelope,
     event: &ContextEvent,
     allow_auto: bool,
+    scheduled: bool,
 ) -> Result<()> {
     let control = e.relation.is_some_and(MessageRelation::control);
     let target = e.relation.and_then(MessageRelation::target);
@@ -887,7 +906,13 @@ fn enqueue(
             e.to_room.canonical(),
             e.target_peer_id.as_ref().map(PeerId::as_str),
             e.from_room.canonical(),
-            if control { 0 } else { 2 },
+            if control {
+                0
+            } else if scheduled {
+                2
+            } else {
+                3
+            },
             e.event_kind.as_str(),
             e.relation.as_ref().map(json).transpose()?,
             json(&event.payload["data"])?,

@@ -166,7 +166,7 @@ impl Scheduler {
                     peer_id: e.origin_peer_id.clone(),
                     ..a.clone()
                 };
-                let ack = db.commit(&origin, &e, |hex, data, sig| {
+                let ack = db.commit_scheduled(&origin, &e, |hex, data, sig| {
                     if hex.len() != 64 || !hex.is_ascii() {
                         return false;
                     }

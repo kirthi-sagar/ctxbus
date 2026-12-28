@@ -160,33 +160,14 @@ impl Compiler {
         let timed =
             cached.is_some_and(|c| now.saturating_duration_since(c.at) >= Duration::from_secs(60));
         let prior_revision = self.channels.get(&channel).and_then(|state| state.revision);
-        let (snap, revision, events, gap) = self
-            .terminal
-            .run(move |db, a, _| {
-                let (snap, revision) = db.snapshot_with_policy(&a.peer_id, &channel)?;
-                if prior_revision != Some(revision) {
-                    return Ok((snap, revision, vec![], false));
-                }
-                let Some(mut cursor) = prior else {
-                    return Ok((snap, revision, vec![], false));
-                };
-                let anchor = db.archive_anchor()?.seq;
-                let mut gap = cursor < anchor;
-                cursor = cursor.max(anchor);
-                let mut events = vec![];
-                while cursor < snap.seq {
-                    let page = db.events_after(&a.peer_id, &channel, cursor, 128)?;
-                    if page.through_seq <= cursor {
-                        break;
-                    }
-                    cursor = page.through_seq;
-                    events.extend(page.events.into_iter().filter(|e| e.seq <= snap.seq));
-                    if events.len() > 128 {
-                        events.drain(..events.len() - 128);
-                        gap = true;
-                    }
-                }
-                Ok((snap, revision, events, gap))
+        let (snap, revision, events, gap) =
+            projection(channel.clone(), prior, prior_revision, async |request| {
+                self.terminal
+                    .request(store::RoomRequest::InChannel {
+                        channel: Some(channel.clone()),
+                        request: Box::new(request),
+                    })
+                    .await
             })
             .await?;
         // Discard cached values immediately if a fact disappears from this projection.
@@ -315,4 +296,134 @@ fn event_line(e: &ctxbus_core::store::ContextEvent) -> String {
         json!(e.causal_parents),
         render(&e.payload["data"], e.taint_level)
     )
+}
+
+type Projection = (RoomSnapshot, u64, Vec<store::ContextEvent>, bool);
+
+async fn projection(
+    room: RoomId,
+    prior: Option<Seq>,
+    prior_revision: Option<u64>,
+    mut request: impl AsyncFnMut(store::RoomRequest) -> Result<Value>,
+) -> Result<Projection> {
+    use store::RoomRequest as R;
+    let mut after_key: Option<String> = None;
+    let mut facts = Vec::new();
+    let mut scope = None;
+    loop {
+        let page = request(R::SnapshotPage {
+            conflicts: false,
+            after_key: after_key.clone(),
+        })
+        .await?;
+        let current = (
+            serde_json::from_value::<Seq>(page["seq"].clone())?,
+            serde_json::from_value::<u64>(page["policy_version"].clone())?,
+        );
+        if scope.replace(current).is_some_and(|s| s != current) {
+            return Err(Error::StaleVersion.into());
+        }
+        if page["oversized"].as_array().is_some_and(|v| !v.is_empty()) {
+            return Err(Failure::Budget);
+        }
+        facts.extend(serde_json::from_value::<Vec<conflict::BlackboardEntry>>(
+            page["facts"].clone(),
+        )?);
+        let next: Option<String> = serde_json::from_value(page["next_after_key"].clone())?;
+        if next
+            .as_ref()
+            .is_some_and(|key| key.is_empty() || after_key.as_ref().is_some_and(|old| old >= key))
+        {
+            return Err(Error::StaleVersion.into());
+        }
+        after_key = next;
+        if after_key.is_none() {
+            break;
+        }
+    }
+    let (seq, revision) = scope.ok_or(Error::Missing)?;
+    let snap = RoomSnapshot {
+        room_id: room,
+        seq,
+        facts: facts
+            .into_iter()
+            .map(|f| (f.fact_key.clone(), Arc::new(f)))
+            .collect(),
+    };
+    let mut events = vec![];
+    let mut gap = false;
+    if let Some(mut cursor) = prior.filter(|_| prior_revision == Some(revision)) {
+        while cursor < seq {
+            let page = request(R::Search {
+                after: cursor,
+                limit: 128,
+            })
+            .await?;
+            if page["policy_version"] != revision {
+                return Err(Error::StaleVersion.into());
+            }
+            gap |= page["snapshot_required"] == true
+                || page["oversized"].as_array().is_some_and(|v| !v.is_empty());
+            let through = page["through_seq"].as_u64().ok_or(Error::Missing)?;
+            if through <= cursor {
+                return Err(Error::StaleVersion.into());
+            }
+            cursor = through;
+            events.extend(
+                serde_json::from_value::<Vec<store::ContextEvent>>(page["events"].clone())?
+                    .into_iter()
+                    .filter(|e| e.seq <= seq),
+            );
+            if events.len() > 128 {
+                events.drain(..events.len() - 128);
+                gap = true;
+            }
+        }
+    }
+    Ok((snap, revision, events, gap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn wire_pages_reject_changed_acl() {
+        let result = projection(
+            RoomId::parse("local:A:a").unwrap(),
+            Some(1),
+            Some(2),
+            async |r| {
+                Ok(match r {
+                    store::RoomRequest::SnapshotPage { .. } => {
+                        json!({"seq":7,"policy_version":2,"facts":[]})
+                    }
+                    store::RoomRequest::Search { .. } => {
+                        json!({"policy_version":3,"through_seq":7,"events":[]})
+                    }
+                    _ => panic!(),
+                })
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(Failure::Core(Error::StaleVersion))));
+    }
+    #[tokio::test]
+    async fn wire_pages_roll_over_after_archive_gap() {
+        let room = RoomId::parse("local:A:a").unwrap();
+        let (snap, _, _, gap) = projection(room, Some(1), Some(2), async |r| {
+            Ok(match r {
+                store::RoomRequest::SnapshotPage { .. } => {
+                    json!({"seq":7,"policy_version":2,"facts":[]})
+                }
+                store::RoomRequest::Search { after: 1, .. } => {
+                    json!({"policy_version":2,"through_seq":7,"snapshot_required":true,"events":[]})
+                }
+                _ => panic!(),
+            })
+        })
+        .await
+        .unwrap();
+        assert!(gap);
+        assert_eq!(snap.seq, 7);
+    }
 }

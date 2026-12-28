@@ -40,20 +40,7 @@ fn notebook_schema() -> Arc<JsonObject> {
 }
 
 fn output<T: Serialize>(v: BusResult<T>) -> Output {
-    if matches!(
-        &v,
-        Err(Failure::Core(Error::FlowDenied { .. })
-            | Failure::Transport(ctxbus_transport::Failure::Store(Error::FlowDenied { .. }))
-            | Failure::Coordinator(Fault::Storage(Error::FlowDenied { .. })))
-    ) {
-        let body = json!({"error":{"code":"FlowDenied","message":"Channel membership or content visibility prevents this transfer. Request an explicitly approved outcome."}});
-        let mut result = CallToolResult::error(vec![ContentBlock::text(
-            canonical::json(&body).map_err(|_| "invalid error")?,
-        )]);
-        result.structured_content = Some(body);
-        return Ok(result);
-    }
-    v.and_then(|x| {
+    let result = v.and_then(|x| {
         let value = serde_json::to_value(x)?;
         if !value.is_object() {
             return Err(Error::Invalid("tool output").into());
@@ -62,11 +49,71 @@ fn output<T: Serialize>(v: BusResult<T>) -> Output {
             CallToolResult::success(vec![ContentBlock::text(canonical::json(&value)?)]);
         result.structured_content = Some(value);
         Ok(result)
-    })
-    .map_err(|e| match e {
-        Failure::Core(e)
-        | Failure::Transport(ctxbus_transport::Failure::Store(e))
-        | Failure::Coordinator(Fault::Storage(e)) => match e {
+    });
+    let e = match result {
+        Ok(value) => return Ok(value),
+        Err(e) => e,
+    };
+    use ctxbus_transport::Failure as Transport;
+    let (code, retryable, hint) = match &e {
+        Failure::Core(err)
+        | Failure::Transport(Transport::Store(err))
+        | Failure::Coordinator(Fault::Storage(err)) => match err {
+            Error::FlowDenied { .. } => (
+                "FlowDenied",
+                false,
+                "Request an explicitly approved outcome.",
+            ),
+            Error::Held => ("Held", false, "Wait for the operator to release HOLD."),
+            Error::Denied => (
+                "Denied",
+                false,
+                "Check peer identity and channel permissions.",
+            ),
+            Error::Missing => ("Missing", false, "Check the channel and item identifier."),
+            Error::Conflict | Error::StaleVersion => (
+                "Conflict",
+                false,
+                "Refresh state and resolve the conflict before retrying.",
+            ),
+            Error::StaleEpoch => ("StaleEpoch", false, "Refresh the authenticated profile."),
+            Error::Busy => ("Busy", true, "Retry with backoff."),
+            Error::Invalid(_) => ("Invalid", false, "Check arguments against the tool schema."),
+            _ => (
+                "Rejected",
+                false,
+                "Check operation prerequisites and current state.",
+            ),
+        },
+        Failure::Transport(Transport::Auth) => ("Denied", false, "Check credentials and access."),
+        Failure::Transport(Transport::StaleEpoch) => {
+            ("StaleEpoch", false, "Refresh the authenticated profile.")
+        }
+        Failure::Transport(Transport::Expired) => {
+            ("Expired", false, "Ask the operator to renew enrollment.")
+        }
+        Failure::Transport(Transport::Uncertain(_)) => (
+            "Uncertain",
+            false,
+            "Reconcile the previous operation before retrying.",
+        ),
+        Failure::Transport(Transport::Busy) => ("Busy", true, "Retry with backoff."),
+        _ => (
+            "Unavailable",
+            false,
+            "Check hub health and reconcile pending operations.",
+        ),
+    };
+    // Keep the original text fallback for clients that ignore structuredContent.
+    let message = match &e {
+        Failure::Core(err)
+        | Failure::Transport(Transport::Store(err))
+        | Failure::Coordinator(Fault::Storage(err)) => match err {
+            Error::FlowDenied { .. } => concat!(
+                "Channel membership or content visibility prevents this transfer. ",
+                "Request an explicitly approved outcome."
+            )
+            .into(),
             Error::Held => "operator hold, do not execute work".into(),
             Error::Denied | Error::Missing => "access denied or unavailable".into(),
             Error::Conflict | Error::StaleVersion => {
@@ -75,12 +122,19 @@ fn output<T: Serialize>(v: BusResult<T>) -> Output {
             _ => "invalid or unavailable operation".into(),
         },
         Failure::Transport(
-            e @ (ctxbus_transport::Failure::StaleEpoch
-            | ctxbus_transport::Failure::Uncertain(_)
-            | ctxbus_transport::Failure::Expired),
+            Transport::StaleEpoch | Transport::Uncertain(_) | Transport::Expired,
         ) => e.to_string(),
         _ => "service unavailable".into(),
-    })
+    };
+    let body = json!({"error":{"code":code,"message":message,"retryable":retryable,"hint":hint}});
+    let text = if code == "FlowDenied" {
+        canonical::json(&body).map_err(|_| "invalid error")?
+    } else {
+        message
+    };
+    let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(body);
+    Ok(result)
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -821,4 +875,29 @@ impl Server {
 #[test]
 fn mcp_cannot_confirm_human_turns() {
     assert!(serde_json::from_value::<SendArgs>(json!({"text":"test","human":true})).is_err());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn structured_tool_errors() {
+        for (error, code) in [
+            (Error::Denied, "Denied"),
+            (Error::Held, "Held"),
+            (Error::Conflict, "Conflict"),
+            (Error::StaleEpoch, "StaleEpoch"),
+            (Error::Invalid("private"), "Invalid"),
+            (Error::Missing, "Missing"),
+            (Error::Busy, "Busy"),
+        ] {
+            let result = output::<Value>(Err(error.into())).unwrap();
+            assert_eq!(result.is_error, Some(true));
+            let body = result.structured_content.unwrap();
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["error"]["retryable"], code == "Busy");
+            assert!(!body["error"]["hint"].as_str().unwrap().is_empty());
+            assert!(!body.to_string().contains("private"));
+        }
+    }
 }

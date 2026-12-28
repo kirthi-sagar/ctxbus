@@ -220,6 +220,10 @@ fn cli_submit_replay() {
     assert_eq!(v["attempt_state"], "submitted");
     assert!(v["display_block"].as_str().unwrap().contains("review"));
     assert_eq!(h.ok(&args), v);
+    let seq = v["seq"].to_string();
+    let explanation = h.ok(&["--operator", "explain", &seq]);
+    assert_eq!(explanation["work"]["state"], "accepted");
+    assert_eq!(explanation["eligible"], true);
 }
 #[test]
 fn daemon_lock_without_endpoint_never_falls_back_to_offline_mcp() {

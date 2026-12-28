@@ -69,12 +69,16 @@ pub fn review_text(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-#[test]
-fn diff_review_is_exact_or_reversibly_escaped() {
-    let plain = "+hello 🙂 \\u{1b}\n";
-    assert!(matches!(review_text(plain), std::borrow::Cow::Borrowed(_)));
-    assert_eq!(
-        review_text("+\x1b[31mred\r\t\u{202e}abc\u{2067}\\u{1b}\n"),
-        "+\\u{1b}[31mred\\u{d}\\u{9}\\u{202e}abc\\u{2067}\\\\u{1b}\n"
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diff_review_is_exact_or_reversibly_escaped() {
+        let plain = "+hello 🙂 \\u{1b}\n";
+        assert!(matches!(review_text(plain), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(
+            review_text("+\x1b[31mred\r\t\u{202e}abc\u{2067}\\u{1b}\n"),
+            "+\\u{1b}[31mred\\u{d}\\u{9}\\u{202e}abc\\u{2067}\\\\u{1b}\n"
+        );
+    }
 }

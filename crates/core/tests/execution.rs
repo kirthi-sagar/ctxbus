@@ -1081,6 +1081,11 @@ fn causal_external_reply_cannot_be_automated() {
         let mut reply = message();
         reply.set_reply_parent(parent).unwrap();
         let seq = submit(&mut db, &a, &reply).unwrap().seq;
+        let explanation = db.room_request(&a, R::Explain { seq }).unwrap();
+        assert_eq!(
+            explanation["causal_parents"][0]["taint_level"],
+            "untrusted_external"
+        );
         let ev = &db
             .events_after(&a.peer_id, &room(), parent, 1)
             .unwrap()
@@ -1323,6 +1328,14 @@ fn private_runner_activity_is_metadata_only_for_nonmember_operator() {
         .unwrap()["seq"]
         .as_u64()
         .unwrap();
+    assert!(matches!(
+        db.room_request(&root, R::Explain { seq }),
+        Err(Error::Denied)
+    ));
+    assert_eq!(
+        db.room_request(&b, R::Explain { seq }).unwrap()["room"],
+        dm.canonical()
+    );
     db.room_request(
         &b,
         scope(R::ClaimOp {
@@ -1635,4 +1648,51 @@ fn oversized_markers_do_not_charge_unreturned_content() {
             .exists([])
             .unwrap()
     );
+}
+
+#[test]
+fn explain_pending_and_hold_without_content() {
+    let (_d, mut db, a) = fixture();
+    let seq = db
+        .room_request_verified(&a, intent("external_approval", "work"), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    db.operator_hold(&a, None, true).unwrap();
+    let v = db.room_request(&a, R::Explain { seq }).unwrap();
+    assert_eq!(v["approval"], "pending");
+    assert_eq!(
+        v["blockers"],
+        serde_json::json!(["global_hold", "awaiting_approval"])
+    );
+    assert_eq!(v["work"]["claimable"], false);
+    assert!(v.get("payload").is_none());
+}
+
+#[test]
+fn cursor_retires_conversations_but_preserves_scheduled_inbox() {
+    let (dir, mut db, a) = fixture();
+    let b = join(&mut db, &a, "B", "A:a");
+    let chat = message();
+    let seq = submit(&mut db, &a, &chat).unwrap().seq;
+    let task = message();
+    let end = db.commit_scheduled(&a, &task, |_, _, _| true).unwrap().seq;
+    db.advance_cursor(&b, &room(), end).unwrap();
+    assert_eq!(
+        db.operator_view(&a, 0).unwrap()["task_summary"]["queued"],
+        1
+    );
+    db.archive(&a, end).unwrap();
+    db.prune(&a, false).unwrap();
+    assert!(
+        !raw(&dir)
+            .prepare("SELECT 1 FROM inbox_messages WHERE created_seq=?1")
+            .unwrap()
+            .exists([seq])
+            .unwrap()
+    );
+    assert!(submit(&mut db, &a, &chat).unwrap().duplicate);
+    db.claim_message(&a, task.message_id).unwrap();
+    db.prune(&a, false).unwrap();
+    db.fail_execution(&a, task.message_id, true).unwrap();
 }

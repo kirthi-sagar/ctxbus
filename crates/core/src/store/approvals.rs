@@ -200,7 +200,7 @@ impl Store {
                 'repo_path',s.repo_path,'base_commit_sha',s.base_commit_sha,'patch_path',s.patch_path,
                 'patch_sha256',s.patch_sha256,'patch_bytes',s.patch_bytes,'reviewer',s.reviewer,
                 'ready',w.state='completed' AND w.generation=s.generation),w.visibility
-                FROM staged_patches s JOIN work_items w USING(seq) WHERE s.workspace_id=?1 AND s.seq<=?2 AND s.seq>=?3 ORDER BY s.seq DESC LIMIT ?4";
+                FROM staged_patches s JOIN work_items w USING(workspace_id,room_id,seq) WHERE s.workspace_id=?1 AND s.seq<=?2 AND s.seq>=?3 ORDER BY s.seq DESC LIMIT ?4";
         const DECISIONS:&str="SELECT json_object('seq',seq,'room_id',room_id,'state',state,'payload_digest',payload_digest,'approver',approver)
                 FROM approval_decisions WHERE workspace_id=?1 AND seq<=?2 AND seq>=?3 ORDER BY seq DESC LIMIT ?4";
         self.write(a, |tx, p| {

@@ -540,8 +540,22 @@ impl Store {
         room: &RoomId,
         through: Seq,
     ) -> Result<bool> {
-        if !policy(tx, p, room)?.capabilities.read || through > counter(tx, "head_seq")? {
+        let acl = policy(tx, p, room)?;
+        if !acl.capabilities.read || through > counter(tx, "head_seq")? {
             return Err(Error::Denied);
+        }
+        // Priority 3 is a conversational delivery slot. Legacy priority 2
+        // may belong to a scheduler, even across a restart. Never retire it here.
+        let floor = channels::joined(tx, &p.peer_id, room)?;
+        let after = execution::watermark(tx, room, &p.peer_id, floor)?;
+        if through > after {
+            tx.execute(
+                "UPDATE inbox_messages SET state='superseded',updated_at_ms=?5
+                 WHERE priority=3 AND state='queued' AND (target_peer_id IS NULL OR target_peer_id=?4)
+                 AND message_id IN (SELECT message_id FROM context_events
+                    WHERE workspace_id=?1 AND room_id=?2 AND seq>?7 AND seq<=?3 AND visibility_tier>=?6)",
+                params![room.workspace().as_str(),room.canonical(),through,p.peer_id.as_str(),auth.now_ms,acl.tier as u8,after],
+            )?;
         }
         Ok(tx.execute(
             "INSERT INTO sync_cursors

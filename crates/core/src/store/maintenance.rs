@@ -368,6 +368,12 @@ impl Store {
                     auth.now_ms
                 ],
             )?;
+            // Archived conversations can no longer be marked executable.
+            tx.execute(
+                "UPDATE inbox_messages SET state='superseded',updated_at_ms=?2
+                WHERE priority=3 AND state='queued' AND created_seq<=?1",
+                [through as i64, auth.now_ms],
+            )?;
             set_meta(tx, "archive_anchor_seq", through, auth.now_ms)?;
             set_meta(tx, "archive_anchor_hash", &manifest.final_hash, auth.now_ms)?;
             tx.execute(

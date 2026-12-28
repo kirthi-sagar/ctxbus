@@ -368,6 +368,13 @@ pub async fn terminal(
 }
 pub async fn run(h: &Home, id: Arc<Identity>, cmd: Command) -> Result<()> {
     match cmd {
+        Command::Explain { seq } => {
+            let value = server(h, id)
+                .await?
+                .scoped(None, RoomRequest::Explain { seq })
+                .await?;
+            h.emit(output::explain, value)
+        }
         Command::Submit {
             to,
             peer,

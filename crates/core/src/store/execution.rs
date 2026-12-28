@@ -1,6 +1,6 @@
 use super::*;
 
-fn watermark(db: &Connection, room: &RoomId, peer: &PeerId, joined: Seq) -> Result<Seq> {
+pub(super) fn watermark(db: &Connection, room: &RoomId, peer: &PeerId, joined: Seq) -> Result<Seq> {
     let applied: Seq = db.query_row(
         "SELECT coalesce((SELECT applied_seq FROM sync_cursors WHERE workspace_id=?1 AND room_id=?2 AND peer_id=?3),0)",
         params![room.workspace().as_str(),room.canonical(),peer.as_str()], |r|r.get(0))?;

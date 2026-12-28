@@ -104,3 +104,45 @@ async fn one_correlation_across_uds_mcp_and_https() {
     service.await.unwrap();
     uds.abort();
 }
+
+#[tokio::test]
+async fn compiler_matches_offline_over_ipc() {
+    use ctxbus_adapters::{Handoff, context::Compiler};
+    let (dir, db, root, id) = setup();
+    let writer = Writer::start(db, root.peer_id.clone()).unwrap();
+    let hub = Hub::with_backend(
+        Arc::new(writer.clone()),
+        Authority::initialize(&dir.path().join("ca")).unwrap(),
+        root.peer_id,
+    );
+    let path = dir.path().join("private/ctx.sock");
+    let session = Transport::default().local(path.clone(), id.clone());
+    let uds = tokio::spawn(async move { local::serve(&path, hub).await });
+    tokio::task::yield_now().await;
+    if uds.is_finished() {
+        panic!("socket failed {:?}", uds.await);
+    }
+    let ipc = Terminal::ipc(session, id.clone(), None).await.unwrap();
+    let offline = Terminal::attach(writer, id).await.unwrap();
+    let mut local = Compiler::new(offline.clone(), "policy", 8192);
+    let mut remote = Compiler::new(ipc, "policy", 8192);
+    let active = message();
+    let now = std::time::Instant::now();
+    for step in 0..2 {
+        if step == 1 {
+            offline
+                .send(Handoff {
+                    text: "ipc delta".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let expected = local.turn(&active, now).await.unwrap().prompt();
+        assert_eq!(remote.turn(&active, now).await.unwrap().prompt(), expected);
+        if step == 1 {
+            assert!(expected.contains("ipc delta"));
+        }
+    }
+    uds.abort();
+}

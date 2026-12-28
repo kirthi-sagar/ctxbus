@@ -242,9 +242,35 @@ fn blocked(tail: &str, o: &Relay) -> bool {
         ]
         .iter()
         .any(|s| lower.contains(s))
-        || lower
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .any(|s| matches!(s, "allow" | "approve" | "permission" | "sudo"))
+        || lower.lines().any(|line| {
+            let line = line
+                .trim_start_matches([' ', '›', '❯', '>', '•', '?', '⚠'])
+                .trim();
+            let prompt = line.trim_end_matches(['?', ':', ' ']);
+            matches!(prompt, "allow" | "approve" | "permission" | "sudo")
+                || line.starts_with("[sudo]")
+                || line.starts_with("permission required")
+                || line.starts_with("permission request")
+                || (line.ends_with(['?', ':'])
+                    && (line.contains("password")
+                        || line.contains("passphrase")
+                        || [
+                            "allow ",
+                            "approve ",
+                            "permission ",
+                            "sudo ",
+                            "do you want to allow ",
+                            "do you want to approve ",
+                            "would you like to allow ",
+                            "would you like to approve ",
+                            "request permission ",
+                        ]
+                        .iter()
+                        .any(|m| line.starts_with(m))))
+                || ["allow:", "approve:", "permission:", "allow?", "approve?"]
+                    .iter()
+                    .any(|m| line.starts_with(m))
+        })
 }
 
 use store::DirectCandidate as Bell;
@@ -1200,6 +1226,30 @@ mod tests {
             "Password: bell",
         ] {
             assert!(!can_enter(&o, ">", changed, "bell"));
+        }
+    }
+    #[test]
+    fn conversational_words_are_not_modals() {
+        let o = options(&[]);
+        for line in [
+            "I used sudo to install it.",
+            "Why did they use sudo?",
+            "Did you approve it?",
+            "Please approve the changes.",
+            "We allow permission checks.",
+            "Permission is documented.",
+        ] {
+            assert!(!blocked(line, &o), "{line}");
+        }
+        for line in [
+            "Allow access?",
+            "❯ Approve this action?",
+            "Permission required",
+            "[sudo] password for me:",
+            "Enter passphrase for key:",
+            "Working ⠋",
+        ] {
+            assert!(blocked(line, &o), "{line}");
         }
     }
     #[test]

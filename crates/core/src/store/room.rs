@@ -118,6 +118,9 @@ pub enum RoomRequest {
     Peers,
     Directory,
     SetDisplay(PeerDisplay),
+    Explain {
+        seq: Seq,
+    },
     Recent,
     SnapshotPage {
         conflicts: bool,
@@ -327,6 +330,7 @@ impl Store {
         }
         Ok(match request {
             InChannel { .. } => return Err(Error::Invalid("nested channel request")),
+            Explain { seq } => self.explain(a, seq)?,
             Work { action, seq, token } => self.work(a, room, action, seq, token)?,
             Submit {
                 client_op_id,
@@ -340,7 +344,13 @@ impl Store {
                 }
                 let intent =
                     execution::Intent::new(client_op_id, delivery_mode, effect_class, allow_slash)?;
-                let result = self.admit(a, &envelope, verify, None, Some(&intent), None)?;
+                let result = self.admit(
+                    a,
+                    &envelope,
+                    verify,
+                    None,
+                    events::Admission::Submit(&intent),
+                )?;
                 intent.receipt(&envelope, result)?
             }
             ClaimOp {
@@ -405,7 +415,13 @@ impl Store {
                     process: process_state,
                     detail: "",
                 };
-                let result = self.admit(a, &envelope, verify, None, None, Some(runner))?;
+                let result = self.admit(
+                    a,
+                    &envelope,
+                    verify,
+                    None,
+                    events::Admission::Finish(runner),
+                )?;
                 object!({"seq":result.seq})
             }
             RecordPhase {

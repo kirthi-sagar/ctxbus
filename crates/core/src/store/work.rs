@@ -28,6 +28,28 @@ struct Item {
     epoch: Option<u64>,
 }
 impl Item {
+    fn list_view(&self, a: &CommitAuthority, held: bool, id: &str) -> Value {
+        let mut item = self.view(a);
+        for (field, val) in [
+            "delivery_mode",
+            "effect_class",
+            "attempt_state",
+            "process_state",
+        ]
+        .into_iter()
+        .zip(&self.intent)
+        {
+            item[field] = object!(val);
+        }
+        item["claimable"] = object!(
+            !held
+                && self.cleared
+                && self.intent[2].as_deref() != Some("effect_uncertain")
+                && matches!(self.state(a), "accepted" | "expired")
+                && self.recipient.as_deref().is_none_or(|target| target == id)
+        );
+        item
+    }
     fn active(&self, a: &CommitAuthority) -> bool {
         self.epoch == Some(a.coordinator_epoch) && self.until.is_some_and(|t| t > a.now_ms)
     }
@@ -114,10 +136,10 @@ fn transition(
         // same request independently. Transfer the queue slot in this write.
         if inserted != 1
             || tx.execute(
-                "UPDATE inbox_messages SET state='superseded',updated_at_ms=?1,coordinator_epoch=?2
+                "UPDATE inbox_messages SET state='superseded',priority=2,updated_at_ms=?1,coordinator_epoch=?2
              WHERE message_id=(SELECT message_id FROM context_events WHERE seq=?3)
              AND created_seq=?3 AND workspace_id=?4 AND target_room_id=?5
-             AND auto_reply_allowed=1 AND state='queued'",
+             AND auto_reply_allowed=1 AND (state='queued' OR (priority=3 AND state='superseded'))",
                 params![a.now_ms, a.coordinator_epoch, n, ws, name],
             )? != 1
         {
@@ -165,25 +187,7 @@ fn transition(
         let mut rows = Vec::new();
         let mut used = 0;
         for w in &items {
-            let mut item = w.view(a);
-            for (field, val) in [
-                "delivery_mode",
-                "effect_class",
-                "attempt_state",
-                "process_state",
-            ]
-            .into_iter()
-            .zip(&w.intent)
-            {
-                item[field] = object!(val);
-            }
-            item["claimable"] = object!(
-                !held
-                    && w.cleared
-                    && w.intent[2].as_deref() != Some("effect_uncertain")
-                    && matches!(w.state(a), "accepted" | "expired")
-                    && w.recipient.as_deref().is_none_or(|target| target == id)
-            );
+            let item = w.list_view(a, held, id);
             if rows.len() == 64 || !pages::fits(&mut used, &item)? {
                 next = Some(items[rows.len() - 1].seq);
                 break;
@@ -551,5 +555,150 @@ impl Store {
                 },
             )
         })
+    }
+}
+
+impl Store {
+    // Metadata only. Check each parent independently, including its target.
+    pub(super) fn explain(&self, a: &CommitAuthority, seq: Seq) -> Result<Value> {
+        let tx = self.db.unchecked_transaction()?;
+        if counter(&tx, "coordinator_epoch")? != a.coordinator_epoch {
+            return Err(Error::StaleEpoch);
+        }
+        let p = principal(&tx, &a.peer_id)?;
+        let anchor = counter(&tx, "archive_anchor_seq")?;
+        let load = |n: Seq| -> Result<ContextEvent> {
+            if n <= anchor {
+                return self.archived_event(n);
+            }
+            let mut stmt = tx.prepare("SELECT * FROM context_events WHERE seq=?1")?;
+            let mut rows = stmt.query([n])?;
+            let event = events::decode(rows.next()?.ok_or(Error::Missing)?)?;
+            event.verify(n, &event.prev_hash, event.coordinator_epoch)?;
+            Ok(event)
+        };
+        let e = load(seq)?;
+        let room = &e.room_id;
+        let acl = policy(&tx, &p, room)?;
+        let floor = channels::joined(&tx, &p.peer_id, room)?;
+        let eligible = |event: &ContextEvent| {
+            event.seq > floor
+                && acl.readable(&event.room_id, event.visibility_tier)
+                && (event.origin_peer_id == p.peer_id
+                    || event
+                        .payload
+                        .pointer("/data/target_peer_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id == p.peer_id.as_str()))
+        };
+        if !eligible(&e) {
+            return Err(Error::Denied);
+        }
+        let mut parents = vec![];
+        for id in &e.causal_parents {
+            if let Some(n) = tx
+                .query_row(
+                    "SELECT committed_seq FROM event_keys WHERE event_id=?1",
+                    [id.0.to_string()],
+                    |r| r.get::<_, Seq>(0),
+                )
+                .optional()?
+            {
+                let parent = load(n)?;
+                if eligible(&parent) {
+                    parents.push(object!({"seq":n,"taint_level":parent.taint_level}));
+                }
+            }
+        }
+        let name = room.canonical();
+        let global = operator::held(&tx, "*")?;
+        let held: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key=?1 AND meta_value='1')",
+            [format!("hold:{name}")],
+            |r| r.get(0),
+        )?;
+        let mut blockers = vec![];
+        if global {
+            blockers.push("global_hold");
+        }
+        if held {
+            blockers.push("room_hold");
+        }
+        let mut work = Value::Null;
+        let mut approval = None;
+        let mut patch = None;
+        if let Some((w, d, s, ready)) = tx
+            .query_row(
+                "SELECT w.origin,w.recipient,w.state,w.owner,w.generation,w.until_ms,w.epoch,
+            i.delivery_mode,i.effect_class,i.attempt_state,i.process_state,d.state,s.state,
+            coalesce(w.state='completed' AND w.generation=s.generation,0)
+            FROM work_items w LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
+            LEFT JOIN approval_decisions d USING(workspace_id,room_id,seq)
+            LEFT JOIN staged_patches s USING(workspace_id,room_id,seq)
+            WHERE workspace_id=?1 AND room_id=?2 AND seq=?3 AND visibility>=?4
+            AND (recipient IS NULL OR recipient=?5 OR w.origin=?5)",
+                params![
+                    self.workspace.as_str(),
+                    name,
+                    seq,
+                    acl.tier as u8,
+                    p.peer_id.as_str()
+                ],
+                |r| {
+                    let decision = r.get::<_, Option<String>>(11)?;
+                    let item = Item {
+                        seq,
+                        origin: r.get(0)?,
+                        recipient: r.get(1)?,
+                        state: r.get(2)?,
+                        owner: r.get(3)?,
+                        generation: r.get(4)?,
+                        until: r.get(5)?,
+                        epoch: r.get(6)?,
+                        hash: None,
+                        intent: [r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
+                        cleared: r.get::<_, Option<String>>(8)?.as_deref()
+                            != Some("external_approval")
+                            || decision.as_deref() == Some("approved"),
+                    };
+                    Ok((
+                        item,
+                        decision,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, bool>(13)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            approval = d;
+            patch = s;
+            if w.state == "cancellation_requested" {
+                blockers.push("cancellation_requested");
+            }
+            if w.intent[2].as_deref() == Some("effect_uncertain") {
+                blockers.push("effect_uncertain");
+            }
+            if approval.as_deref() == Some("pending") {
+                blockers.push("awaiting_approval");
+            }
+            if let Some(state) = patch.as_deref() {
+                blockers.push(match state {
+                    "staged" if ready => "patch_ready",
+                    "staged" => "patch_not_ready",
+                    "applied" => "patch_applied",
+                    "rejected" => "patch_rejected",
+                    _ => "patch_stale",
+                });
+            }
+            work = w.list_view(a, global || held, p.peer_id.as_str());
+            if !acl.capabilities.send {
+                work["claimable"] = object!(false);
+            }
+        }
+        self.finish_read(tx)?;
+        Ok(
+            object!({"seq":seq,"room":name,"origin":e.origin_peer_id,"kind":e.event_kind,"visibility":e.visibility_tier,"taint_level":e.taint_level,"causal_parents":parents,"caller":p.peer_id,"access_tier":acl.tier,"capabilities":acl.capabilities,"joined_seq":floor,"eligible":true,"work":work,"approval":approval,"patch":patch,"blockers":blockers}),
+        )
     }
 }
