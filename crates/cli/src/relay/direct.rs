@@ -53,7 +53,11 @@ fn sequence(id: &str) -> Option<u64> {
     id.rsplit(':').nth(2)?.parse().ok()
 }
 
+pub(super) fn scope(h: &Home, peer: &PeerId, installation: &str, instance: Option<&str>) -> Value {
+    json!({"workspace":h.ws,"installation":installation,"peer_id":peer,"instance":instance})
+}
 pub(super) struct Delivery {
+    scope: Value,
     message_prefix: BTreeMap<RoomId, u64>,
     path: PathBuf,
     _lock: Option<fs::File>,
@@ -79,10 +83,12 @@ fn persist(path: &Path, data: &[u8]) -> Result<()> {
 const INSPECT: &str = "Direct paste may be pending. Inspect the pane, remove any unsent text and verify delivery before retrying with --clear-pending-paste.";
 
 impl Delivery {
-    pub(super) fn open(h: &Home, peer: &PeerId, o: &Relay) -> Result<Self> {
-        let path = h.dir.join(format!("relay-inject-{peer}.json"));
+    pub(super) fn open(h: &Home, peer: &PeerId, o: &Relay, scope: Value) -> Result<Self> {
+        let digest = canonical::digest(canonical::json(&scope)?);
+        let path = h.dir.join(format!("relay-inject-{digest}.json"));
         let mut d = Self {
             path,
+            scope,
             _lock: None,
             message_prefix: Default::default(),
             entries: BTreeMap::new(),
@@ -92,11 +98,35 @@ impl Delivery {
             return Ok(d);
         }
         uninstall::check(&d.path)?;
-        let lock = format!("relay-inject-{peer}.lock");
+        let lock = format!("relay-inject-{digest}.lock");
         uninstall::check(&h.dir.join(&lock))?;
         d._lock = Some(h.lock(&lock)?);
-        if d.path.try_exists()? {
-            let mut data: Value = serde_json::from_slice(&fs::read(&d.path)?)?;
+        let legacy = h.dir.join(format!("relay-inject-{peer}.json"));
+        let mut migrated = false;
+        let saved = if d.path.try_exists()? {
+            Some(d.path.clone())
+        } else if d.scope["instance"].is_null() && legacy.try_exists()? {
+            uninstall::check(&legacy)?;
+            migrated = true;
+            Some(legacy)
+        } else {
+            None
+        };
+        if let Some(path) = saved {
+            let mut data: Value = serde_json::from_slice(&fs::read(path)?)?;
+            // Unscoped legacy filenames cannot establish installation identity.
+            if data["scope"].is_null() {
+                if !o.clear_pending_paste {
+                    return Err("Legacy Direct journal has no verified installation. Inspect the pane and delivery history before --clear-pending-paste to start a fresh journal".into());
+                }
+                data = json!({});
+            } else if data.get("scope").is_some() && data["scope"] != d.scope {
+                if !migrated {
+                    return Err("Direct journal scope mismatch".into());
+                }
+                eprintln!("Ignoring Direct journal from a different installation");
+                data = json!({});
+            }
             if data.get("message_prefix").is_some() {
                 d.message_prefix = serde_json::from_value(data["message_prefix"].take())?;
                 data = data["entries"].take();
@@ -121,7 +151,7 @@ impl Delivery {
                 entry.1.push(("cleared".into(), now()));
             }
         }
-        if d.compact() || o.clear_pending_paste {
+        if d.compact() || o.clear_pending_paste || migrated {
             d.save()?;
         }
         Ok(d)
@@ -168,7 +198,7 @@ impl Delivery {
             persist(
                 &self.path,
                 &serde_json::to_vec(
-                    &json!({"entries":self.entries,"message_prefix":self.message_prefix}),
+                    &json!({"scope":self.scope,"entries":self.entries,"message_prefix":self.message_prefix}),
                 )?,
             )?
         }
@@ -486,7 +516,10 @@ fn prompt(
         return Ok(format!("{prefix}{header}\n{text}"));
     }
     let spool = dir.join("spool");
-    let path = spool.join(format!("{}-{seq}.md", canonical::digest(room.canonical())));
+    let path = spool.join(format!(
+        "{}-{seq}.md",
+        canonical::digest(profile_file(&room.canonical()))
+    ));
     uninstall::check(&path)?;
     let name = path.to_str().ok_or("non-UTF8 spool path")?;
     if sanitize(name, false) != name {

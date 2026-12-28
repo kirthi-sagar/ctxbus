@@ -9,3 +9,4 @@ section{margin-top:18px;padding:20px;min-width:0;background:#111e29;border:1px s
 article{border-top:1px solid var(--line);padding:11px 0;white-space:pre-wrap;overflow-wrap:anywhere}
 table{width:100%;text-align:left;border-collapse:collapse;font:13px monospace}td,th{padding:10px 8px;white-space:nowrap;border-bottom:1px solid var(--line)}th{color:#88a1ba}.running,.pin{color:var(--a)}td:nth-child(2){font-weight:bold}#feed{max-height:24em}article button{margin:6px}
 @media(max-width:800px){.columns{display:block}main{width:94%}section{padding:12px}}
+#selection{margin-top:32px;padding-top:24px;border-top:2px solid var(--line)}#totals{margin-bottom:12px;color:#a6bad1}#changes{max-height:14em;overflow:auto}

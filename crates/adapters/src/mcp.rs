@@ -453,11 +453,17 @@ impl Server {
         Ok(receipt)
     }
     pub async fn stdio(self) -> BusResult<()> {
+        self.stdio_ready(|| Ok(())).await
+    }
+    /// Publish local endpoint proof only after MCP initialization. Keep its
+    /// lifetime guard until the authenticated service stops.
+    pub async fn stdio_ready<G>(self, ready: impl FnOnce() -> BusResult<G>) -> BusResult<()> {
         tracing::debug!("starting ctxbus MCP stdio service");
         let service = self
             .serve(rmcp::transport::stdio())
             .await
             .map_err(|e| Failure::Service(e.to_string()))?;
+        let _endpoint = ready()?;
         service
             .waiting()
             .await

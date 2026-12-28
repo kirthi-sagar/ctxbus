@@ -782,7 +782,12 @@ fn direct_default_preview_shows_fenced_prompt_and_requires_live_trust() {
         !failure.status.success()
             && String::from_utf8_lossy(&failure.stderr).contains("--trust-peer")
     );
-    let preview = Preview::launch(&h, "T1", &["--trust-peer", "T2"]);
+    let missing = h.raw(&["--as-peer", "T1", "relay", "--dry-run"]);
+    assert!(
+        !missing.status.success()
+            && String::from_utf8_lossy(&missing.stderr).contains("--mode wake")
+    );
+    let preview = Preview::launch(&h, "T1", &["--trust-peer", "T2", "--allow-unbound-session"]);
     h.ok(&["--as-peer", "T2", "dm", "T1", "review ``` 🙂"]);
     assert!(preview.next().starts_with("Direct delivery seq="));
     assert_eq!(preview.next(), "````");
@@ -2615,4 +2620,97 @@ fn doctor_reports_projection_mismatch_before_chain_failure() {
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["policy_mismatches"]["event_visibility"], 1);
     assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn direct_requires_matching_live_mcp_session() {
+    let h = three_threads();
+    let issue = || {
+        h.ok(&["--operator", "session", "create", "T1"])["session"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let session = issue();
+    let other = issue();
+    let mut mcp = h
+        .command()
+        .args(["--as-peer", "T1", "mcp", "--session", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    initialize_endpoint(&mut mcp);
+    let path = h.root().join("local/endpoint-T1.json");
+    let start = std::time::Instant::now();
+    while !path.exists() && start.elapsed() < std::time::Duration::from_secs(8) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(path.exists());
+    let mismatch = h.raw(&["--as-peer", "T1", "relay", "--dry-run", "--session", &other]);
+    assert!(
+        !mismatch.status.success()
+            && String::from_utf8_lossy(&mismatch.stderr).contains("binding mismatch")
+    );
+    let preview = Preview::launch(&h, "T1", &["--session", &session, "--trust-peer", "T2"]);
+    h.ok(&["--as-peer", "T2", "dm", "T1", "bound"]);
+    assert!(preview.next().starts_with("Direct delivery seq="));
+    drop(preview);
+    let sql = rusqlite::Connection::open(h.root().join("local/bus.db")).unwrap();
+    let charged:String=sql.query_row("SELECT session_id FROM session_taint WHERE peer_id='T1' AND source_channel_id LIKE '%:dm:%'",[],|r|r.get(0)).unwrap();
+    assert_eq!(charged, session);
+    mcp.kill().unwrap();
+    mcp.wait().unwrap();
+    assert!(
+        !h.raw(&[
+            "--as-peer",
+            "T1",
+            "relay",
+            "--dry-run",
+            "--session",
+            &session
+        ])
+        .status
+        .success()
+    );
+}
+
+fn initialize_endpoint(mcp: &mut std::process::Child) {
+    let input = mcp.stdin.as_mut().unwrap();
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"binding-test","version":"1"}}})).unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+}
+#[test]
+fn direct_named_instance_requires_its_own_endpoint() {
+    let h = three_threads();
+    let mut mcp = h
+        .command()
+        .args(["--as-peer", "T1", "--instance", "one", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    initialize_endpoint(&mut mcp);
+    let path = h.root().join("local/instance-one--endpoint-T1.json");
+    let start = std::time::Instant::now();
+    while !path.exists() && start.elapsed() < std::time::Duration::from_secs(8) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(path.exists());
+    assert!(
+        !h.raw(&["--as-peer", "T1", "--instance", "two", "relay", "--dry-run"])
+            .status
+            .success()
+    );
+    let preview = Preview::launch(&h, "T1", &["--instance", "one", "--trust-peer", "T2"]);
+    h.ok(&["--as-peer", "T2", "dm", "T1", "instance-bound"]);
+    assert!(preview.next().starts_with("Direct delivery seq="));
+    drop(preview);
+    mcp.kill().unwrap();
+    mcp.wait().unwrap();
 }

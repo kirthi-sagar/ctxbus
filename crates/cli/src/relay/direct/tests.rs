@@ -79,20 +79,16 @@ fn private_spool_and_inspected_recovery() {
         symlink(h.dir.join("other"), &path).unwrap();
         assert!(prompt(&h.dir, "[ctxbus]", &room, 7, &text, &o).is_err());
     }
-    let d = Delivery::open(&h, &root(), &o).unwrap();
+    let d = open(&h, &root(), &o).unwrap();
     fs::write(
         &d.path,
         serde_json::to_vec(&json!({"7":[room,[["pasted",now()]]]})).unwrap(),
     )
     .unwrap();
     drop(d);
-    assert!(Delivery::open(&h, &root(), &o).is_err());
+    assert!(open(&h, &root(), &o).is_err());
     o.clear_pending_paste = true;
-    assert!(
-        !Delivery::open(&h, &root(), &o)
-            .unwrap()
-            .seen(&room, Bell::message(7))
-    );
+    assert!(!open(&h, &root(), &o).unwrap().seen(&room, Bell::message(7)));
 }
 
 #[derive(Default)]
@@ -187,7 +183,7 @@ async fn roundtrip(
         let mut cursor = Cursor::default();
         cursor.observe(src.peer(), &row, 6);
         let bell = cursor.pending.unwrap();
-        let mut delivery = Delivery::open(&h, src.peer(), &o).unwrap();
+        let mut delivery = open(&h, src.peer(), &o).unwrap();
         assert!(
             delivery
                 .deliver(&mut src, &room, bell, (!preview).then_some(driver), ">", &o)
@@ -299,7 +295,7 @@ while True:
         );
         let pane = String::from_utf8(out.stdout).unwrap().trim().to_owned();
         TmuxDriver::validate(&pane).unwrap();
-        let mut driver = TmuxDriver(pane, String::new(), None, Some(self.0.clone()));
+        let mut driver = TmuxDriver(pane, String::new(), None, Some(self.0.clone()), None);
         for _ in 0..100 {
             if driver.capture_tail().unwrap() == prompt {
                 break;
@@ -402,7 +398,7 @@ async fn paused_delivery(driver: &dyn TerminalDriver) {
     let (_, c) = member(&mut db, &root, "T3");
     let mut source = Source::Local(Box::new(fixtures::reopen(&dir)), id);
     let o = options(&["--trust-peer", "T1", "--allow-slash", "plan"]);
-    let mut journal = Delivery::open(&home(dir.path()), &b.peer_id, &o).unwrap();
+    let mut journal = open(&home(dir.path()), &b.peer_id, &o).unwrap();
     let room = fixtures::room();
     for (from, taint, text, phase) in [
         (
@@ -480,7 +476,7 @@ async fn ordered_direct_skips_pauses_without_coalescing() {
     let room = fixtures::room();
     let mut src = Source::Local(Box::new(fixtures::reopen(&dir)), id);
     let o = options(&["--trust-peer", "T1"]);
-    let mut d = Delivery::open(&home(dir.path()), &b.peer_id, &o).unwrap();
+    let mut d = open(&home(dir.path()), &b.peer_id, &o).unwrap();
     let pane = Fake::default();
     for (from, text) in [(&a, "first"), (&other, "paused"), (&a, "second")] {
         fixtures::submit(&mut db, from, &message(from, &b, text)).unwrap();
@@ -536,10 +532,10 @@ async fn legacy_ack_does_not_suppress_mark_or_expired_generation() {
     .unwrap();
     fs::write(
         h.dir.join("relay-inject-T2.json"),
-        serde_json::to_vec(&json!({"1":[room,[["submitted",1],["acknowledged",2]]]})).unwrap(),
+        serde_json::to_vec(&json!({"scope":scope(&h,&b.peer_id,"test",None),"message_prefix":{},"entries":{"1":[room,[["submitted",1],["acknowledged",2]]]}})).unwrap(),
     )
     .unwrap();
-    let mut d = Delivery::open(&h, &b.peer_id, &o).unwrap();
+    let mut d = open(&h, &b.peer_id, &o).unwrap();
     assert!(d.seen(&room, Bell::message(seq)));
     let work = |action| R::Work {
         action,
@@ -560,7 +556,7 @@ async fn legacy_ack_does_not_suppress_mark_or_expired_generation() {
         assert!(pane.payload.borrow().contains("Work invitation"));
         assert!(!pane.payload.borrow().contains("original prompt"));
         drop(d);
-        d = Delivery::open(&h, &b.peer_id, &o).unwrap();
+        d = open(&h, &b.peer_id, &o).unwrap();
         assert!(d.next(&mut src, &room, seq, 6).await.unwrap().is_none());
         if generation == 0 {
             // Fixture time is 1000ms. The relay uses the real clock, so this lease has expired.
@@ -576,7 +572,7 @@ fn compact_prefix_preserves_pauses_and_detects_restore() {
     let h = home(dir.path());
     let o = options(&[]);
     let room = fixtures::room();
-    let mut d = Delivery::open(&h, &root(), &o).unwrap();
+    let mut d = open(&h, &root(), &o).unwrap();
     for seq in 1..=100 {
         let phase = if seq == 2 {
             "paused_taint"
@@ -591,7 +587,7 @@ fn compact_prefix_preserves_pauses_and_detects_restore() {
     assert!(d.compact());
     d.save().unwrap();
     drop(d);
-    let d = Delivery::open(&h, &root(), &o).unwrap();
+    let d = open(&h, &root(), &o).unwrap();
     assert_eq!(d.entries.len(), HISTORY + 1);
     assert!(d.seen(&room, Bell::message(1)));
     assert!(!d.seen(&room, Bell::message(2)));
@@ -610,4 +606,38 @@ fn compact_prefix_preserves_pauses_and_detects_restore() {
         live_log(&options(&["--log-prompts"]), 1, "T2", &room, 6, "secret"),
         "secret"
     );
+}
+
+fn open(h: &Home, peer: &PeerId, o: &Relay) -> Result<Delivery> {
+    Delivery::open(h, peer, o, scope(h, peer, "test", None))
+}
+
+#[test]
+fn direct_scope_isolates_installations_and_instances() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = home(tmp.path());
+    let o = options(&[]);
+    let room = fixtures::room();
+    let load = |hub: &str, instance: Option<&str>| {
+        Delivery::open(&h, &root(), &o, scope(&h, &root(), hub, instance))
+    };
+    let mut first = load("old", Some("one")).unwrap();
+    first.message_prefix.insert(room.clone(), 9);
+    first.save().unwrap();
+    for other in [
+        load("new", Some("one")).unwrap(),
+        load("old", Some("two")).unwrap(),
+    ] {
+        assert_ne!(first.path, other.path);
+        assert!(!other.seen(&room, Bell::message(9)));
+    }
+    drop(first);
+    assert!(
+        load("old", Some("one"))
+            .unwrap()
+            .seen(&room, Bell::message(9))
+    );
+    fs::write(h.dir.join("relay-inject-T0.json"),serde_json::to_vec(&json!({"scope":scope(&h,&root(),"old",None),"message_prefix":{},"entries":{"9":[room,[["submitted",1]]]}})).unwrap()).unwrap();
+    assert!(load("old", None).unwrap().seen(&room, Bell::message(9)));
+    assert!(!load("new", None).unwrap().seen(&room, Bell::message(9)));
 }

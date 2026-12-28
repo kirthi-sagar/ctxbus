@@ -47,8 +47,7 @@ function draw(){
  for(const replica of s.voters??[])$("health").textContent+=" · "+replica.role+" "+replica.id+" "+(replica.online?"online":"offline")+" lag "+replica.lag;
  $("global").textContent=s.global_hold?"Release global hold":"HOLD ALL";
  $("alerts").textContent=s.alerts.join("  /  ");
- if(!r)return;
- $("hold").textContent=r.room_hold?"Release room":"Hold room";
+
  const table=node("table",""),tr=table.insertRow();
  for(const title of ["Peer","CLI","Terminal","Device","Room","State","Mode","CPU","RAM","Disk","Load","Queue","Health","Seq"])tr.append(node("th",title));
  for(const p of s.peers.filter(p=>!$("waiting").checked||p.state==="waiting_on_user")){
@@ -75,8 +74,13 @@ function draw(){
    cell(p.seq);
  }
  rows("lanes",[table]);
- const summary=s.task_summary;
- rows("tasks",[node("small",summary.queued+" queued, "+summary.running+" running across channels"+(summary.has_more?". Showing first "+summary.limit+" only":"")),...s.tasks.filter(t=>t.room===r.id).map(t=>node("article","#"+t.seq+"   "+t.from+" → "+(t.peer||r.id)+"   "+t.state))]);
+ $("totals").textContent=s.task_summary.queued+" queued, "+s.task_summary.running+" running across accessible rooms";
+ rows("changes",s.changelog.map(c=>node("article",JSON.stringify(c))));
+ $("hold").disabled=!r;
+ $("hold").textContent=r?.room_hold?"Release room":"Hold room";
+ if(!r){for(const id of ["tasks","facts","conflicts","feed"])rows(id,[]);return}
+ const summary=r.task_summary;
+ rows("tasks",[node("small",summary.queued+" queued, "+summary.running+" running in this room"+(summary.has_more?". Showing first "+summary.limit+" only":"")),...r.tasks.map(t=>node("article","#"+t.seq+"   "+t.from+" → "+(t.peer||r.id)+"   "+t.state))]);
  rows("facts",r.facts.map(f=>{const el=node("article",(f.pinned?"◆ ":"")+f.fact_key+"   v"+f.version+"\n"+JSON.stringify(f.value_json));if(f.pinned)el.className="pin";return el}));
  rows("conflicts",r.facts.filter(f=>f.conflict_set.length).map(f=>{
  const box=node("article",f.fact_key);
@@ -84,7 +88,7 @@ function draw(){
  for(const c of f.conflict_set){const btn=node("button","Keep "+c.origin_peer_id);btn.onclick=()=>mutate({action:"resolve",room:r.id,key:f.fact_key,expect,keep:c.conflict_id});box.append(node("div",c.conflict_id+" "+(c.deleted?"[deleted]":JSON.stringify(c.value_json))),btn)}
  return box;
  }));
- rows("feed",[...s.changelog.map(c=>node("article",JSON.stringify(c))),...log.filter(e=>e.room===r.id).map(e=>node("article","#"+e.seq+"  "+e.peer+"  "+e.kind+"  "+JSON.stringify(e.data.handoff??e.data.payload??e.data)))]);
+ rows("feed",[...log.filter(e=>e.room===r.id).map(e=>node("article","#"+e.seq+"  "+e.peer+"  "+e.kind+"  "+JSON.stringify(e.data.handoff??e.data.payload??e.data)))]);
 }
 $("waiting").onchange=$("room").onchange=draw;
 $("global").onclick=()=>state&&mutate({action:"hold",on:!state.global_hold});

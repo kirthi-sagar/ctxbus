@@ -218,7 +218,10 @@ pub async fn join(
             &serde_json::to_vec(&profile)?,
         )?;
         if thread_cli.is_none() {
-            private_write(&h.dir.join("current"), peer.as_str().as_bytes())?;
+            private_write(
+                &h.dir.join(profile_file("current")),
+                peer.as_str().as_bytes(),
+            )?;
         }
         fs::remove_file(&pending)?;
         Ok((client, epoch, role, saved))
@@ -245,7 +248,7 @@ pub async fn join(
             )
             .into());
         }
-        result["mcp_command"] = json!(format!("ctxbus --workspace={} --as-peer={peer} mcp", h.ws));
+        result["mcp_command"] = json!(mcp_command(h, &peer));
     }
     if role != EnrollmentRole::Peer {
         return h.emit(output::join, result);

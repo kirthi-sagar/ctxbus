@@ -41,7 +41,7 @@ pub async fn revoke(h: &Home, target: PeerId) -> Result<()> {
 pub(super) fn joined_profile(h: &Home, choice: Option<String>) -> Result<Option<Value>> {
     let selected = choice
         .or_else(|| std::env::var("CTXBUS_PEER").ok())
-        .or(onboarding::read(&h.dir.join("current"))?);
+        .or(onboarding::read(&h.dir.join(profile_file("current")))?);
     if let Some(name) = selected {
         let peer = PeerId::new(name.trim())?;
         let path = h.dir.join(format!("{peer}.remote"));
@@ -75,7 +75,7 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
     } = action
     else {
         let _lock = h.lock("init.lock")?;
-        let _binding = h.lock("connect.lock")?;
+        let _binding = h.lock(&profile_file("connect.lock"))?;
         let peer = h.selected_peer(choice)?;
         if peer == root() {
             return Err("cannot retire T0, the workspace operator".into());
@@ -84,7 +84,7 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
         // remove another workspace's server or an operator-customized block.
         let mut disconnect = Vec::new();
         for target in onboarding::TOOLS {
-            let binding = h.dir.join(format!("connect-{target}"));
+            let binding = h.dir.join(profile_file(&format!("connect-{target}")));
             let journal = binding.with_extension("txn");
             let mut paths = Vec::new();
             for path in [binding, journal] {
@@ -182,7 +182,7 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
                 fs::remove_file(path)?;
             }
         }
-        let current = h.dir.join("current");
+        let current = h.dir.join(profile_file("current"));
         if onboarding::read(&current)?.as_deref() == Some(peer.as_str()) {
             fs::remove_file(current)?;
         }
@@ -251,7 +251,7 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
         );
     }
     let peer: PeerId = serde_json::from_value(info["peer_id"].clone())?;
-    info["mcp_command"] = json!(format!("ctxbus --workspace={} --as-peer={peer} mcp", h.ws));
+    info["mcp_command"] = json!(mcp_command(h, &peer));
     let a = CommitAuthority {
         peer_id: peer,
         ..auth(&db)?

@@ -101,6 +101,16 @@ impl Terminal {
         })
         .await
     }
+    /// Authenticated hub identity for local endpoint binding.
+    pub async fn installation(&self) -> Result<String> {
+        let status = self
+            .request(store::RoomRequest::Status { state: None })
+            .await?;
+        Ok(status["installation"]
+            .as_str()
+            .ok_or(Error::Missing)?
+            .to_owned())
+    }
     pub fn room(&self) -> &RoomId {
         &self.actor.room
     }

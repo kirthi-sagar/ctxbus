@@ -1487,3 +1487,40 @@ fn interrupted_restore_blocks_start_doctor_and_store_access() {
         );
     }
 }
+
+#[test]
+fn isolated_instance_configs_and_bindings() {
+    let cli = Client::new();
+    let connect = |name: &str| cli.json(&["--instance", name, "connect", "claude"]);
+    let a = connect("topic-1");
+    let b = connect("topic_2");
+    assert_ne!(a["config"], b["config"]);
+    assert_ne!(a["peer_id"], b["peer_id"]);
+    assert_eq!(connect("topic-1")["peer_id"], a["peer_id"]);
+    for (profile, name) in [(&a, "topic-1"), (&b, "topic_2")] {
+        let body: Value =
+            serde_json::from_slice(&fs::read(profile["config"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(body["mcpServers"]["ctxbus"]["args"][5], name);
+        assert_eq!(
+            fs::read_to_string(
+                cli.home()
+                    .join(format!("bus/local/instance-{name}--current"))
+            )
+            .unwrap(),
+            profile["peer_id"]
+        );
+    }
+    assert!(!cli.home().join(".claude.json").exists());
+    for bad in [
+        "",
+        "../one",
+        "a/b",
+        "a.b",
+        "other name",
+        "Ä",
+        &"a".repeat(49),
+    ] {
+        cli.fails(&["--instance", bad, "connect", "claude", "--dry-run"]);
+    }
+}

@@ -28,9 +28,18 @@ fn user() -> Result<PathBuf> {
         .ok_or("missing user home".into())
 }
 pub(super) fn paths(target: &str) -> Result<(PathBuf, PathBuf)> {
-    let home = user()?;
+    let mut home = user()?;
+    if let Some(name) = INSTANCE.get() {
+        home = home
+            .join(".ctxbus-instances")
+            .join(format!("profile-{name}"));
+    }
     let root = |key: &str, default: &str| {
-        std::env::var_os(key)
+        INSTANCE
+            .get()
+            .is_none()
+            .then(|| std::env::var_os(key))
+            .flatten()
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(default))
     };
@@ -84,7 +93,18 @@ pub(super) fn install(path: &Path, old: Option<&str>, data: &str) -> Result<()> 
 pub(super) fn merged(target: &str, old: Option<&str>, h: &Home, peer: &PeerId) -> Result<String> {
     let exe = std::env::current_exe()?;
     let base = std::path::absolute(h.dir.parent().ok_or("invalid data home")?)?;
-    let args = json!(["--workspace", h.ws, "--as-peer", peer, "mcp"]);
+    let args = match INSTANCE.get() {
+        Some(name) => json!([
+            "--workspace",
+            h.ws,
+            "--as-peer",
+            peer,
+            "--instance",
+            name,
+            "mcp"
+        ]),
+        None => json!(["--workspace", h.ws, "--as-peer", peer, "mcp"]),
+    };
     let env = json!({"CTXBUS_HOME":base});
     if target == "codex" {
         let old = old.unwrap_or("");
@@ -167,7 +187,7 @@ pub(super) struct Binding {
     pub selected: Option<String>,
 }
 pub(super) fn binding_selection(h: &Home, target: &str, choice: Option<String>) -> Result<Binding> {
-    let binding = h.dir.join(format!("connect-{target}"));
+    let binding = h.dir.join(profile_file(&format!("connect-{target}")));
     // Enrollment reservations include the room and key. Older install journals are plain peer IDs.
     let journal = binding.with_extension("txn");
     let mut pending = read(&journal)?;
@@ -191,7 +211,7 @@ pub(super) fn binding_selection(h: &Home, target: &str, choice: Option<String>) 
     let selected = choice
         .or_else(|| std::env::var("CTXBUS_PEER").ok())
         .or_else(|| installed.clone().or_else(|| pending.clone()))
-        .or(read(&h.dir.join("current"))?);
+        .or(read(&h.dir.join(profile_file("current")))?);
     Ok(Binding {
         installed,
         pending,
@@ -211,7 +231,7 @@ pub async fn connect(
     let _lock = if dry {
         None
     } else {
-        Some(h.lock("connect.lock")?)
+        Some(h.lock(&profile_file("connect.lock"))?)
     };
     let (config, skill) = paths(target)?;
     let old = read(&config)?;
@@ -219,7 +239,7 @@ pub async fn connect(
     if previous.as_deref().is_some_and(|s| !managed_skill(s)) {
         return Err("existing ctxbus skill differs, refusing to overwrite".into());
     }
-    let binding = h.dir.join(format!("connect-{target}"));
+    let binding = h.dir.join(profile_file(&format!("connect-{target}")));
     let journal = binding.with_extension("txn");
     let Binding {
         installed,
@@ -270,7 +290,7 @@ pub async fn connect(
     }
     let mut peer = if let Some((id, r, _)) = remote {
         for other in TOOLS {
-            let path = h.dir.join(format!("connect-{other}"));
+            let path = h.dir.join(profile_file(&format!("connect-{other}")));
             if other != target
                 && [read(&path)?, read(&path.with_extension("txn"))?]
                     .iter()
@@ -333,7 +353,7 @@ pub async fn connect(
         install(&skill, previous.as_deref(), SKILL)?;
         install(&config, old.as_deref(), &body)?;
         install(&binding, installed.as_deref(), id.as_str())?;
-        private_write(&h.dir.join("current"), id.as_str().as_bytes())?;
+        private_write(&h.dir.join(profile_file("current")), id.as_str().as_bytes())?;
         backup::sync_dir(&h.dir)?;
         journal_remove(&journal)?;
     }
@@ -666,7 +686,7 @@ pub async fn setup(h: &Home, display: &display::DisplayArgs, foreground: bool) -
     if install {
         for target in targets {
             let choice = if mode == "join" {
-                Some(fs::read_to_string(h.dir.join("current"))?)
+                Some(fs::read_to_string(h.dir.join(profile_file("current")))?)
             } else {
                 Some("T0".into())
             };

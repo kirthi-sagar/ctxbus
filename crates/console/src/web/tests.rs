@@ -512,3 +512,60 @@ async fn authenticated_activity() {
             && !res.contains("secret-value")
     );
 }
+
+#[tokio::test]
+async fn dashboard_workspace_and_room_tasks_are_separate() {
+    let (_dir, s, _) = setup_topics(true);
+    s.board
+        .0
+        .execute(Priority::P1, |db, a| {
+            let id = MessageId::fresh();
+            let event = Envelope {
+                envelope_version: "2.0".into(),
+                message_id: id,
+                idempotency_key: id.to_string(),
+                correlation_id: CorrelationId::new("scope")?,
+                workspace_id: WorkspaceId::default(),
+                from_room: "A:a".parse()?,
+                to_room: "A:a".parse()?,
+                target_peer_id: None,
+                origin_peer_id: a.peer_id.clone(),
+                delivery_mode: DeliveryMode::Auto,
+                access_tier: AccessTier::Admin,
+                taint_level: TaintLevel::InternalAgent,
+                event_kind: EventKind::UserInput,
+                relation: None,
+                hop_count: 0,
+                max_hops: 6,
+                observed_seq: 0,
+                coordinator_epoch: a.coordinator_epoch,
+                fencing_token: None,
+                affected_paths: vec![],
+                external_ref: None,
+                payload: Payload {
+                    text: "review".into(),
+                    ..Default::default()
+                },
+                signature: "fixture".into(),
+            };
+            db.commit_scheduled(a, &event, |_, _, _| true)?;
+            db.operator_hold(a, Some(&"B:b".parse()?), true)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let view = s.board.view(0).await.unwrap();
+    assert_eq!(view["global_hold"], false);
+    assert_eq!(view["task_summary"]["queued"], 1);
+    let rooms = list(&view, "rooms");
+    assert_eq!(rooms.len(), 2);
+    for r in rooms {
+        let first = r["id"] == "local:A:a";
+        assert_eq!(r["room_hold"], !first);
+        assert_eq!(r["task_summary"]["queued"], usize::from(first));
+        assert_eq!(list(r, "tasks").len(), usize::from(first));
+        assert!(list(r, "tasks").iter().all(|t| t["room"] == r["id"]));
+        assert!(r.get("changelog").is_none());
+    }
+    assert!(JS.contains("rows(\"changes\",s.changelog") && JS.contains("r.task_summary"));
+}

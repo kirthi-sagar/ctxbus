@@ -1,5 +1,6 @@
 //! Direct prompt delivery or metadata-only wake hints.
 mod direct;
+pub(super) mod endpoint;
 use super::*;
 use args::Relay;
 use std::{
@@ -25,7 +26,13 @@ trait TerminalDriver {
 }
 
 #[cfg(unix)]
-struct TmuxDriver(String, String, Option<String>, Option<String>);
+struct TmuxDriver(
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<Arc<endpoint::Proof>>,
+);
 #[cfg(target_os = "linux")]
 fn foreground(pid: &str) -> Option<String> {
     // pane_pid can remain the shell. tpgid identifies the foreground job.
@@ -81,7 +88,7 @@ impl TmuxDriver {
     }
     fn new(pane: &str, profile: &str) -> Result<Self> {
         Self::validate(pane)?;
-        let mut driver = Self(pane.into(), String::new(), None, None);
+        let mut driver = Self(pane.into(), String::new(), None, None, None);
         let meta = driver.owner()?;
         let (pid, command) = meta.split_once(':').ok_or("missing tmux owner")?;
         if !pid.parse::<u32>().is_ok_and(|n| n > 0)
@@ -145,6 +152,9 @@ impl TerminalDriver for TmuxDriver {
         {
             return Err("relay stopped: pane owner changed or disappeared; inspect the pane and reattach with ctxbus relay".into());
         }
+        if let Some(proof) = &self.4 {
+            proof.pane(self.2.as_deref())?;
+        }
         Ok(())
     }
     fn capture_tail(&self) -> Result<String> {
@@ -191,10 +201,16 @@ impl TerminalDriver for TmuxDriver {
     }
 }
 
-fn driver(o: &Relay) -> Result<Option<Box<dyn TerminalDriver>>> {
+fn driver(
+    o: &Relay,
+    _proof: Option<Arc<endpoint::Proof>>,
+) -> Result<Option<Box<dyn TerminalDriver>>> {
     #[cfg(unix)]
     if let Some(pane) = &o.pane {
-        return Ok(Some(Box::new(TmuxDriver::new(pane, &o.profile)?)));
+        let mut driver = TmuxDriver::new(pane, &o.profile)?;
+        driver.4 = _proof;
+        driver.verify_owner()?;
+        return Ok(Some(Box::new(driver)));
     }
     if o.dry_run {
         Ok(None)
@@ -564,9 +580,15 @@ struct Progress {
     lock: fs::File,
 }
 impl Progress {
-    fn open(h: &Home, peer: &PeerId, preview: bool) -> Result<Self> {
+    fn open(h: &Home, peer: &PeerId, preview: bool, scope: Option<&Value>) -> Result<Self> {
         let kind = if preview { "preview" } else { "live" };
-        let path = h.dir.join(format!("relay-{kind}-{peer}.json"));
+        let suffix = match scope {
+            Some(scope) => canonical::digest(canonical::json(scope)?),
+            None => peer.to_string(),
+        };
+        let path = h
+            .dir
+            .join(profile_file(&format!("relay-{kind}-{suffix}.json")));
         let guard = path.with_extension("lock");
         for file in [&path, &guard] {
             if let Ok(meta) = file.symlink_metadata()
@@ -675,9 +697,6 @@ impl Progress {
 
 async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     if o.mode == "direct" {
-        eprintln!(
-            "Warning: Direct reads are charged to the relay’s default execution context. Assistant session binding is unverified. Use --mode wake if MCP runs with a separate --session UUID until authenticated endpoint binding ships."
-        );
         if !o.dry_run && o.trust_peer.is_empty() && !o.trust_all_room_peers {
             return Err("direct delivery requires --trust-peer ID or --trust-all-room-peers. Use --mode wake for metadata only".into());
         }
@@ -685,13 +704,31 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             PeerId::new(id)?;
         }
     }
-    let driver = driver(&o)?;
+    let binding = o
+        .session
+        .as_deref()
+        .or_else(|| INSTANCE.get().map(|_| "default"));
+    if o.mode == "direct" && (binding.is_none() || o.allow_unbound_session) {
+        if !o.allow_unbound_session {
+            return Err("Direct requires a verified MCP endpoint with matching --instance or --session UUID. Use --mode wake or explicitly accept --allow-unbound-session".into());
+        }
+        eprintln!(
+            "Warning: unbound Direct reads use the default execution context and may bypass a separate MCP session's restrictions. Prefer --mode wake."
+        );
+    } else if o.mode != "direct" && (o.session.is_some() || o.allow_unbound_session) {
+        return Err("session binding flags apply only to Direct".into());
+    }
     if idle(&o).is_empty() || idle(&o).chars().any(char::is_control) {
         return Err("invalid idle prefix".into());
     }
     let only = o.channel.as_deref().map(|s| h.room(s)).transpose()?;
     let id = h.selected(choice)?;
     let (mut source, period) = if let Some((mut session, _)) = remote::open(h, &id)? {
+        if o.mode == "direct" && !o.allow_unbound_session {
+            return Err(
+                "Remote MCP sessions cannot verify local execution binding. Use --mode wake".into(),
+            );
+        }
         let (epoch, role) = retry(async || Ok(session.profile().await?)).await?;
         if role != EnrollmentRole::Peer {
             return Err("terminal enrollment required".into());
@@ -703,18 +740,50 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     } else {
         if service::running(h) {
             let mut s = transport::Transport::default().local(h.socket(), id.clone());
-            let (_, epoch) = s.local_actor(None).await?;
+            let (_, epoch) = s.local_actor(o.session.clone()).await?;
             (Source::Remote(Box::new(s), epoch, id.peer.clone()), 250)
         } else {
-            (Source::Local(Box::new(h.db()?), id), 250)
+            let mut db = h.db()?;
+            if let Some(session) = &o.session {
+                db.resume_execution(&id.peer, session)?;
+            }
+            (Source::Local(Box::new(db), id.clone()), 250)
         }
     };
-    let progress = Progress::open(h, source.peer(), o.dry_run)?;
+    let mut proof = None;
+    let mut scope = None;
+    if o.mode == "direct" {
+        let status = retry(async || source.get(R::Status { state: None }).await).await?;
+        let installation = status["installation"]
+            .as_str()
+            .ok_or("Hub lacks installation identity. Upgrade or use --mode wake")?;
+        if let Some(session) = binding.filter(|_| !o.allow_unbound_session) {
+            proof = Some(Arc::new(endpoint::Proof::bind(
+                h,
+                &id,
+                session,
+                installation,
+            )?));
+        }
+        scope = Some(direct::scope(
+            h,
+            &id.peer,
+            installation,
+            INSTANCE.get().map(String::as_str),
+        ));
+    }
+    let driver = driver(&o, proof.clone())?;
+    let progress = Progress::open(h, source.peer(), o.dry_run, scope.as_ref())?;
     let mut direct = if o.mode == "direct" {
         if let Source::Remote(session, _, _) = &source {
             session.wire().require_direct()?;
         }
-        Some(direct::Delivery::open(h, source.peer(), &o)?)
+        Some(direct::Delivery::open(
+            h,
+            source.peer(),
+            &o,
+            scope.ok_or("missing Direct scope")?,
+        )?)
     } else {
         None
     };
@@ -739,6 +808,9 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
+        if let Some(p) = &proof {
+            p.check()?;
+        }
         let rows = retry(async || source.batch(only.as_ref(), o.max_hops).await).await?;
         if let Some(anchor) = rows
             .first()
@@ -894,6 +966,9 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 Action::Ring(line) => {
                     let live = driver.as_ref().filter(|_| !o.dry_run);
                     if let Some(d) = &mut direct {
+                        if let Some(p) = &proof {
+                            p.check()?;
+                        }
                         if d.deliver(
                             &mut source,
                             room,
@@ -1090,7 +1165,7 @@ mod tests {
             json: false,
         };
         let me = PeerId::new("T1").unwrap();
-        let p = Progress::open(&h, &me, false).unwrap();
+        let p = Progress::open(&h, &me, false, None).unwrap();
         let mut row = notification(7);
         let room = row.room_id.canonical();
         fs::write(&p.path, json!({room.clone():5}).to_string()).unwrap();

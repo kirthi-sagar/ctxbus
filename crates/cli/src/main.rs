@@ -74,6 +74,14 @@ fn main() -> std::process::ExitCode {
 }
 // Keep command futures off the main thread's limited stack in Windows debug builds.
 async fn run(mut o: Options) -> Result<()> {
+    if let Some(name) = o.instance.take() {
+        if matches!(o.command, Command::Uninstall { .. }) {
+            return Err("uninstall is installation-wide. Omit --instance".into());
+        }
+        INSTANCE
+            .set(name)
+            .map_err(|_| "instance already selected")?;
+    }
     let env_peer = std::env::var_os("CTXBUS_PEER");
     if let Some(peer) = &o.as_peer
         && env_peer
@@ -301,7 +309,7 @@ async fn run(mut o: Options) -> Result<()> {
                 if invite {
                     h.db()?
                         .registered_peer(&root(), &h.key(root(), false)?.public())?;
-                    Some(from_peer.or(onboarding::read(&h.dir.join("current"))?)
+                    Some(from_peer.or(onboarding::read(&h.dir.join(profile_file("current")))?)
                     .ok_or("Select a local topic participant with --from-peer ID for the invite")?)
                 } else {
                     o.as_peer
@@ -686,10 +694,7 @@ async fn run(mut o: Options) -> Result<()> {
             let a = auth(&db)?;
             let peer = PeerId::new(&peer_id)?;
             let id = db.issue_execution(&a, &peer)?;
-            let cmd = format!(
-                "ctxbus --workspace={} --as-peer={} mcp --session {}",
-                h.ws, peer, id
-            );
+            let cmd = format!("{} --session {id}", mcp_command(&h, &peer));
             h.emit(
                 |v| println!("{}", v["mcp_command"].as_str().unwrap_or_default()),
                 json!({"session":id,"peer_id":peer,"mcp_command":cmd}),
@@ -697,8 +702,25 @@ async fn run(mut o: Options) -> Result<()> {
         }
         Command::Mcp { session } => {
             let identity = h.selected(o.as_peer)?;
-            let terminal = Box::pin(channels::terminal(&h, identity, session)).await?;
-            Box::pin(ctxbus_adapters::mcp::Server::new(terminal)?.stdio()).await?;
+            let terminal =
+                Box::pin(channels::terminal(&h, identity.clone(), session.clone())).await?;
+            let binding = if let Some(session) =
+                session.or_else(|| INSTANCE.get().map(|_| "default".to_owned()))
+            {
+                Some((session, Box::pin(terminal.installation()).await?))
+            } else {
+                None
+            };
+            let server = ctxbus_adapters::mcp::Server::new(terminal)?;
+            Box::pin(server.stdio_ready(|| {
+                binding
+                    .map(|(session, installation)| {
+                        relay::endpoint::publish(&h, &identity, &session, &installation)
+                    })
+                    .transpose()
+                    .map_err(|e| ctxbus_adapters::Failure::Service(e.to_string()))
+            }))
+            .await?;
             Ok(())
         }
         Command::Status { state } => service::status(&h, o.as_peer, state, operator),

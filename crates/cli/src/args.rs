@@ -13,6 +13,10 @@ pub struct Options {
     pub json: bool,
     #[arg(long, global = true, default_value = "local")]
     pub workspace: String,
+    /// Isolate current peer, relay state and assistant HOME by name. Omit for personal defaults.
+    /// Use a different enrolled peer per conversation. Named local MCP and Direct must match.
+    #[arg(long, global=true,value_parser=instance_name)]
+    pub instance: Option<String>,
     /// Signing terminal (defaults to CTXBUS_PEER or last registration).
     #[arg(long, global = true)]
     pub as_peer: Option<String>,
@@ -403,6 +407,12 @@ pub enum Thread {
 
 #[derive(Args, Debug)]
 pub struct Relay {
+    /// Match a local MCP child using the same operator-issued execution UUID.
+    #[arg(long, conflicts_with = "allow_unbound_session")]
+    pub session: Option<String>,
+    /// Accept default-context Direct reads without a verified MCP endpoint. Prefer --mode wake.
+    #[arg(long)]
+    pub allow_unbound_session: bool,
     /// Direct pastes authorized prompts. Wake types only a fixed poll reminder.
     #[arg(long,default_value="direct",value_parser=["direct","wake"])]
     pub mode: String,
@@ -604,4 +614,16 @@ pub enum Approvals {
         #[arg(long)]
         reason: Option<String>,
     },
+}
+
+fn instance_name(name: &str) -> Result<String, String> {
+    if !(1..=48).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        || !name.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        return Err("instance must start with a letter or digit and use 1-48 lowercase ASCII letters, digits, _ or -".into());
+    }
+    Ok(name.into())
 }

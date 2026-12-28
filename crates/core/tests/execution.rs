@@ -1696,3 +1696,54 @@ fn cursor_retires_conversations_but_preserves_scheduled_inbox() {
     db.prune(&a, false).unwrap();
     db.fail_execution(&a, task.message_id, true).unwrap();
 }
+
+#[test]
+fn explain_checks_each_parent_room_independently() {
+    let (dir, mut db, root) = fixture();
+    let reader = join(&mut db, &root, "reader", "A:a");
+    let other = RoomId::parse("B:b").unwrap();
+    let b = join(&mut db, &root, "other", "B:b");
+    let mut msg = message();
+    msg.origin_peer_id = b.peer_id.clone();
+    msg.access_tier = AccessTier::Member;
+    msg.from_room = other.clone();
+    msg.to_room = other.clone();
+    let parent = submit(&mut db, &b, &msg).unwrap();
+    let seq = submit(&mut db, &root, &message()).unwrap().seq;
+    // Current send APIs only originate same-room edges. Build a verified
+    // cross-room history fixture without relaxing admission rules.
+    let mut child = db
+        .events_after(&root.peer_id, &room(), 0, 10)
+        .unwrap()
+        .events
+        .pop()
+        .unwrap();
+    child.payload["audit"]["causal"] = serde_json::json!([parent.event_id]);
+    let payload = canonical::json(&child.payload).unwrap();
+    let hash = canonical::event_hash(
+        &child.prev_hash,
+        seq,
+        child.coordinator_epoch,
+        [
+            "local",
+            "local:A:a",
+            "T0",
+            "user_input",
+            &child.idempotency_key,
+            &payload,
+        ],
+    )
+    .unwrap();
+    let sql = raw(&dir);
+    sql.execute_batch("DROP TRIGGER immutable_events").unwrap();
+    sql.execute("UPDATE context_events SET payload_json=?1,causal_parents=json_extract(?1,'$.audit.causal'),event_hash=?2 WHERE seq=?3",rusqlite::params![payload,hash,seq]).unwrap();
+    let check = |db: &mut Store| {
+        db.room_request(&reader, R::Explain { seq }).unwrap()["causal_parents"].clone()
+    };
+    assert_eq!(check(&mut db), serde_json::json!([]));
+    grant(&mut db, &root, &reader, &other);
+    assert_eq!(check(&mut db)[0]["seq"], parent.seq);
+    db.revoke_room_access(&root, &reader.peer_id, &other)
+        .unwrap();
+    assert_eq!(check(&mut db), serde_json::json!([]));
+}

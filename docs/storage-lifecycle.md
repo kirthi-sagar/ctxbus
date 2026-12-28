@@ -81,7 +81,12 @@ All other `cluster_meta` keys are excluded from pruning, including these groups.
   Peer profiles, `current`, connection bindings, retired identities and pending
   mutation IDs belong to enrollment and client recovery. Preserve pending IDs
   until confirmed. Inspect outstanding `*.txn` files before any manual cleanup.
-- The relay owns wake checkpoints and `relay-inject-<peer>.json`. Direct keeps
+- The relay owns wake checkpoints and `relay-inject-<scope-digest>.json`.
+  Direct scopes include hub installation, workspace, peer and instance.
+  Unscoped legacy files stay on disk for operator review. MCP removes its
+  signed endpoint record and launch lock on normal shutdown. A crashed
+  endpoint cannot keep a lock held. Inspect stale files only while stopped.
+  Direct keeps
   room message prefixes and the latest 32 acknowledged records by sequence.
   A room acknowledgement cannot retire a work generation. At 4,096 retained
   entries new attempts stop for inspection. A lower room head also stops

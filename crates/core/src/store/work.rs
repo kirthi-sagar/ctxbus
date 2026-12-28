@@ -581,7 +581,7 @@ impl Store {
         let room = &e.room_id;
         let acl = policy(&tx, &p, room)?;
         let floor = channels::joined(&tx, &p.peer_id, room)?;
-        let eligible = |event: &ContextEvent| {
+        let eligible = |event: &ContextEvent, acl: &acl::AccessPolicy, floor: Seq| {
             event.seq > floor
                 && acl.readable(&event.room_id, event.visibility_tier)
                 && (event.origin_peer_id == p.peer_id
@@ -591,7 +591,7 @@ impl Store {
                         .and_then(Value::as_str)
                         .is_none_or(|id| id == p.peer_id.as_str()))
         };
-        if !eligible(&e) {
+        if !eligible(&e, &acl, floor) {
             return Err(Error::Denied);
         }
         let mut parents = vec![];
@@ -605,7 +605,13 @@ impl Store {
                 .optional()?
             {
                 let parent = load(n)?;
-                if eligible(&parent) {
+                let parent_acl = match policy(&tx, &p, &parent.room_id) {
+                    Ok(access) => access,
+                    Err(Error::Denied) => continue,
+                    Err(e) => return Err(e),
+                };
+                let joined = channels::joined(&tx, &p.peer_id, &parent.room_id)?;
+                if eligible(&parent, &parent_acl, joined) {
                     parents.push(object!({"seq":n,"taint_level":parent.taint_level}));
                 }
             }

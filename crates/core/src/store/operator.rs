@@ -13,9 +13,9 @@ const ACTIVE: &str =
  AND json_extract(a.capabilities_json,'$.read')
  AND i.workspace_id=a.workspace_id AND i.target_room_id=a.room_id AND i.created_seq>a.joined_seq
  AND i.state IN ('queued','running') AND (i.auto_reply_allowed=1 OR i.priority=0)";
-fn counts(db: &Connection, p: &Principal) -> Result<Value> {
-    let (queued,running):(usize,usize)=db.query_row(&format!("SELECT count(*) FILTER(WHERE i.state='queued'),count(*) FILTER(WHERE i.state='running'){ACTIVE}"),
-        params![p.room.workspace().as_str(),p.peer_id.as_str()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+fn counts(db: &Connection, p: &Principal, room: Option<&str>) -> Result<Value> {
+    let (queued,running):(usize,usize)=db.query_row(&format!("SELECT count(*) FILTER(WHERE i.state='queued'),count(*) FILTER(WHERE i.state='running'){ACTIVE} AND (?3 IS NULL OR a.room_id=?3)"),
+        params![p.room.workspace().as_str(),p.peer_id.as_str(),room],|r|Ok((r.get(0)?,r.get(1)?)))?;
     Ok(
         object!({"queued":queued,"running":running,"total":queued+running,"has_more":queued+running>TASK_PAGE,"limit":TASK_PAGE}),
     )
@@ -178,23 +178,35 @@ impl Store {
         }
         drop(rows);
         drop(query);
-        let summary = counts(&tx, &p)?;
+        let summary = counts(&tx, &p, None)?;
         let mut tasks = vec![];
-        let mut q=tx.prepare(&format!("SELECT i.message_id,i.target_room_id,i.target_peer_id,i.origin_peer_id,i.state,i.updated_at_ms,i.created_seq{ACTIVE} ORDER BY i.created_seq LIMIT {TASK_PAGE}"))?;
-        let mut rows = q.query(params![self.workspace.as_str(), p.peer_id.as_str()])?;
-        while let Some(r) = rows.next()? {
-            let room: String = r.get(1)?;
-            let state: String = r.get(4)?;
-            let state = if held(&self.db, &room)? {
-                "held"
-            } else if state == "running" && a.now_ms.saturating_sub(r.get::<_, i64>(5)?) > 120000 {
-                "stuck"
-            } else {
-                &state
-            };
-            tasks.push(object!({"id":r.get::<_,String>(0)?,"room":room,"peer":r.get::<_,Option<String>>(2)?,"from":r.get::<_,String>(3)?,"state":state,"seq":r.get::<_,u64>(6)?}));
+        let mut q=tx.prepare(&format!("SELECT i.message_id,i.target_room_id,i.target_peer_id,i.origin_peer_id,i.state,i.updated_at_ms,i.created_seq{ACTIVE} AND a.room_id=?3 ORDER BY i.created_seq LIMIT {TASK_PAGE}"))?;
+        for notebook in &mut notebooks {
+            let name = notebook["id"].as_str().ok_or(Error::Schema)?;
+            let totals = counts(&tx, &p, Some(name))?;
+            let mut room_tasks = vec![];
+            let mut rows = q.query(params![self.workspace.as_str(), p.peer_id.as_str(), name])?;
+            while let Some(r) = rows.next()? {
+                let room: String = r.get(1)?;
+                let state: String = r.get(4)?;
+                let state = if held(&self.db, &room)? {
+                    "held"
+                } else if state == "running"
+                    && a.now_ms.saturating_sub(r.get::<_, i64>(5)?) > 120000
+                {
+                    "stuck"
+                } else {
+                    &state
+                };
+                room_tasks.push(object!({"id":r.get::<_,String>(0)?,"room":room,"peer":r.get::<_,Option<String>>(2)?,"from":r.get::<_,String>(3)?,"state":state,"seq":r.get::<_,u64>(6)?}));
+            }
+            tasks.extend(room_tasks.iter().cloned());
+            notebook["tasks"] = Value::Array(room_tasks);
+            notebook["task_summary"] = totals;
         }
-        drop(rows);
+        // Preserve the original chronological workspace page for TUI clients.
+        tasks.sort_by_key(|row| row["seq"].as_u64());
+        tasks.truncate(TASK_PAGE);
         drop(q);
         let mut busy = BTreeMap::new();
         {
@@ -310,7 +322,7 @@ impl Store {
             let (count, first) = work::orphans(&tx, a, None)?;
             v["orphan_work_count"] = object!(count);
             v["first_orphan_work_seq"] = object!(first);
-            v["task_summary"] = counts(&tx, &p)?;
+            v["task_summary"] = counts(&tx, &p, None)?;
             v["seq"] = object!(counter(&tx, "head_seq")?);
             v["mode"] = object!(meta(&tx, "node_role")?);
             v["archive_seq"] = object!(counter(&tx, "archive_anchor_seq")?);

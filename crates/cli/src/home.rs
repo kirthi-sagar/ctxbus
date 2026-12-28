@@ -7,6 +7,22 @@ pub struct Home {
     pub dir: PathBuf,
     pub ws: WorkspaceId,
 }
+// One CLI invocation serves one profile. Database, daemon, enrollment and
+// workspace activity locks must remain shared across all profiles.
+pub static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+pub fn profile_file(name: &str) -> String {
+    INSTANCE
+        .get()
+        .map_or_else(|| name.to_owned(), |id| format!("instance-{id}--{name}"))
+}
+
+pub fn mcp_command(h: &Home, peer: &PeerId) -> String {
+    let instance = INSTANCE
+        .get()
+        .map(|name| format!(" --instance={name}"))
+        .unwrap_or_default();
+    format!("ctxbus --workspace={} --as-peer={peer}{instance} mcp", h.ws)
+}
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -202,7 +218,7 @@ impl Home {
         let explicit = choice.or_else(|| std::env::var("CTXBUS_PEER").ok());
         let name=match explicit {
             Some(s)=>s,
-            None=>onboarding::read(&self.dir.join("current"))?
+            None=>onboarding::read(&self.dir.join(profile_file("current")))?
                 .filter(|s|s.trim()!="T0")
                 .ok_or("No selected terminal. Run ctxbus setup or ctxbus connect <cli>, select --as-peer ID, or explicitly select T0 for operator access.")?,
         };
@@ -384,7 +400,10 @@ impl Home {
             acl::Capabilities::FULL,
         )?;
         if select {
-            private_write(&self.dir.join("current"), id.as_str().as_bytes())?;
+            private_write(
+                &self.dir.join(profile_file("current")),
+                id.as_str().as_bytes(),
+            )?;
         }
         let mut info = db.own_display(&id)?;
         info["peer_id"] = json!(id);

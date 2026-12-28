@@ -348,14 +348,18 @@ If `ctxbus_poll` reports `gap_through_seq`, earlier chat is archived. Read `ctxb
 
 Large events and facts have explicit `oversized` markers. Continue paging to inspect siblings. Reconcile skipped content before acknowledging progress. Watch follows continuation cursors, and the transport stream reports a snapshot with separate `snapshot_seq` and archive-floor `seq`. A changed metadata collection can require restarting its read.
 
+### Isolated assistant profiles
+
+Omit `--instance` to keep the personal profile. For separate worktrees, run `ctxbus --instance review-1 connect codex` and use the same instance name for subsequent commands. This writes a separate current peer, connection journal and assistant configuration under a dedicated profile. Launch the assistant with HOME set to `$HOME/.ctxbus-instances/profile-review-1` and unset CODEX_HOME and XDG_CONFIG_HOME. Keep CTXBUS_HOME pointing at the original bus directory. Use distinct names and enrolled peers per conversation. A local named profile can run Direct with the same `--instance review-1` on MCP and relay, using that peer’s default execution context. Workspace locks, credentials and database remain shared at the OS account boundary.
+
 ### Experimental tmux relay
 
-In v0.7.0, `ctxbus relay` defaults to direct bracketed paste. Use `--mode wake` for wake hints only. Live injection requires tmux on Linux or macOS. Preview with an Auto identity on any OS. Windows supports preview only.
+In v0.7.0, `ctxbus relay` defaults to direct bracketed paste. Use `--mode wake` for wake hints only. Live injection requires tmux on Linux or macOS. For a new local conversation, issue `ctxbus --operator session create T1` and use the returned MCP command in the assistant configuration. Set SESSION to that UUID. Match any `--instance` on both commands. Direct verifies the initialized MCP process, including for preview. Live delivery requires it to be a direct child of the foreground assistant. Use `--mode wake` for remote peers or wrappers. Only accept `--allow-unbound-session` if default-context reads are safe. Legacy journals without installation metadata require inspecting the pane and history before explicitly starting fresh with `--clear-pending-paste`. Windows supports preview only.
 
 ```sh
-ctxbus --as-peer T1 relay --trust-peer T2 --dry-run
-ctxbus --as-peer T1 relay --trust-peer T2 --channel general --profile codex --pane %3 --dry-run
-ctxbus --as-peer T1 relay --trust-peer T2 --channel general --profile codex --pane %3
+ctxbus --as-peer T1 relay --session "$SESSION" --trust-peer T2 --dry-run
+ctxbus --as-peer T1 relay --session "$SESSION" --trust-peer T2 --channel general --profile codex --pane %3 --dry-run
+ctxbus --as-peer T1 relay --session "$SESSION" --trust-peer T2 --channel general --profile codex --pane %3
 ```
 
 Replace `%3` with the exact tmux pane ID. Without a pane, preview assumes an idle prompt. Direct mode reads message bodies (including in preview), records content taint and pastes trusted prompts into the selected CLI. Preview sends no keys. Allow only specific IDs with --trust-peer T2,T3. Using --trust-all-room-peers includes future members. Trust allows arbitrary prompts, including requests to use tools. Use a dedicated CLI with bracketed paste enabled. Slash commands require explicit --allow-slash plan or another exact command. Oversized messages use a private workspace spool. Inspect the pane and delivery history before --clear-pending-paste. Use --mode wake for metadata-only polling and a fixed poll reminder. The relay checks the tmux pane PID, live status and foreground command at attach, on each tick and before typing or pressing Enter. On Linux and macOS it also checks the foreground process group leader and its start time when available. Loss of a recorded start time stops the relay. If detection fails at attach, the relay warns and uses the pane and command checks. A mismatch stops the relay. Inspect the pane before reattaching. These checks cannot distinguish every same-name process replacement or eliminate the timing gap before a keystroke. A Node-hosted CLI requires an explicit matching profile. Verify the application yourself. Use a dedicated pane, supervise it and stop the relay with Ctrl-C before switching applications. Inspect any unsent text after an interruption.
