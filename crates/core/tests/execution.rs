@@ -1747,3 +1747,30 @@ fn explain_checks_each_parent_room_independently() {
         .unwrap();
     assert_eq!(check(&mut db), serde_json::json!([]));
 }
+
+#[test]
+fn checkpoint_detects_operational_changes_without_new_events() {
+    let (dir, mut db, a) = fixture();
+    join(&mut db, &a, "B", "A:a");
+    db.room_request_verified(&a, intent("external_approval", "direct"), |_, _, _| true)
+        .unwrap();
+    let sql = raw(&dir);
+    sql.execute("INSERT INTO staged_patches SELECT seq,workspace_id,room_id,1,'repo','base','patch','digest',1,'staged',NULL,NULL,1 FROM work_items",[]).unwrap();
+    let mut previous = db.checkpoint().unwrap();
+    for change in [
+        "UPDATE peers SET revoked_at_ms=5 WHERE peer_id='B'",
+        "INSERT OR REPLACE INTO cluster_meta VALUES('hold:*','1',1)",
+        "UPDATE approval_decisions SET state='approved'",
+        "UPDATE staged_patches SET state='applied'",
+        "UPDATE room_acl SET policy_version=policy_version+1 WHERE peer_id='B'",
+    ] {
+        assert_eq!(sql.execute(change, []).unwrap(), 1);
+        let current = db.checkpoint().unwrap();
+        assert_eq!(previous["head_hash"], current["head_hash"]);
+        assert_ne!(
+            previous["operational_sha256"], current["operational_sha256"],
+            "{change}"
+        );
+        previous = current;
+    }
+}

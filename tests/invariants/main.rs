@@ -2,6 +2,8 @@
     clippy::duplicate_mod,
     reason = "Independent integration targets each declare their own private common fixture module"
 )]
+// This harness re-exports crate integration tests. Raw totals across harnesses
+// include repeats and do not count unique scenarios.
 // Compile the owning crates' scenarios directly so the integration and unit gates cannot drift.
 #[path = "../../crates/adapters/tests/context.rs"]
 mod adapters;

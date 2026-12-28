@@ -1,5 +1,7 @@
 # Release measurements
 
+**Historical throughput only.** QUIC and HTTPS sends/s below predate the per-peer limiter (burst 60, refill 30 requests/s). Re-measure on an idle host before v1.0.0.
+
 Host: instabox-gfg, Debian x86_64, 4 AMD EPYC vCPUs, 8 GiB RAM. Optimized Rust 1.99.0 builds, bundled SQLite on /data. The Rust benchmark profiles run in separate processes with two Tokio worker threads. These are sample observations under VM scheduling, not service guarantees.
 
 | Profile | Result | Measurement boundary |

@@ -75,18 +75,41 @@ fn select(sums: &str, target: &str, requested: Option<&str>) -> Result<Release> 
 }
 
 // Never silently downgrade a source build or guess the order of custom tags.
+fn version(s: &str) -> Option<[u64; 3]> {
+    let mut numbers = s.strip_prefix('v')?.split('.');
+    let parts = [
+        numbers.next()?.parse().ok()?,
+        numbers.next()?.parse().ok()?,
+        numbers.next()?.parse().ok()?,
+    ];
+    numbers.next().is_none().then_some(parts)
+}
+
+// Manifest v1 has no schema field. Use known release boundaries for explicit
+// rollbacks and refuse to guess compatibility with databases newer than us.
+fn schema_guard(path: &Path, to: Option<&str>, check: bool) -> Result<Option<&'static str>> {
+    if check {
+        return Ok(None);
+    }
+    let rollback = to.is_some_and(|tag| version(tag) < version(CURRENT));
+    if path.try_exists()? {
+        let local = Store::file_version(path)?;
+        let supported = match to.and_then(version) {
+            Some([0, 8..=9, _]) => 7,
+            Some([0, 7, _]) => 6,
+            _ if rollback => 0,
+            _ => Store::SCHEMA_VERSION,
+        };
+        if local > supported {
+            return Err(format!("cannot confirm compatibility with workspace schema {local}. Restore a compatible backup before rollback or use a matching installer").into());
+        }
+    }
+    Ok(rollback.then_some("Warning: explicit binary rollback does not roll back workspace data. Check backups and schema compatibility for all workspaces."))
+}
+
 fn available(current: &str, release: &str, pinned: bool) -> Result<bool> {
     if release == current || pinned {
         return Ok(release != current);
-    }
-    fn version(s: &str) -> Option<[u64; 3]> {
-        let mut numbers = s.strip_prefix('v')?.split('.');
-        let parts = [
-            numbers.next()?.parse().ok()?,
-            numbers.next()?.parse().ok()?,
-            numbers.next()?.parse().ok()?,
-        ];
-        numbers.next().is_none().then_some(parts)
     }
     match (version(current), version(release)) {
         (Some(a), Some(b)) => Ok(b > a),
@@ -404,6 +427,9 @@ pub async fn run(
         releases::TRUSTED_RELEASE_KEYS
     };
     let signed = (require_signed || !keys.is_empty()).then_some(keys);
+    if let Some(warning) = schema_guard(&h.path(), to, check)? {
+        eprintln!("{warning}");
+    }
     let result = apply(&dest, target, check, to, signed, releases::download).await?;
     report(h, check, result);
     Ok(())
@@ -538,6 +564,32 @@ mod tests {
     const LINUX: &str = "x86_64-unknown-linux-gnu";
 
     #[test]
+    fn schema_guard_is_read_only_and_warns_on_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/bus.db");
+        assert!(
+            schema_guard(&path, Some("v0.8.4"), false)
+                .unwrap()
+                .unwrap()
+                .contains("rollback")
+        );
+        assert!(!path.parent().unwrap().exists());
+        let path = dir.path().join("bus.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version=7").unwrap();
+        assert!(schema_guard(&path, Some("v0.7.0"), false).is_err());
+        assert!(schema_guard(&path, Some("v0.7.0"), true).is_ok());
+        assert!(
+            schema_guard(&path, Some("v0.8.4"), false)
+                .unwrap()
+                .is_some()
+        );
+        db.execute_batch("PRAGMA user_version=8").unwrap();
+        assert!(schema_guard(&path, None, false).is_err());
+        assert_eq!(Store::file_version(&path).unwrap(), 8);
+    }
+
+    #[test]
     fn interrupted_swap_preserves_backup_and_sweep_is_selective() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -622,6 +674,11 @@ mod tests {
             "key_id":id,"created_at_utc":"2026-01-02T03:04:05Z",
             "assets":[{"name":name,"size_bytes":3,"sha256":canonical::digest("abc")}]})
         .to_string();
+        for format in [0, 2] {
+            let mut bad: Value = serde_json::from_str(&manifest).unwrap();
+            bad["format_version"] = json!(format);
+            assert!(releases::manifest_index(bad.to_string().as_bytes()).is_err());
+        }
         let sig = releases::sign_manifest(&seed, manifest.as_bytes()).unwrap();
         for check in [true, false] {
             let result = apply(

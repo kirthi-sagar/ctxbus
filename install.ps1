@@ -31,6 +31,36 @@ try {
         throw "SHA-256 mismatch for $name.zip"
     }
 
+    $openssl = Get-Command openssl -ErrorAction SilentlyContinue
+    if ($openssl -and ((& openssl version) -cmatch '^OpenSSL [3-9]\.')) {
+        function Unhex([string]$hex) {
+            for ($i = 0; $i -lt $hex.Length; $i += 2) {
+                [Convert]::ToByte($hex.Substring($i, 2), 16)
+            }
+        }
+        $key = '6f788a95f9e44558c7f98ac12b6c36a3982e8d75717393b2d2a90e1cab4ef63a'
+        [IO.File]::WriteAllBytes("$tmp/key.der", [byte[]](Unhex "302a300506032b6570032100$key"))
+        Invoke-WebRequest -UseBasicParsing "$base/download/$version/RELEASE_MANIFEST.json" -OutFile "$tmp/json"
+        Invoke-WebRequest -UseBasicParsing "$base/download/$version/RELEASE_MANIFEST.sig" -OutFile "$tmp/sig"
+        $sig = [IO.File]::ReadAllText("$tmp/sig")
+        if ($sig -cnotmatch '\A[0-9a-f]{128}\z') { throw 'Invalid signature encoding' }
+        [IO.File]::WriteAllBytes("$tmp/signature", [byte[]](Unhex $sig))
+        $prefix = [Text.Encoding]::ASCII.GetBytes("ctxbus-release-manifest-v1`n")
+        $json = [IO.File]::ReadAllBytes("$tmp/json")
+        [IO.File]::WriteAllBytes("$tmp/message", [byte[]]($prefix + $json))
+        & openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$tmp/key.der" -in "$tmp/message" -sigfile "$tmp/signature" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Invalid release signature' }
+        $doc = [Text.Encoding]::UTF8.GetString($json) | ConvertFrom-Json
+        $asset = @($doc.assets | Where-Object { $_.name -ceq "$name.zip" })
+        if ($doc.format_version -ne 1 -or $doc.key_id -cne 'cc251d9424529763' -or
+            $doc.tag -cne $version -or $asset.Count -ne 1 -or
+            $asset[0].sha256 -ne $groups[1].Value -or $asset[0].size_bytes -ne (Get-Item -LiteralPath $archive).Length) {
+            throw 'Signed manifest does not match release or archive'
+        }
+    } else {
+        Write-Warning 'No OpenSSL 3+. SHA256SUMS only, release signature unverified.'
+    }
+
     $bin = Join-Path $env:LOCALAPPDATA 'ctxbus\bin'
     [IO.Directory]::CreateDirectory($bin) | Out-Null
     $dest = Join-Path $bin 'ctxbus.exe'

@@ -18,7 +18,7 @@ Windows x64, using PowerShell
 $f = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).ps1"; try { Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/kirthi-sagar/ctxbus/main/install.ps1 -OutFile $f -ErrorAction Stop; & $f } finally { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue }
 ```
 
-The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
+With OpenSSL 3+, installers also require the [signed release manifest](docs/release-signing.md). Minimal hosts warn and fall back to checksums alone. The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
 
 To pin a release, run `export CTXBUS_VERSION=v0.9.0` or `$env:CTXBUS_VERSION = 'v0.9.0'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
@@ -378,7 +378,7 @@ For a disposable isolation, conflict resolution and failover walkthrough, run `c
 
 The integrity model is authenticated admission and hash-chained history. For signed envelopes, ctxbus verifies Ed25519 signatures at admission. It does not archive a signature for each event. Without an external anchor, the chain provides weaker evidence than an externally anchored signed log.
 
-The CLI and adapters use local SQLite, local IPC or QUIC with HTTPS fallback. Core stores the event log, shared facts and private delivery state in SQLite WAL. The coordinator handles leases, scheduling and embedded replication. The console displays operator state over SSE and submits authenticated POST actions. See the [security model](docs/security.md) and [43-case test matrix](docs/edge-cases.md).
+The CLI and adapters use local SQLite, local IPC or QUIC with HTTPS fallback. Core stores the event log, shared facts and private delivery state in SQLite WAL. The coordinator handles leases, scheduling and embedded replication. The console displays operator state over SSE and submits authenticated POST actions. See the [security model](docs/security.md) and [43-case test matrix](docs/edge-cases.md). The invariants harness reruns crate integration tests, so raw totals count some scenarios twice.
 
 The [release profiles](docs/benchmarks.md) measured 316.14 completions/s for a 500-message single-sender burst and 1.129 ms median fact commit time on a 4-vCPU VM.
 
@@ -403,7 +403,7 @@ For v0.4.0, the workspace passed **263 tests** on instabox-gfg (4 AMD EPYC vCPUs
 
 Use `ctxbus start --lan 192.168.1.10:8788` with an address on the server. Create a short-lived secret with `ctxbus --operator token create --role peer --ttl 10m` and pass it privately to `ctxbus join 192.168.1.10:8788 --token-stdin --room shared:general`. The joined profile uses the pinned server. Operator commands require a local workspace. A non-loopback dashboard bind requires TLS 1.3, a cluster-issued client certificate, the server name `ctxbus.internal` and the operator session. Remote dashboard access requires provisioning the browser with the cluster root and a valid client identity.
 
-Standby and voter enrollment records the requested role. M3 replication still runs within one process, uses sparse database images and has no cross-host Raft RPC. Enrollment does not start replication. The embedded voters cannot keep the service running through loss of the host or process. Run `ctxbus demo` to exercise local isolation, CAS and actual embedded three-voter failover on disposable data. Dashboard telemetry reflects the attached writer. A standalone server reports no standby or witness.
+Embedded replication and HA are experimental. Prioritize single-hub backup and restore drills that measure acceptable data loss (RPO) and recovery time (RTO) before planning multi-host failover. Standby and voter enrollment records the requested role. M3 replication still runs within one process, uses sparse database images and has no cross-host Raft RPC. Enrollment does not start replication. The embedded voters cannot keep the service running through loss of the host or process. Run `ctxbus demo` to exercise local isolation, CAS and actual embedded three-voter failover on disposable data. Dashboard telemetry reflects the attached writer. A standalone server reports no standby or witness.
 
 Only after externally fencing the old primary, use `ctxbus --operator promote --standby-db PATH --fenced-epoch N` with a separate synchronized store and matching local operator key. It verifies the chain and advances that file's epoch. It leaves service cutover and re-pairing to the operator. Run `ctxbus status` for the daemon RSS when running or the invoking process RSS otherwise. Doctor checks both network lanes when the daemon is active and reports null lanes while offline.
 
@@ -436,7 +436,7 @@ Restore replaces database state, including permissions, pending work and the coo
 
 ## Release archives
 
-The [release workflow](.github/workflows/release.yml) packages the native runner architecture on Linux, macOS and Windows. A v-prefixed version tag or a manual dispatch with an existing version tag triggers the build. Download the matching archive and SHA256SUMS from the same GitHub release. Compare the digest before extracting. On Linux use `sha256sum ARCHIVE`, on macOS use `shasum -a 256 ARCHIVE`, and on Windows use `Get-FileHash ARCHIVE -Algorithm SHA256`.
+The [release workflow](.github/workflows/release.yml) creates a draft for [offline signing](docs/release-signing.md) and packages the native runner architecture on Linux, macOS and Windows. A v-prefixed version tag or a manual dispatch with an existing version tag triggers the build. Download the matching archive and SHA256SUMS from the same GitHub release. Compare the digest before extracting. On Linux use `sha256sum ARCHIVE`, on macOS use `shasum -a 256 ARCHIVE`, and on Windows use `Get-FileHash ARCHIVE -Algorithm SHA256`.
 
 ## Build and verify
 

@@ -2,6 +2,12 @@
 
 Assume a hostile LAN, malformed messages, stale writers, copied credentials and hostile text in agent output. Trust the host account that owns CTXBUS_HOME, the operator, the enrolled cluster root and the application doing the final permission check. A process running as the same user can access local secrets. Use separate OS accounts and private data directories for separate trust domains.
 
+## Availability and Windows host boundaries
+
+Embedded replication and HA are experimental. Prioritize single-hub backup and restore over multi-host failover. Measure the recovery point objective (RPO) against the last verified off-host backup and rehearse the recovery time objective (RTO) including separate identity restoration.
+
+The workspace denies unsafe Rust by default. Windows-specific exceptions in `crates/transport/src/local.rs` are scoped to `pipe` (owner and SYSTEM named-pipe security descriptor, pipe creation and descriptor cleanup), `exclude_launcher_stdio` (clear handle inheritance with SetHandleInformation), and `private_file` (owner-only security descriptor, exclusive CreateFileW, descriptor cleanup and handle ownership transfer).
+
 ## Enrollment and sessions
 
 A content read attaches restrictions to the peer and execution ID in SQLite. Reopening the store, reconnecting or relaunching with the same ID retains them. The default context remains persistent. Only a trusted local operator should issue a peer-bound UUID with `ctxbus --operator session create PEER` for a new local MCP process with empty context. Resume with the same `mcp --session UUID` argument. Never transfer prior messages, scratchpads or memory to a fresh execution. No MCP tool or remote request can mint or reset this ID. Local filesystem and operator access are trusted. Use a new enrolled peer for a separate joined assistant.

@@ -2570,9 +2570,32 @@ fn checkpoint_detects_rollback_fork_and_epoch_regression() {
     );
     let bad = h.root().join("bad.json");
     let mut copy: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(first["operational_state_covered"], true);
+    assert_eq!(copy["checkpoint"]["format_version"], 2);
+    copy["checkpoint"]["operational_sha256"] = json!("0".repeat(64));
+    fs::write(&bad, copy.to_string()).unwrap();
+    assert!(
+        !h.raw(&[
+            "checkpoint",
+            "verify",
+            bad.to_str().unwrap(),
+            "--pubkey",
+            key
+        ])
+        .status
+        .success()
+    );
+    copy = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     copy["checkpoint"]["exported_at_ms"] = json!(1);
     fs::write(&bad, copy.to_string()).unwrap();
     assert!(!live(bad.to_str().unwrap()));
+    let db = rusqlite::Connection::open(h.root().join("local/bus.db")).unwrap();
+    db.execute("INSERT INTO cluster_meta VALUES('hold:test','1',1)", [])
+        .unwrap();
+    assert!(!live(path));
+    db.execute("DELETE FROM cluster_meta WHERE meta_key='hold:test'", [])
+        .unwrap();
+    drop(db);
     send("next");
     assert!(live(path));
     let epoch = |n: &str| {

@@ -13,16 +13,18 @@ This creates `release.key` (64 lowercase hex characters, owner-only on Unix) and
 
 ## Sign a reviewed build
 
-1. On the connected release host, download the published archives into a fresh directory. Run from the intended GitHub repository.
+1. On the connected release host, authenticate with draft access and download the draft archives into a fresh directory. Run from the intended GitHub repository.
 
 ```sh
-gh release download v0.8.0 --pattern '*.tar.gz' --pattern '*.zip' --dir dist
+gh release download v0.9.1 --pattern '*.tar.gz' --pattern '*.zip' --dir dist
+gh release download v0.9.1 --pattern SHA256SUMS
+(cd dist && sha256sum -c ../SHA256SUMS)
 ```
 
-2. Transfer the archives to the offline signer. Independently confirm the complete platform inventory, build provenance, tag and source commit. Set `COMMIT` to the verified 40-character lowercase commit SHA and `KEY_ID` to the 16-character lowercase hex ID from `release.pub`. The builder accepts only regular `.tar.gz` and `.zip` files in a nonempty flat directory. Keep checksums and manifest files outside it. Use ASCII letters, digits, dot, underscore and hyphen without double dots. Symlinks and subdirectories are refused. Check the offline clock before building.
+2. Transfer the archives and SHA256SUMS to the offline signer. Repeat the checksum check there. Independently confirm the complete platform inventory, build provenance, tag and source commit. Set `COMMIT` to the verified 40-character lowercase commit SHA and `KEY_ID` to the 16-character lowercase hex ID from `release.pub`. The builder accepts only regular `.tar.gz` and `.zip` files in a nonempty flat directory. Keep checksums and manifest files outside it. Use ASCII letters, digits, dot, underscore and hyphen without double dots. Symlinks and subdirectories are refused. Check the offline clock before building.
 
 ```sh
-ctxbus release manifest --tag v0.8.0 --commit "$COMMIT" --key-id "$KEY_ID" --dir dist --out RELEASE_MANIFEST.json
+ctxbus release manifest --tag v0.9.1 --commit "$COMMIT" --key-id "$KEY_ID" --dir dist --out RELEASE_MANIFEST.json
 cat RELEASE_MANIFEST.json
 # Review the sorted names, SHA-256 hashes, lengths, commit, tag and UTC timestamp before signing.
 ctxbus release sign --key release.key --manifest RELEASE_MANIFEST.json --out RELEASE_MANIFEST.sig
@@ -30,21 +32,27 @@ ctxbus release sign --key release.key --manifest RELEASE_MANIFEST.json --out REL
 
 The builder hashes the archives. The signer validates the manifest and key ID without rereading the archives. Neither command overwrites existing output.
 
-3. Transfer only the manifest and signature back to the connected host. Confirm that the published archives still match the signed inventory, then attach both files.
+3. Transfer only the manifest and signature back to the connected host. Confirm that the draft archives still match the signed inventory, then attach both files. Verify the uploaded files before making the draft public. Recovery uploads also require a draft.
 
 ```sh
-gh release upload v0.8.0 RELEASE_MANIFEST.json RELEASE_MANIFEST.sig
+gh release upload v0.9.1 RELEASE_MANIFEST.json RELEASE_MANIFEST.sig
+gh release download v0.9.1 --pattern 'RELEASE_MANIFEST.*' --dir check
+cmp RELEASE_MANIFEST.json check/RELEASE_MANIFEST.json
+cmp RELEASE_MANIFEST.sig check/RELEASE_MANIFEST.sig
+gh release edit v0.9.1 --draft=false
 ```
 
 The signed bytes are ASCII `ctxbus-release-manifest-v1`, one LF, then ctxbus canonical JSON of the manifest. The detached signature is exactly 128 lowercase hex characters without a trailing newline. Publish the JSON and signature beside the archives and SHA256SUMS. Publication is a separate manual step. Never upload the private seed.
 
 ## Enrollment and rotation
 
-The built-in `TRUSTED_RELEASE_KEYS` in `crates/transport/src/signing.rs` starts empty. Enroll reviewed `(key_id, public_key_hex)` pairs there and ship the trust update through an independently authenticated channel. Until enrollment, default updates use unsigned SHA256SUMS. The shell and PowerShell installers still use checksums.
+The updater and bootstrap scripts pin offline key `cc251d9424529763`. Update both installer pins during rotation. Authenticate the installer itself independently. Both scripts check SHA256SUMS and use OpenSSL 3+ on PATH to verify the exact canonical builder output, tag, asset name, digest and byte size. Missing or invalid signed assets and verification failures then stop installation. Without a supported OpenSSL CLI (including LibreSSL-only hosts), both scripts warn and accept checksums alone. This fallback cannot authenticate a compromised release. Install OpenSSL 3 first if signatures are required.
+
+The updater accepts manifest format 1. It checks the selected workspace before installation. Explicit `--to` rollbacks warn and require a compatible local schema. Older unknown targets are refused for versioned databases. Check other workspaces separately and restore compatible backups before downgrading. `--check` does not require local data.
 
 ```sh
-ctxbus update --check --to v0.8.0 --release-pubkey "$VERIFIED_PUBLIC_KEY"
-ctxbus update --to v0.8.0 --release-pubkey "$VERIFIED_PUBLIC_KEY"
+ctxbus update --check --to v0.9.1 --release-pubkey "$VERIFIED_PUBLIC_KEY"
+ctxbus update --to v0.9.1 --release-pubkey "$VERIFIED_PUBLIC_KEY"
 ```
 
 An explicit pin replaces the built-in set for that invocation. Signed checks download and verify the archive. With any built-in key, a pin, or `--require-signed`, missing or invalid signed assets stop the update. Without a trusted key, `--require-signed` cannot succeed. Pin an exact tag when freshness matters. A valid older signature can be replayed.
@@ -61,4 +69,6 @@ ctxbus checkpoint verify history.json --pubkey "$VERIFIED_T0_PUBLIC_KEY" --again
 
 Export prints the workspace T0 public key in hex. Authenticate and pin it separately while the host is trusted. Keep the newest checkpoint outside the workspace on independent storage. A local attacker who can replace both a checkpoint and its trusted public key can defeat this check.
 
-T0 signs ASCII `ctxbus-checkpoint-v1`, one LF, and canonical JSON of the checkpoint. Verification without `--against-live` checks the document alone. The live check also verifies the chain, workspace, epoch, head and historical hashes, including archived segments. It can take time on large histories. A mismatch warrants investigation before resuming automation. A checkpoint cannot recover lost data or detect changes strictly after its recorded head. Keep separate database and identity backups.
+New format 2 checkpoints include a digest of peer authorization and revocation, room memberships and policy, work and intent state, decisions, patches, HOLD, epoch and archive boundaries. Live verification requires exact equality even after legitimate operational changes. Investigate differences and export a fresh baseline after authorized changes. Legacy v1 signatures remain valid for history only. See `operational_state_covered` in verification output.
+
+T0 signs ASCII `ctxbus-checkpoint-v2` (legacy `ctxbus-checkpoint-v1`), one LF, and canonical JSON of the checkpoint. Verification without `--against-live` checks the document alone. The live check also verifies the chain, workspace, epoch, head and historical hashes, including archived segments. It can take time on large histories. A mismatch warrants investigation before resuming automation. A checkpoint cannot recover lost data or detect changes strictly after its recorded head. Keep separate database and identity backups.

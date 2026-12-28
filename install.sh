@@ -4,6 +4,39 @@ set -eu
 fail() { printf 'ctxbus: %s\n' "$*" >&2; exit 1; }
 download() { curl -qfsSL --proto '=https' --proto-redir '=https' -o "$2" "$1"; }
 
+# Decode lowercase hex without relying on xxd or a scripting runtime.
+unhex() {
+    LC_ALL=C awk 'BEGIN { digits="0123456789abcdef" }
+        { for(i=1;i<=length;i+=2)
+            printf "%c", 16*(index(digits,substr($0,i,1))-1)+index(digits,substr($0,i+1,1))-1 }'
+}
+
+verify_release() {
+    if ! command -v openssl >/dev/null 2>&1; then
+        echo "WARNING: no OpenSSL. SHA256SUMS only, release signature unverified." >&2
+        return
+    fi
+    capability=$(openssl version) || fail "Cannot determine OpenSSL version"
+    case "$capability" in
+        OpenSSL\ [3-9].*) ;;
+        *) echo "WARNING: no OpenSSL 3+. SHA256SUMS only, release signature unverified." >&2; return ;;
+    esac
+    key=6f788a95f9e44558c7f98ac12b6c36a3982e8d75717393b2d2a90e1cab4ef63a
+    printf '%s\n' "302a300506032b6570032100$key" | unhex > "$tmp/key.der"
+    download "$base/download/$version/RELEASE_MANIFEST.json" "$tmp/json"
+    download "$base/download/$version/RELEASE_MANIFEST.sig" "$tmp/sig"
+    [ "$(wc -c < "$tmp/sig")" -eq 128 ] && LC_ALL=C grep -Eq '^[0-9a-f]{128}$' "$tmp/sig" || fail "Invalid signature encoding"
+    unhex < "$tmp/sig" > "$tmp/signature"
+    # The offline builder emits canonical JSON without a trailing newline.
+    { printf 'ctxbus-release-manifest-v1\n'; cat "$tmp/json"; } > "$tmp/message"
+    openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$tmp/key.der" \
+        -in "$tmp/message" -sigfile "$tmp/signature" >/dev/null || fail "Invalid release signature"
+    size=$(wc -c < "$tmp/archive" | tr -d '[:space:]')
+    grep -Fq "\"format_version\":1,\"key_id\":\"cc251d9424529763\",\"tag\":\"$version\"}" "$tmp/json" &&
+    grep -Fq "{\"name\":\"$file\",\"sha256\":\"$expected\",\"size_bytes\":$size}" "$tmp/json" ||
+        fail "Signed manifest does not match release or archive"
+}
+
 check_version() {
     output=$("$1" --version) || return 1
     [ "${output%"$cr"}" = "ctxbus ${version#v}" ]
@@ -51,6 +84,8 @@ main() {
         digest=$(shasum -a 256 < "$tmp/archive")
     fi
     [ "${digest%% *}" = "$expected" ] || fail "SHA-256 mismatch for $file"
+
+    verify_release
 
     bin=${HOME:?}/.local/bin
     mkdir -p "$bin"

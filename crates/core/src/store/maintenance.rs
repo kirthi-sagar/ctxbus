@@ -125,6 +125,67 @@ impl Store {
             hash: meta(&self.db, "archive_anchor_hash")?,
         })
     }
+    // Hash ordered, table-tagged canonical records inside the checkpoint read transaction.
+    // Exclude volatile peer telemetry and never serialize individual records into the export.
+    fn operational_digest(&self) -> Result<String> {
+        let mut hash = Sha256::new();
+        hash.update(b"ctxbus-operational-state-v1\n");
+        for (table, columns, order) in [
+            (
+                "peers",
+                "peer_id,workspace_id,room_id,delivery_mode,public_key_ed25519,access_tier,revoked_at_ms",
+                "peer_id",
+            ),
+            (
+                "rooms",
+                "workspace_id,room_id,channel_kind,dm_pair_key",
+                "workspace_id,room_id",
+            ),
+            (
+                "room_acl",
+                "workspace_id,room_id,peer_id,access_tier,capabilities_json,policy_version,revoked_at_ms,joined_seq",
+                "workspace_id,room_id,peer_id",
+            ),
+            (
+                "work_items",
+                "seq,workspace_id,room_id,origin,recipient,visibility,state,owner,generation,token_hash,until_ms,epoch",
+                "seq",
+            ),
+            (
+                "execution_intents",
+                "seq,workspace_id,room_id,client_op_id,request_hash,origin,delivery_mode,effect_class,allow_slash,attempt_state,process_state,created_at_ms,updated_at_ms",
+                "seq",
+            ),
+            (
+                "approval_decisions",
+                "seq,workspace_id,room_id,payload_digest,state,approver,reason,decided_at_ms,created_at_ms",
+                "seq",
+            ),
+            (
+                "staged_patches",
+                "seq,workspace_id,room_id,generation,repo_path,base_commit_sha,patch_path,patch_sha256,patch_bytes,state,reviewer,decided_at_ms,created_at_ms",
+                "seq",
+            ),
+            ("cluster_meta", "meta_key,meta_value", "meta_key"),
+        ] {
+            let filter = if table == "cluster_meta" {
+                "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','archive_anchor_seq','archive_anchor_hash','active_node_id','node_role')"
+            } else {
+                ""
+            };
+            let mut stmt = self.db.prepare(&format!(
+                "SELECT json_array({columns}) FROM {table} {filter} ORDER BY {order}"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let record: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+                hash.update(canonical::json(&(table, record))?);
+                hash.update(b"\n");
+            }
+        }
+        Ok(canonical::hex(&hash.finalize()))
+    }
+
     pub fn checkpoint(&self) -> Result<Value> {
         let _read = self.db.unchecked_transaction()?;
         let head = self.walk_snapshot(|_| Ok(()))?;
@@ -137,7 +198,7 @@ impl Store {
         )
         .map_err(|_| Error::Overflow)?;
         Ok(
-            object!({"format_version":1,"workspace_id":self.workspace,"schema_version":Self::SCHEMA_VERSION,
+            object!({"format_version":2,"operational_sha256":self.operational_digest()?,"workspace_id":self.workspace,"schema_version":Self::SCHEMA_VERSION,
           "coordinator_epoch":self.epoch()?,"head_seq":head.seq,"head_hash":head.hash,
           "archive_anchor_seq":anchor.seq,"archive_anchor_hash":anchor.hash,"exported_at_ms":exported_at_ms}),
         )

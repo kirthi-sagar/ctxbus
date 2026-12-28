@@ -25,18 +25,18 @@ Tool errors use a bounded message without internal diagnostics.
 |---|---|
 | ctxbus_channels | channels array with channel, kind, label, member_count and unread_count |
 | ctxbus_dm_open | channel for the caller and peer_id |
-| ctxbus_group_create | new channel for the caller and members, named by label |
+| ctxbus_group_create | committed, channel for the caller and members |
 | ctxbus_submit | seq, message_id, correlation_id, client_op_id, delivery_mode, effect_class, attempt_state, display_block |
 | ctxbus_work | work object with the requested listing or lease action result |
 | ctxbus_journal | entries array of authorized delivery phases |
-| ctxbus_send | message_id, correlation_id, event_id, seq, duplicate |
-| ctxbus_publish | Fact record including room_id, fact_key, version and conflict_set |
+| ctxbus_send | message_id, correlation_id, event_id, seq, duplicate, state (accepted), display_block |
+| ctxbus_publish | Compact receipt with committed, superseded, room_id, fact_key, version, seq and updated_by_seq |
 | ctxbus_poll | through_seq, confidence, entries |
 | ctxbus_peers | peers array with required id, room and state and optional cli_name, terminal_app, device_name, label and room_label |
 | ctxbus_snapshot, ctxbus_conflicts | room_id, seq, facts |
 | ctxbus_changelog | changes |
 | ctxbus_subscribe | subscribed |
-| ctxbus_resolve | fact |
+| ctxbus_resolve | fact containing the compact mutation receipt (or protected legacy result) |
 | ctxbus_ack | acknowledged |
 
 Treat all calls as scoped to the enrolled bus. Tool hints do not authorize

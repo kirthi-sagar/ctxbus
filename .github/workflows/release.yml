@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       replace_assets:
-        description: Recovery only. Replace assets for an existing release.
+        description: Recovery only. Replace assets for an existing draft.
         type: boolean
         default: false
 permissions:
@@ -120,7 +120,8 @@ jobs:
               echo "Release already exists. Use manual recovery only after reviewing existing assets." >&2
               exit 1
             fi
+            test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true || { echo "Recovery requires a draft" >&2; exit 1; }
             gh release upload "$TAG" *.tar.gz *.zip SHA256SUMS --clobber
           else
-            gh release create "$TAG" --verify-tag --title "ctxbus $TAG" --generate-notes *.tar.gz *.zip SHA256SUMS
+            gh release create "$TAG" --draft --verify-tag --title "ctxbus $TAG" --generate-notes *.tar.gz *.zip SHA256SUMS
           fi

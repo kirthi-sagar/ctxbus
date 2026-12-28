@@ -28,6 +28,8 @@ subtle = "2.6"
 tempfile = "3"
 
 [workspace.lints.rust]
+# Windows exceptions in crates/transport/src/local.rs: pipe (owner/SYSTEM ACL),
+# exclude_launcher_stdio (non-inheritable handles), private_file (owner-only CreateFileW).
 unsafe_code = "deny"
 
 [profile.dev]

@@ -7,7 +7,8 @@ pub(super) fn managed_skill(text: &str) -> bool {
     normalized == SKILL.replace("\r\n", "\n")
         || matches!(
             canonical::digest(normalized).as_str(),
-            "fdf77f4734f3105aab3eda5de8d0429b780acf89f9103458bfeef46bf3c73ac1"
+            "222e30f30f521ec2b2cca9a281b79cdf570934ae4eab3481380af7d252852cc4"
+                | "fdf77f4734f3105aab3eda5de8d0429b780acf89f9103458bfeef46bf3c73ac1"
                 | "170476e9dcdf38a2d99d87a96d13be978517266326a37d9d7962daca21684a64"
                 | "135d219090b0059f70507587d0bc148a10059dac940c539b3c41fd9d68903b2d"
                 | "06c496271271efa04f9805551ab4484e2feace5bd09652f994452d42ffd0332a"
@@ -740,6 +741,7 @@ fn managed_skill_accepts_stock_lf_and_crlf_only() {
         include_str!("../tests/fixtures/skill-0.8.2.md"),
         include_str!("../tests/fixtures/skill-0.8.3.md"),
         include_str!("../tests/fixtures/skill-0.8.4.md"),
+        include_str!("../tests/fixtures/skill-0.9.0.md"),
         SKILL,
     ] {
         let stock = stock.replace("\r\n", "\n");

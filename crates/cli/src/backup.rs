@@ -534,7 +534,12 @@ pub fn release(h: &Home, cmd: args::Release) -> Result<()> {
 }
 
 fn checkpoint_bytes(cp: &Value) -> Result<Vec<u8>> {
-    Ok(format!("ctxbus-checkpoint-v1\n{}", canonical::json(cp)?).into_bytes())
+    Ok(format!(
+        "ctxbus-checkpoint-v{}\n{}",
+        cp["format_version"],
+        canonical::json(cp)?
+    )
+    .into_bytes())
 }
 
 fn validate_checkpoint(doc: &Value, key: &[u8; 32]) -> Result<()> {
@@ -543,8 +548,11 @@ fn validate_checkpoint(doc: &Value, key: &[u8; 32]) -> Result<()> {
     let head = integer("head_seq")?;
     let anchor = integer("archive_anchor_seq")?;
     if doc.as_object().is_none_or(|o| o.len() != 3)
-        || cp.as_object().is_none_or(|o| o.len() != 9)
-        || cp["format_version"] != 1
+        || !matches!(
+            (integer("format_version")?, cp.as_object().map(|o| o.len())),
+            (1, Some(9)) | (2, Some(10))
+        )
+        || (cp["format_version"] == 2 && !digest(&cp["operational_sha256"]))
         || cp["schema_version"] != Store::SCHEMA_VERSION
         || integer("coordinator_epoch")? == 0
         || integer("exported_at_ms")? == 0
@@ -588,7 +596,7 @@ pub fn checkpoint(h: &Home, cmd: args::Checkpoint) -> Result<()> {
                 ))
             };
             publish(&path, canonical::json(&doc)?.as_bytes())?;
-            json!({"path":path,"public_key":releases::hex(&id.public()),"key_id":doc["key_id"],"head_seq":cp["head_seq"]})
+            json!({"operational_state_covered":true,"path":path,"public_key":releases::hex(&id.public()),"key_id":doc["key_id"],"head_seq":cp["head_seq"]})
         }
         args::Checkpoint::Verify {
             path,
@@ -612,6 +620,11 @@ pub fn checkpoint(h: &Home, cmd: args::Checkpoint) -> Result<()> {
                     },
                 )?;
                 let live = db.checkpoint()?;
+                if cp["format_version"] == 2
+                    && live["operational_sha256"] != cp["operational_sha256"]
+                {
+                    return Err("checkpoint operational state changed: investigate legitimate changes or tampering".into());
+                }
                 let seq = cp["head_seq"].as_u64().ok_or("missing sequence")?;
                 if live["workspace_id"] != cp["workspace_id"]
                     || live["coordinator_epoch"].as_u64() < cp["coordinator_epoch"].as_u64()
@@ -625,8 +638,19 @@ pub fn checkpoint(h: &Home, cmd: args::Checkpoint) -> Result<()> {
                     return Err("checkpoint mismatch: workspace, epoch regression, rollback or history fork".into());
                 }
             }
-            json!({"verified":true,"against_live":against_live,"head_seq":cp["head_seq"],"workspace_id":cp["workspace_id"]})
+            json!({"operational_state_covered":cp["format_version"]==2,"verified":true,"against_live":against_live,"head_seq":cp["head_seq"],"workspace_id":cp["workspace_id"]})
         }
     };
     h.emit(output::attestation, summary)
+}
+
+#[test]
+fn legacy_checkpoint_is_history_only() {
+    let id = transport::Identity::generate(PeerId::new("T0").unwrap()).unwrap();
+    let cp = json!({"format_version":1,"workspace_id":"local","schema_version":Store::SCHEMA_VERSION,
+        "coordinator_epoch":1,"head_seq":0,"head_hash":canonical::GENESIS,"archive_anchor_seq":0,
+        "archive_anchor_hash":canonical::GENESIS,"exported_at_ms":1});
+    let bytes = format!("ctxbus-checkpoint-v1\n{}", canonical::json(&cp).unwrap());
+    let doc = json!({"checkpoint":cp,"key_id":key_id(&id.public()),"signature":id.sign(bytes.as_bytes())});
+    validate_checkpoint(&doc, &id.public()).unwrap();
 }
