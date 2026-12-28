@@ -1765,6 +1765,16 @@ mod supervised {
             repo.to_str().unwrap(),
         ];
         let list = || h.ok(&["--operator", "patch", "list"]);
+        // A pre-existing worktree blocks staging after claim but before spawn.
+        let seq = submit(&h, "staged-patch")["seq"].as_u64().unwrap();
+        let blocked = h.root().join(format!("local/worktrees/{seq}-1"));
+        ctxbus_transport::local::private_dir(blocked.parent().unwrap()).unwrap();
+        fs::create_dir(&blocked).unwrap();
+        assert_eq!(h.ok(&runner)["state"], "failed");
+        let sql = rusqlite::Connection::open(h.root().join("local/bus.db")).unwrap();
+        assert!(sql.prepare("SELECT 1 FROM execution_intents WHERE seq=?1 AND process_state='none' AND attempt_state='failed'").unwrap().exists([seq]).unwrap());
+        drop(sql);
+        fs::remove_dir(blocked).unwrap();
         submit(&h, "staged-patch");
         program(&h, "cat >/dev/null; echo password=example123 >tracked");
         let refusal = h.raw(&runner);

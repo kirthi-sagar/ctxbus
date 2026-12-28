@@ -167,14 +167,14 @@ impl Store {
                 params![p.room.workspace().as_str(), seq],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            session.record(
-                tx,
-                &p.peer_id,
-                &RoomId::parse(&room)?,
-                seq,
-                seq,
-                tier.try_into()?,
-            )
+            let room = RoomId::parse(&room)?;
+            let tier = tier.try_into()?;
+            if !policy(tx, p, &room)?.readable(&room, tier)
+                || seq <= channels::joined(tx, &p.peer_id, &room)?
+            {
+                return Err(Error::Denied);
+            }
+            session.record(tx, &p.peer_id, &room, seq, seq, tier)
         })
     }
 
@@ -187,7 +187,7 @@ impl Store {
     ) -> Result<Value> {
         let session = self.session;
         const PENDING:&str="SELECT d.room_id,d.payload_digest,w.visibility FROM approval_decisions d JOIN work_items w USING(seq)
-                WHERE d.workspace_id=?1 AND seq=?2 AND d.state='pending' AND w.state='accepted'";
+                WHERE d.workspace_id=?1 AND seq=?2 AND d.state='pending' AND (w.state='accepted' OR (?3 AND w.state='cancellation_requested'))";
         const FAIL_WORK: &str = "UPDATE work_items SET state='failed' WHERE seq=?1";
         const CANCEL_INTENT: &str =
             "UPDATE execution_intents SET attempt_state='cancelled',updated_at_ms=?2 WHERE seq=?1";
@@ -195,9 +195,11 @@ impl Store {
         self.write(a, |tx, p| {
             operator(p)?;
             let (room, expected, tier): (String, String, u8) = tx
-                .query_row(PENDING, params![p.room.workspace().as_str(), seq], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
+                .query_row(
+                    PENDING,
+                    params![p.room.workspace().as_str(), seq, digest.is_none()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
                 .optional()?
                 .ok_or(Error::Conflict)?;
             let note = reason(note);

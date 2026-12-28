@@ -542,3 +542,16 @@ async fn failed_middle_reservation_preserves_active_barriers() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn normalized_path_aliases_do_not_wait_on_self() {
+    let (_d, id, s, _, peers) = setup();
+    let mut job = signed(&id, None);
+    job.affected_paths = vec!["src/lib.rs".into(), "./src/lib.rs".into()];
+    id.sign_envelope(&mut job).unwrap();
+    let ticket = s.submit(job, 0, &peers, fast).await.unwrap();
+    timeout(Duration::from_secs(5), ticket.wait())
+        .await
+        .unwrap()
+        .unwrap();
+}

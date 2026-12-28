@@ -145,11 +145,13 @@ impl Scheduler {
         let peer = q.balance.select(&e.to_room, &tied).ok_or(Fault::NoPeer)?;
         let sender = e.origin_peer_id.clone();
         let route = (sender.clone(), e.to_room.clone());
-        let paths = e
+        let mut paths = e
             .affected_paths
             .iter()
             .map(|p| normalized_path(p))
             .collect::<ctxbus_core::Result<Vec<_>>>()?;
+        paths.sort_unstable();
+        paths.dedup();
         let cancel_only = matches!(e.relation, Some(MessageRelation::Cancel { .. }));
         let manual = matches!(e.event_kind, EventKind::Ack | EventKind::Reply)
             || e.delivery_mode == DeliveryMode::Manual
@@ -276,7 +278,10 @@ impl Scheduler {
                     // Wait on the nearest predecessor to avoid waking the whole queue.
                     let predecessor = |v: &Vec<MessageId>| {
                         let pos = v.iter().rposition(|n| *n == id)?;
-                        pos.checked_sub(1).map(|i| v[i])
+                        pos.checked_sub(1).map(|i| {
+                            debug_assert_ne!(v[i], id);
+                            v[i]
+                        })
                     };
                     q.workers
                         .get(&peer)

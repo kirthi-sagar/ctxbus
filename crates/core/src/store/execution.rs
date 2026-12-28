@@ -395,8 +395,8 @@ impl Runner<'_> {
         if !matches!(
             (self.attempt, self.process),
             ("running", "starting" | "alive")
-                | ("failed", "stopped" | "exited")
-                | ("effect_uncertain", "lost" | "stopped" | "exited")
+                | ("failed", "none" | "lost" | "stopped" | "exited")
+                | ("effect_uncertain", "none" | "lost" | "stopped" | "exited")
                 | ("completed", "exited")
         ) || (self.attempt == "completed" && reply.is_none())
         {
@@ -471,7 +471,10 @@ impl Store {
             }
             let mut stmt = tx.prepare(
                 "SELECT j.id,j.room_id,j.seq,j.peer_id,j.mode,j.phase,j.detail,j.taint_level,
-                        j.created_at_ms,i.attempt_state,i.process_state,coalesce(w.visibility,e.visibility_tier,0)
+                        j.created_at_ms,i.attempt_state,i.process_state,coalesce(w.visibility,e.visibility_tier,0),
+                        EXISTS(SELECT 1 FROM room_acl a WHERE a.workspace_id=j.workspace_id AND a.room_id=j.room_id
+                            AND a.peer_id=?5 AND a.revoked_at_ms IS NULL AND json_extract(a.capabilities_json,'$.read')
+                            AND a.joined_seq<j.seq AND a.access_tier<=coalesce(w.visibility,e.visibility_tier,0))
                  FROM delivery_journal j LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
                  LEFT JOIN work_items w USING(workspace_id,room_id,seq)
                  LEFT JOIN context_events e USING(workspace_id,room_id,seq)
@@ -480,16 +483,17 @@ impl Store {
             )?;
             let mut rows = stmt.query(params![
                 p.room.workspace().as_str(), room.map(RoomId::canonical), seq,
-                before_id.unwrap_or(i64::MAX as u64)
+                before_id.unwrap_or(i64::MAX as u64),p.peer_id.as_str()
             ])?;
             let mut used = 0;
             let mut out = vec![];
             while let Some(r) = rows.next()? {
                 let name: String = r.get(1)?;
                 let n: Option<Seq> = r.get(2)?;
-                let detail: String = r.get(6)?;
+                let metadata_only = !r.get::<_,bool>(12)?;
+                let detail: String = if metadata_only {String::new()} else {r.get(6)?};
                 let row=object!({
-                    "id":r.get::<_,u64>(0)?, "room_id":name, "seq":n,
+                    "metadata_only":metadata_only,"id":r.get::<_,u64>(0)?, "room_id":name, "seq":n,
                     "peer_id":r.get::<_,String>(3)?, "mode":r.get::<_,String>(4)?,
                     "phase":r.get::<_,String>(5)?, "detail":detail,
                     "taint_level":r.get::<_,Option<String>>(7)?, "created_at_ms":r.get::<_,i64>(8)?,

@@ -276,6 +276,23 @@ mod tests {
         encode(&Request { body, signature }).unwrap()
     }
 
+    #[test]
+    fn runner_finish_preserves_legacy_wire_and_checks_terminal_state() {
+        let mut wire = serde_json::json!({"RunnerFinish":{"seq":1,"token":"test","generation":1,"success":false,"envelope":message()}});
+        let bytes = encode(&wire).unwrap();
+        let request: store::RoomRequest = decode(&bytes).unwrap();
+        assert_eq!(encode(&request).unwrap(), bytes);
+        for state in [
+            "none", "exited", "lost", "stopped", "starting", "alive", "invalid",
+        ] {
+            wire["RunnerFinish"]["process_state"] = serde_json::json!(state);
+            assert_eq!(
+                decode::<store::RoomRequest>(&encode(&wire).unwrap()).is_ok(),
+                matches!(state, "none" | "exited" | "lost" | "stopped")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn authenticated_local_execution_is_scoped_per_request() {
         let (dir, mut db, root) = fixture();

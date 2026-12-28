@@ -278,7 +278,7 @@ async fn execute(
     lease.state("running", "starting").await?;
     record["state"] = json!("starting");
     save(path, &record)?;
-    let mut process = "lost";
+    let mut process = "none";
     let stage = o
         .repo
         .as_deref()
@@ -300,7 +300,7 @@ async fn execute(
             // Checkout can take longer than a lease. Never start under a stale generation.
             #[cfg(unix)]
             if stage.is_some() && !lease.renew().await {
-                lease.state("effect_uncertain", "stopped").await?;
+                lease.state("effect_uncertain", "none").await?;
                 return Err("Lease lost during checkout; no worker started".into());
             }
             let result = supervise(
@@ -368,6 +368,7 @@ async fn execute(
                 token: lease.token.clone(),
                 generation: lease.generation,
                 success,
+                process_state: Some(process.into()),
                 envelope: Box::new(envelope),
             },
         )
@@ -378,7 +379,7 @@ async fn execute(
         ),
         Err(err) => {
             eprintln!("ALERT seq={seq} finish uncertain. Inspect activity before retry.");
-            let _ = lease.state("effect_uncertain", "exited").await;
+            let _ = lease.state("effect_uncertain", process).await;
             Err(err.into())
         }
     }
@@ -510,6 +511,7 @@ async fn supervise(
             return Ok((false, "runner could not start".into(), 0));
         }
     };
+    *process = "lost";
     let child = &mut group.0;
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());

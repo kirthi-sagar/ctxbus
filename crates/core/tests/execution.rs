@@ -1194,3 +1194,205 @@ fn runner_detail_cannot_widen_a_restricted_read() {
     ));
     db.room_request(&a, state("")).unwrap();
 }
+
+#[test]
+fn runner_completion_and_uncertainty_are_enforced_by_store() {
+    let (_dir, mut db, mut a) = fixture();
+    let mut b = join(&mut db, &a, "B", "A:a");
+    let seq = db
+        .room_request_verified(&a, intent("staged_patch", "runner"), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let work = |action, token| R::Work {
+        action,
+        seq: Some(seq),
+        token,
+    };
+    let claim = db.room_request(&b, work(WorkAction::Claim, None)).unwrap();
+    let token = claim["lease_token"].as_str().unwrap();
+    assert!(matches!(
+        db.room_request(&b, work(WorkAction::Complete, Some(token.into()))),
+        Err(Error::Conflict)
+    ));
+    let list = || R::Work {
+        action: WorkAction::List,
+        seq: None,
+        token: None,
+    };
+    let item = &db.room_request(&b, list()).unwrap()["items"][0];
+    assert_eq!(item["state"], "claimed");
+    assert_eq!(item["attempt_state"], "claimed");
+    db.room_request(&b, work(WorkAction::Renew, Some(token.into())))
+        .unwrap();
+    db.room_request(
+        &b,
+        R::RunnerState {
+            seq,
+            token: token.into(),
+            generation: 1,
+            attempt_state: "effect_uncertain".into(),
+            process_state: "lost".into(),
+            detail: String::new(),
+        },
+    )
+    .unwrap();
+    assert!(db.reconcile_work(&a, seq).is_err());
+    b.now_ms += 61000;
+    a.now_ms = b.now_ms;
+    let item = &db.room_request(&b, list()).unwrap()["items"][0];
+    assert_eq!(item["state"], "expired");
+    assert_eq!(item["claimable"], false);
+    assert_eq!(
+        db.room_request(&b, R::Status { state: None }).unwrap()["claimable_work_count"],
+        0
+    );
+    let n = db
+        .room_request(
+            &b,
+            R::Notifications {
+                only: Some(room()),
+                after: None,
+                max_hops: 6,
+            },
+        )
+        .unwrap();
+    assert!(n[0]["claimable_work_seq"].is_null());
+    for op in [
+        work(WorkAction::Claim, None),
+        R::ClaimOp {
+            seq,
+            claim_op_id: "again".into(),
+            token_hash: canonical::digest("next"),
+        },
+    ] {
+        assert!(matches!(db.room_request(&b, op), Err(Error::Conflict)));
+    }
+    assert_eq!(
+        db.reconcile_work(&a, seq).unwrap()["external_stop_confirmed"],
+        false
+    );
+    assert_eq!(
+        db.room_request(&b, list()).unwrap()["items"][0]["state"],
+        "failed"
+    );
+}
+
+#[test]
+fn private_runner_activity_is_metadata_only_for_nonmember_operator() {
+    let (dir, mut db, root) = fixture();
+    let a = join(&mut db, &root, "A", "A:a");
+    let b = join(&mut db, &root, "B", "A:a");
+    let dm = db.ensure_dm(&a, &b.peer_id).unwrap();
+    let scope = |request| R::InChannel {
+        channel: Some(dm.clone()),
+        request: Box::new(request),
+    };
+    let mut req = intent("staged_patch", "runner");
+    if let R::Submit { envelope, .. } = &mut req {
+        envelope.origin_peer_id = a.peer_id.clone();
+        envelope.to_room = dm.clone();
+        envelope.access_tier = AccessTier::Member;
+    }
+    let seq = db
+        .room_request_verified(&a, scope(req), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    db.room_request(
+        &b,
+        scope(R::ClaimOp {
+            seq,
+            claim_op_id: "claim".into(),
+            token_hash: canonical::digest("secret"),
+        }),
+    )
+    .unwrap();
+    db.room_request(
+        &b,
+        scope(R::StagePatch {
+            seq,
+            token: "secret".into(),
+            generation: 1,
+            repo_path: "/repo".into(),
+            base_commit_sha: "a".repeat(40),
+            patch_path: "/patch".into(),
+            patch_sha256: canonical::digest("diff"),
+            patch_bytes: 4,
+        }),
+    )
+    .unwrap();
+    let rows = db.operator_activity(&root, None, Some(seq), None).unwrap();
+    assert_eq!(rows[0]["phase"], "submitted");
+    assert_eq!(rows[0]["peer_id"], "A");
+    assert_eq!(rows[0]["room_id"], dm.canonical());
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["metadata_only"], true);
+        assert_eq!(row["detail"], "");
+    }
+    assert!(matches!(
+        db.record_patch_read(&root, seq),
+        Err(Error::Denied)
+    ));
+    let sql = raw(&dir);
+    assert!(
+        !sql.prepare("SELECT 1 FROM room_acl WHERE room_id=?1 AND peer_id='T0'")
+            .unwrap()
+            .exists([dm.canonical()])
+            .unwrap()
+    );
+    assert!(
+        !sql.prepare("SELECT 1 FROM session_taint WHERE peer_id='T0'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
+fn cancelled_approvals_can_be_denied_or_reconciled() {
+    for reconcile in [false, true] {
+        let (dir, mut db, mut a) = fixture();
+        let seq = db
+            .room_request_verified(&a, intent("external_approval", "work"), |_, _, _| true)
+            .unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        let rows = db.reviews(&a, false, Some(seq)).unwrap();
+        let digest = rows[0]["payload_digest"].as_str().unwrap();
+        db.room_request(
+            &a,
+            R::Work {
+                action: WorkAction::Cancel,
+                seq: Some(seq),
+                token: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            db.decide_approval(&a, seq, Some(digest), ""),
+            Err(Error::Conflict)
+        ));
+        if reconcile {
+            a.now_ms += 61000;
+            db.reconcile_work(&a, seq).unwrap();
+        } else {
+            db.decide_approval(&a, seq, None, "withdrawn").unwrap();
+        }
+        let sql = raw(&dir);
+        let reason = if reconcile {
+            "cancelled before operator decision"
+        } else {
+            "withdrawn"
+        };
+        assert!(sql.prepare("SELECT 1 FROM approval_decisions d JOIN delivery_journal j USING(seq)
+            WHERE seq=?1 AND d.state='denied' AND d.approver='T0' AND d.decided_at_ms=?2 AND d.reason=?3
+            AND j.phase='denied' AND j.detail=d.reason AND j.peer_id=d.approver").unwrap().exists(rusqlite::params![seq,a.now_ms,reason]).unwrap());
+        assert!(
+            !sql.prepare("SELECT 1 FROM approval_decisions WHERE state='pending'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+}

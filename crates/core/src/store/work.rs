@@ -180,6 +180,7 @@ fn transition(
             item["claimable"] = object!(
                 !held
                     && w.cleared
+                    && w.intent[2].as_deref() != Some("effect_uncertain")
                     && matches!(w.state(a), "accepted" | "expired")
                     && w.recipient.as_deref().is_none_or(|target| target == id)
             );
@@ -192,6 +193,10 @@ fn transition(
         return Ok(object!({"items":rows,"held":held,"next_after_seq":next}));
     }
     let mut w = items.pop().ok_or(Error::Denied)?;
+    let uncertain = w.intent[2].as_deref() == Some("effect_uncertain");
+    if action == Claim && uncertain {
+        return Err(Error::Conflict);
+    }
     if action == Claim && !w.cleared {
         return Err(Error::Denied);
     }
@@ -265,18 +270,11 @@ fn transition(
             {
                 return Err(Error::Denied);
             }
-            if w.intent[0].as_deref() == Some("runner") && action != Fail {
-                if w.intent[2].as_deref() == Some("effect_uncertain") {
-                    return Err(Error::Conflict);
-                }
-                if action == Complete {
-                    if w.state == "cancellation_requested" {
-                        return Err(Error::Conflict);
-                    }
-                    if operator::held(tx, &name)? {
-                        return Err(Error::Held);
-                    }
-                }
+            // RunnerFinish verifies the causal reply and any required staged artifact.
+            if w.intent[0].as_deref() == Some("runner")
+                && (action == Complete || (action == Renew && uncertain))
+            {
+                return Err(Error::Conflict);
             }
             if action == Renew {
                 if w.state == "cancellation_requested" {
@@ -340,7 +338,8 @@ impl Store {
             ).optional()?.ok_or(Error::Conflict)?;
             let changed = tx.execute(
                 "UPDATE work_items SET state='failed',token_hash=NULL,until_ms=NULL
-                 WHERE workspace_id=?1 AND seq=?2 AND (state='cancellation_requested' OR ?5)
+                 WHERE workspace_id=?1 AND seq=?2 AND (state='cancellation_requested' OR ?5 OR EXISTS(
+                    SELECT 1 FROM execution_intents WHERE seq=?2 AND attempt_state='effect_uncertain'))
                  AND (owner IS NULL OR epoch IS NOT ?3 OR until_ms IS NULL OR until_ms<=?4)",
                 params![
                     p.room.workspace().as_str(),
@@ -353,6 +352,15 @@ impl Store {
                 return Err(Error::Conflict);
             }
             tx.execute("UPDATE execution_intents SET attempt_state='failed',updated_at_ms=?1 WHERE seq=?2", params![a.now_ms,seq])?;
+            let reason = "cancelled before operator decision";
+            let denied: Option<String> = tx.query_row(
+                "UPDATE approval_decisions SET state='denied',approver=?1,reason=?2,decided_at_ms=?3
+                 WHERE seq=?4 AND workspace_id=?5 AND state='pending' RETURNING room_id",
+                params![p.peer_id.as_str(),reason,a.now_ms,seq,p.room.workspace().as_str()],
+                |r|r.get(0)).optional()?;
+            if let Some(room) = denied {
+                approvals::journal(tx,a,&room,seq,"denied",reason)?;
+            }
             let record = object!({
                 "seq":seq,"actor":p.peer_id,"epoch":a.coordinator_epoch,
                 "prior_state":prior,"timestamp_ms":a.now_ms,"state":"failed","external_stop_confirmed":false,
@@ -481,7 +489,7 @@ pub(super) fn claimable_count(
         AND (w.recipient IS NULL OR w.recipient=r.peer_id)
         AND w.visibility>=max(r.access_tier,?3) AND w.seq>r.joined_seq
         AND json_extract(r.capabilities_json,'$.read') AND json_extract(r.capabilities_json,'$.send')
-        AND NOT EXISTS(SELECT 1 FROM execution_intents i LEFT JOIN approval_decisions d USING(seq) WHERE i.seq=w.seq AND i.effect_class='external_approval' AND d.state IS NOT 'approved')
+        AND NOT EXISTS(SELECT 1 FROM execution_intents i LEFT JOIN approval_decisions d USING(seq) WHERE i.seq=w.seq AND (i.attempt_state='effect_uncertain' OR (i.effect_class='external_approval' AND d.state IS NOT 'approved')))
         AND (w.state='accepted' OR (w.state IN ('claimed','running') AND (w.epoch IS NOT ?4 OR coalesce(w.until_ms,0)<=?5)))
         AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||w.room_id) AND meta_value='1')",
         params![p.peer_id.as_str(),room.map(RoomId::canonical),p.tier as u8,a.coordinator_epoch,a.now_ms],|r|r.get(0))?)

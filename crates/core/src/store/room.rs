@@ -1,6 +1,18 @@
 use super::*;
 use crate::conflict::Resolution;
 
+// An omitted field must stay absent when transport re-encodes a signed legacy request.
+fn terminal_state<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let state = String::deserialize(d)?;
+    if matches!(state.as_str(), "none" | "exited" | "lost" | "stopped") {
+        Ok(Some(state))
+    } else {
+        Err(serde::de::Error::custom("invalid runner process state"))
+    }
+}
+
 /// Peer operations cannot supply an authority, a clock, or an operator scope.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +68,12 @@ pub enum RoomRequest {
         token: String,
         generation: u64,
         success: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "terminal_state"
+        )]
+        process_state: Option<String>,
         envelope: Box<Envelope>,
     },
     RecordPhase {
@@ -362,17 +380,24 @@ impl Store {
                 token,
                 generation,
                 success,
+                process_state,
                 envelope,
             } => {
                 if envelope.to_room != *room {
                     return Err(Error::Denied);
+                }
+                let process_state = process_state.as_deref().unwrap_or("exited");
+                if !matches!(process_state, "none" | "exited" | "lost" | "stopped")
+                    || (success && process_state != "exited")
+                {
+                    return Err(Error::Invalid("runner process state"));
                 }
                 let runner = execution::Runner {
                     seq,
                     token: &token,
                     generation,
                     attempt: if success { "completed" } else { "failed" },
-                    process: "exited",
+                    process: process_state,
                     detail: "",
                 };
                 let result = self.admit(a, &envelope, verify, None, None, Some(runner))?;
