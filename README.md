@@ -20,7 +20,7 @@ $f = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).ps1"; try { Invo
 
 The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
 
-To pin a release, run `export CTXBUS_VERSION=v0.8.2` or `$env:CTXBUS_VERSION = 'v0.8.2'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
+To pin a release, run `export CTXBUS_VERSION=v0.8.3` or `$env:CTXBUS_VERSION = 'v0.8.3'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
 Linux releases target x86_64 GNU/Linux. The build runner and linked libraries determine the minimum glibc for each archive. For a downloaded, verified binary, run `readelf --version-info ./ctxbus` and check the highest numeric `GLIBC_*` requirement against `ldd --version` on your host. The installer checks `--version` before and after replacement. Build from source if your runtime is too old.
 
@@ -37,7 +37,7 @@ Uninstall and update coordinate through a lock beside the executable. If removal
 ```sh
 ctxbus update --check       # Check the latest release without installing
 ctxbus update               # Install a newer release
-ctxbus update --to v0.8.2   # Select an exact tag, including a rollback
+ctxbus update --to v0.8.3   # Select an exact tag, including a rollback
 ctxbus --json update --check
 ```
 
@@ -182,9 +182,9 @@ ctxbus watch --once
 ctxbus send --to shared:general --intent review "Please review the changes"
 ```
 
-v0.8.2 stores each reply’s final visibility and taint, including inherited external provenance. `ctxbus doctor` checks history for visibility mismatches without rewriting it. Same-room visibility checks now cover journal details and decision notes. Operators outside a DM see only activity metadata.
+v0.8.3 requires contiguous progress for page-receipt acknowledgements. Direct delivers prompts in ascending sequence order within each room and deduplicates by purpose and lease generation. Until Direct can verify session binding, it warns at startup to use `--mode wake` when MCP runs under a separate session UUID.
 
-Only `RunnerFinish` can complete runner jobs. The hub quarantines uncertain effects, resolves pending approvals during cancellation reconciliation, and records runner process states more accurately. The scheduler deduplicates equivalent paths. The Skill clarifies acknowledgements and staged-patch routing.
+The runner retires pending claims after confirmed lost races and quarantines oversized prompts locally so later work can proceed. Local IPC persists mutation IDs across retries, bounds connect, write and read times, and opens Windows named pipes with the Tokio reactor active. `WireInfo` advertises the full execution and delivery capabilities, including `direct_queue`.
 
 `ctxbus update` continues to verify release signatures by default using the enrolled offline Ed25519 key.
 

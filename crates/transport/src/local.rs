@@ -192,7 +192,9 @@ async fn connect(path: &Path) -> Result<tokio::net::UnixStream> {
 async fn connect(path: &Path) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     validate_pipe(path)?;
     let path = path.to_owned();
+    let handle = tokio::runtime::Handle::current();
     Ok(tokio::task::spawn_blocking(move || {
+        let _guard = handle.enter();
         tokio::net::windows::named_pipe::ClientOptions::new().open(path)
     })
     .await
