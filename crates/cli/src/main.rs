@@ -37,6 +37,21 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> std::process::ExitCode {
+    // Windows defaults to a 1 MiB stack, too small for debug clap and async poll frames.
+    match std::thread::Builder::new()
+        .name("ctxbus-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(cli_main)
+    {
+        Ok(thread) => thread.join().unwrap_or(std::process::ExitCode::FAILURE),
+        Err(e) => {
+            eprintln!("ctxbus: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn cli_main() -> std::process::ExitCode {
     let options = Options::parse();
     // The demo deliberately disconnects a voter during its failover exercise.
     let level = if matches!(options.command, Command::Demo) {
