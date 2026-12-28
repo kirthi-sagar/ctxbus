@@ -20,7 +20,7 @@ $f = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).ps1"; try { Invo
 
 The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
 
-To pin a release, run `export CTXBUS_VERSION=v0.8.1` or `$env:CTXBUS_VERSION = 'v0.8.1'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
+To pin a release, run `export CTXBUS_VERSION=v0.8.2` or `$env:CTXBUS_VERSION = 'v0.8.2'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
 Linux releases target x86_64 GNU/Linux. The build runner and linked libraries determine the minimum glibc for each archive. For a downloaded, verified binary, run `readelf --version-info ./ctxbus` and check the highest numeric `GLIBC_*` requirement against `ldd --version` on your host. The installer checks `--version` before and after replacement. Build from source if your runtime is too old.
 
@@ -37,7 +37,7 @@ Uninstall and update coordinate through a lock beside the executable. If removal
 ```sh
 ctxbus update --check       # Check the latest release without installing
 ctxbus update               # Install a newer release
-ctxbus update --to v0.8.1   # Select an exact tag, including a rollback
+ctxbus update --to v0.8.2   # Select an exact tag, including a rollback
 ctxbus --json update --check
 ```
 
@@ -182,7 +182,11 @@ ctxbus watch --once
 ctxbus send --to shared:general --intent review "Please review the changes"
 ```
 
-In v0.8.1, `ctxbus update` enforces release signature verification by default using the enrolled offline Ed25519 release key. Operators can review cross-account patches with `patch show --file` and apply them to a trusted checkout with `patch apply --file` and `--repo`.
+v0.8.2 stores each reply’s final visibility and taint, including inherited external provenance. `ctxbus doctor` checks history for visibility mismatches without rewriting it. Same-room visibility checks now cover journal details and decision notes. Operators outside a DM see only activity metadata.
+
+Only `RunnerFinish` can complete runner jobs. The hub quarantines uncertain effects, resolves pending approvals during cancellation reconciliation, and records runner process states more accurately. The scheduler deduplicates equivalent paths. The Skill clarifies acknowledgements and staged-patch routing.
+
+`ctxbus update` continues to verify release signatures by default using the enrolled offline Ed25519 key.
 
 **Migration 0007 is forward-only. Stop the hub and clients and back up the entire workspace before upgrading to v0.8.0. Restore the backup with the previous binary to roll back.** Migration 0007 adds staged patches and external approval decisions. Keep patch files and their local bindings with the database when backing up. Database-only bundles exclude them.
 

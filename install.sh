@@ -24,7 +24,7 @@ main() {
         '') manifest=$base/latest/download/SHA256SUMS ;;
         *[!0-9A-Za-z._-]*) fail "Invalid CTXBUS_VERSION" ;;
         v[0-9]*) manifest=$base/download/$tag/SHA256SUMS ;;
-        *) fail "Expected a release tag such as v0.8.1" ;;
+        *) fail "Expected a release tag such as v0.8.2" ;;
     esac
 
     tmp=$(mktemp -d)
