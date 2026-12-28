@@ -25,24 +25,88 @@ fn git(repo: &Path) -> Git {
         .stdin(Stdio::null());
     cmd
 }
-fn read_git(cmd: &mut Git) -> Result<String> {
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+// Bound pipe I/O as well as wait: a filter can stall with either pipe open.
+fn run_git(cmd: &mut Git, input: Option<&[u8]>, limit: std::time::Duration) -> Result<String> {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let deadline = Instant::now() + limit;
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let mut bytes = Vec::new();
-    let result = child
-        .stdout
-        .take()
-        .ok_or("missing git stdout")?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes);
-    let status = child.wait()?;
-    result?;
+    let out = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        out.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let writer = input.map(|data| {
+        let mut pipe = child.stdin.take().unwrap();
+        let data = data.to_owned();
+        thread::spawn(move || pipe.write_all(&data))
+    });
+    let status = loop {
+        if reader.is_finished()
+            && writer.as_ref().is_none_or(|t| t.is_finished())
+            && let Some(status) = child.try_wait()?
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            if child.id() > 1 {
+                let _ = Git::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{}", child.id())])
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            child.wait()?;
+            return Err("Git operation timed out. Inspect the repository before retrying.".into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let bytes = reader.join().map_err(|_| "git output reader failed")??;
+    if let Some(writer) = writer {
+        writer.join().map_err(|_| "git input writer failed")??;
+    }
     if bytes.len() as u64 > LIMIT {
         return Err("Git output exceeds 1 MiB".into());
     }
     if !status.success() {
-        return Err("Git operation failed".into());
+        return Err(if input.is_some() {
+            "git apply refused patch"
+        } else {
+            "Git operation failed"
+        }
+        .into());
     }
     Ok(String::from_utf8(bytes)?)
+}
+fn read_git(cmd: &mut Git) -> Result<String> {
+    run_git(cmd, None, GIT_TIMEOUT)
+}
+#[cfg(unix)]
+#[test]
+fn hung_git_is_killed_and_reaped() {
+    let mut cmd = Git::new("sleep");
+    cmd.arg("30");
+    let err = run_git(
+        &mut cmd,
+        Some(&vec![1; LIMIT as usize]),
+        std::time::Duration::from_millis(100),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("timed out"));
 }
 pub fn base(repo: &Path) -> Result<String> {
     check(repo)?;
@@ -196,21 +260,7 @@ fn apply(repo: &Path, diff: &[u8], preview: bool) -> Result<()> {
     if preview {
         cmd.arg("--check");
     }
-    let mut child = cmd
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or("missing git stdin")?
-        .write_all(diff);
-    let status = child.wait()?;
-    written?;
-    if !status.success() {
-        return Err("git apply refused patch".into());
-    }
+    run_git(cmd.arg("-"), Some(diff), GIT_TIMEOUT)?;
     Ok(())
 }
 pub fn review(h: &Home, cmd: Patch) -> Result<()> {
@@ -221,6 +271,13 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
         Patch::List => return h.emit(output::review, db.reviews(&a, true, None)?),
         Patch::Show { seq, .. } | Patch::Apply { seq, .. } | Patch::Reject { seq, .. } => seq,
     };
+    let journal = h.dir.join(format!("patch-apply-{seq}.txn"));
+    if matches!(cmd, Patch::Apply { .. }) {
+        check(&journal)?;
+        if journal.try_exists()? {
+            return Err(format!("Unfinished patch apply. Inspect the repository and hub decision before clearing {}. Do not blindly retry.",journal.display()).into());
+        }
+    }
     let rows = db.reviews(&a, true, Some(seq))?;
     let row = &rows[0];
     let sha = row["patch_sha256"].as_str().ok_or("unknown patch")?;
@@ -291,10 +348,22 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
         return Err("HEAD changed; patch is stale".into());
     }
     apply(repo, &diff, true)?;
-    apply(repo, &diff, false)?;
-    let result = db.decide_patch(&a, seq, sha, "applied", "").map_err(|e| {
-        format!("patch applied but decision recording failed; inspect repository: {e}")
+    // Explicit operator apply overrides HOLD, which fences automated execution.
+    let intent = json!({
+        "seq": seq, "generation": row["generation"], "repo_path": repo.canonicalize()?,
+        "base_commit_sha": expected, "patch_sha256": sha, "phase": "applying"
+    });
+    backup::publish(&journal, &serde_json::to_vec(&intent)?)?;
+    apply(repo, &diff, false).map_err(|e| {
+        format!(
+            "{e}. Inspect repository and hub decision before clearing {}",
+            journal.display()
+        )
     })?;
+    let result = db.decide_patch(&a, seq, sha, "applied", "").map_err(|e| {
+        format!("Patch applied but decision recording failed: {e}. Inspect repository and hub decision before clearing {}",journal.display())
+    })?;
+    journal_remove(&journal)?;
     h.emit(output::review, result)
 }
 pub fn approvals(h: &Home, cmd: Approvals) -> Result<()> {

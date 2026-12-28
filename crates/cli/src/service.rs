@@ -497,6 +497,7 @@ fn leaf_status(name: &str, expires: i64, at: i64) -> Value {
 }
 
 pub async fn doctor(h: &Home) -> Result<()> {
+    h.check_restore()?;
     let mut leaves = Vec::new();
     for entry in fs::read_dir(&h.dir)? {
         let entry = entry?;

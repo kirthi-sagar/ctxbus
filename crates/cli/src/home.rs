@@ -32,7 +32,30 @@ pub fn private_write(path: &Path, data: &[u8]) -> Result<()> {
     fs::rename(scratch, path)?;
     Ok(())
 }
+pub fn journal_write(path: &Path, record: &Value) -> Result<()> {
+    uninstall::check(path)?;
+    private_write(path, &serde_json::to_vec(record)?)?;
+    backup::sync_dir(path.parent().ok_or("missing journal directory")?)
+}
+pub fn journal_remove(path: &Path) -> Result<()> {
+    uninstall::check(path)?;
+    fs::remove_file(path)?;
+    backup::sync_dir(path.parent().ok_or("missing journal directory")?)
+}
 impl Home {
+    pub fn check_restore(&self) -> Result<()> {
+        let path = self.dir.join("restore.txn");
+        uninstall::check(&path)?;
+        if let Some(data) = onboarding::read(&path)? {
+            let marker = canonical::parse(data.as_bytes()).unwrap_or_default();
+            let saved = marker["rollback_dir"]
+                .as_str()
+                .unwrap_or("unknown (inspect restore.txn)");
+            return Err(format!("Incomplete restore. Keep the hub stopped. Inspect restore.txn and recover the database and matching sidecars from rollback directory {saved} or a verified backup before removing restore.txn.").into());
+        }
+        Ok(())
+    }
+
     // Outside the tree being purged so Windows can release all interior handles.
     pub fn activity(&self, exclusive: bool) -> Result<fs::File> {
         let base = self.dir.parent().ok_or("missing workspace parent")?;
@@ -53,6 +76,7 @@ impl Home {
         } else {
             file.try_lock_shared()
                 .map_err(|_| "workspace purge or migration in progress")?;
+            self.check_restore()?;
             transport::local::private_dir(&self.dir)?;
             if self.dir.join("retired").try_exists()? {
                 return Err(
@@ -66,6 +90,7 @@ impl Home {
     /// Acquire exclusive access directly for an upgrade. Only after the
     /// migration commits may a daemon or long-lived client take shared access.
     pub fn command_activity(&self, local: impl FnOnce() -> Result<bool>) -> Result<fs::File> {
+        self.check_restore()?;
         // An unreadable file is not an upgrade candidate. The actual opener
         // reports the error (including the daemon log for detached startup).
         if self.path().is_file()
@@ -129,6 +154,7 @@ impl Home {
         Ok(transport::Authority::open(&self.dir.join("ca"))?)
     }
     pub fn db(&self) -> Result<Store> {
+        self.check_restore()?;
         if !self.path().is_file() {
             return Err("Workspace not initialized. Run ctxbus setup or ctxbus init first.".into());
         }
@@ -138,6 +164,7 @@ impl Home {
         self.open_under(None)
     }
     fn open_under(&self, exclusive: Option<&fs::File>) -> Result<Store> {
+        self.check_restore()?;
         // Serialize offline migrations against daemon startup. Even an old
         // daemon without runtime metadata owns this lock.
         let upgrading =
@@ -205,6 +232,7 @@ impl Home {
         Ok(h)
     }
     pub fn init(&self) -> Result<()> {
+        self.check_restore()?;
         let _lock = self.lock("init.lock")?;
         let dir = self.dir.canonicalize()?;
         let txn = dir.join("init.txn");
@@ -284,7 +312,7 @@ impl Home {
         disk: Option<String>,
         display: store::PeerDisplay,
     ) -> Result<Value> {
-        self.enroll(room, mode, disk, display, true)
+        self.enroll(room, mode, disk, display, true, None)
     }
     pub fn enroll(
         &self,
@@ -293,29 +321,61 @@ impl Home {
         disk: Option<String>,
         display: store::PeerDisplay,
         select: bool,
+        connect: Option<&Path>,
     ) -> Result<Value> {
         let _guard = self.lock("init.lock")?;
         let mut db = self.db()?;
         let a = auth(&db)?;
-        let mut n = 1;
-        while self.dir.join(format!("T{n}.key")).exists() {
-            n += 1;
+        let reserved = connect.map(onboarding::read).transpose()?.flatten();
+        let (id, key) = if let Some(data) = reserved {
+            let v = canonical::parse(data.as_bytes())?;
+            let id: PeerId = serde_json::from_value(v["peer_id"].clone())?;
+            let key = self.key(id.clone(), false)?;
+            if id == root()
+                || v["room"] != room.canonical()
+                || v["key_digest"] != canonical::digest(key.public())
+            {
+                return Err("Reserved connection does not match local key or room".into());
+            }
+            (id, key)
+        } else {
+            let mut n = 1;
+            while self.dir.join(format!("T{n}.key")).try_exists()? {
+                n += 1;
+            }
+            let id = PeerId::new(&format!("T{n}"))?;
+            let key = self.key(id.clone(), true)?;
+            if let Some(path) = connect {
+                backup::publish(
+                    path,
+                    &serde_json::to_vec(
+                        &json!({"peer_id":id,"room":room.canonical(),"key_digest":canonical::digest(key.public())}),
+                    )?,
+                )?;
+            }
+            (id, key)
+        };
+        // INSERT is strict. A revoked or mismatched identity cannot be replaced.
+        if let Ok(existing) = db.registered_peer(&id, &key.public()) {
+            if existing.room != room || existing.mode != mode || existing.tier != AccessTier::Member
+            {
+                return Err("Reserved peer registration mismatch".into());
+            }
+        } else {
+            db.register_with_display(
+                &a,
+                &PeerRegistration {
+                    id: id.clone(),
+                    device_id: DeviceId::fresh(),
+                    room: room.clone(),
+                    mode,
+                    tier: AccessTier::Member,
+                    public_key: key.public(),
+                    hardware: self.hardware(disk)?,
+                },
+                display,
+            )?;
         }
-        let id = PeerId::new(&format!("T{n}"))?;
-        let key = self.key(id.clone(), true)?;
-        db.register_with_display(
-            &a,
-            &PeerRegistration {
-                id: id.clone(),
-                device_id: DeviceId::fresh(),
-                room: room.clone(),
-                mode,
-                tier: AccessTier::Member,
-                public_key: key.public(),
-                hardware: self.hardware(disk)?,
-            },
-            display,
-        )?;
         db.grant_room_access(
             &a,
             &a.peer_id,

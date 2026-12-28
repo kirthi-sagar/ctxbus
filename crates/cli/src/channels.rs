@@ -238,6 +238,7 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
         None,
         display.fields(&cli, None),
         false,
+        None,
     )?;
     info.as_object_mut()
         .ok_or("invalid registration")?

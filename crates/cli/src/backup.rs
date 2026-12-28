@@ -29,7 +29,7 @@ impl Drop for Stage {
     }
 }
 
-fn sync_dir(path: &Path) -> Result<()> {
+pub(super) fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
@@ -342,7 +342,10 @@ fn revert(h: &Home, saved: &Path) -> Result<()> {
     for name in std::iter::once(DB).chain(SIDECARS) {
         let src = saved.join(name);
         if src.try_exists()? {
-            fs::rename(src, h.dir.join(name))?;
+            // Preserve a complete rollback set even if recovery itself is interrupted.
+            let tmp = saved.with_file_name(format!("revert-{name}"));
+            copy(&src, &tmp)?;
+            fs::rename(tmp, h.dir.join(name))?;
         } else if name == DB && h.path().try_exists()? {
             fs::remove_file(h.path())?;
         }
@@ -359,6 +362,7 @@ pub fn restore(h: &Home, path: &Path) -> Result<()> {
     check(&h.dir.join("daemon.lock"))?;
     let _daemon =
         daemon::available(h)?.ok_or("stop the hub and close active clients before restore")?;
+    h.check_restore()?;
     let (stage, v) = verified(h, path)?;
     replace_verified(h, stage, &v)?;
     let mut result = summary(path, &v);
@@ -369,10 +373,22 @@ pub fn restore(h: &Home, path: &Path) -> Result<()> {
 fn replace_verified(h: &Home, stage: Stage, v: &Value) -> Result<()> {
     let saved = rollback_copy(h, &stage)?;
     install_segments(h, &stage.0, v)?;
+    let marker = h.dir.join("restore.txn");
+    let phase = |state: &str| {
+        json!({
+            "schema_version": Store::SCHEMA_VERSION, "workspace_id": h.ws,
+            "phase": state, "rollback_dir": saved, "target_created_at_ms": v["created_at_ms"]
+        })
+    };
+    // Once published, never let Stage::drop discard recovery files on an error.
+    let stage = std::mem::ManuallyDrop::new(stage);
+    publish(&marker, &serde_json::to_vec(&phase("rollback_saved"))?)?;
+    journal_write(&marker, &phase("installing"))?;
     let install = || -> Result<()> {
         clear_sidecars(&h.dir)?;
         fs::rename(stage.0.join(DB), h.path())?;
         sync_dir(&h.dir)?;
+        journal_write(&marker, &phase("verifying"))?;
         if inspect(
             h,
             &h.dir,
@@ -383,18 +399,18 @@ fn replace_verified(h: &Home, stage: Stage, v: &Value) -> Result<()> {
         }
         Ok(())
     };
-    if let Err(e) = install() {
-        if revert(h, &saved).is_err() {
-            std::mem::forget(stage);
-            return Err(format!(
-                "restore and rollback failed. Keep hub stopped and recover from {}",
-                saved.display()
-            )
-            .into());
-        }
-        return Err(format!("restore rolled back: {e}").into());
+    let result = install();
+    if result.is_err() && revert(h, &saved).is_err() {
+        return Err(format!(
+            "restore and rollback failed. Keep hub stopped and recover from {}",
+            saved.display()
+        )
+        .into());
     }
-    Ok(())
+    sync_dir(&h.dir)?;
+    journal_remove(&marker)?;
+    drop(std::mem::ManuallyDrop::into_inner(stage));
+    result.map_err(|e| format!("restore rolled back: {e}").into())
 }
 
 #[test]
@@ -412,6 +428,7 @@ fn failed_post_install_check_restores_old_files() {
     fs::write(stage.0.join(DB), b"invalid after verification").unwrap();
     let err = replace_verified(&h, stage, &json!({"created_at_ms":1,"archives":[]})).unwrap_err();
     assert!(err.to_string().contains("rolled back"));
+    assert!(!h.dir.join("restore.txn").exists());
     for name in std::iter::once(DB).chain(SIDECARS) {
         assert_eq!(fs::read(h.dir.join(name)).unwrap(), name.as_bytes());
     }

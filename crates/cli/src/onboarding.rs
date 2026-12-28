@@ -161,14 +161,25 @@ fn selected_room(h: &Home, choice: Option<String>) -> Result<(PeerId, RoomId, bo
 pub(super) struct Binding {
     installed: Option<String>,
     pending: Option<String>,
+    reserved: Option<RoomId>,
     pub selected: Option<String>,
 }
 pub(super) fn binding_selection(h: &Home, target: &str, choice: Option<String>) -> Result<Binding> {
     let binding = h.dir.join(format!("connect-{target}"));
-    // The path binds the intent to the workspace and CLI. The only data
-    // needed to rebuild the managed entry is the reserved peer ID.
+    // Enrollment reservations include the room and key. Older install journals are plain peer IDs.
     let journal = binding.with_extension("txn");
-    let pending = read(&journal)?;
+    let mut pending = read(&journal)?;
+    let mut reserved = None;
+    if let Some(data) = pending.as_ref().filter(|s| s.starts_with('{')) {
+        let v = canonical::parse(data.as_bytes())?;
+        reserved = Some(h.room(v["room"].as_str().ok_or("invalid reserved room")?)?);
+        pending = Some(
+            v["peer_id"]
+                .as_str()
+                .ok_or("invalid reserved peer")?
+                .to_owned(),
+        );
+    }
     let installed = read(&binding)?;
     if let (Some(a), Some(b)) = (&pending, &installed)
         && a != b
@@ -182,6 +193,7 @@ pub(super) fn binding_selection(h: &Home, target: &str, choice: Option<String>) 
     Ok(Binding {
         installed,
         pending,
+        reserved,
         selected,
     })
 }
@@ -210,6 +222,7 @@ pub async fn connect(
     let Binding {
         installed,
         pending,
+        reserved,
         selected,
     } = binding_selection(h, target, choice)?;
     let bound = installed.clone().or_else(|| pending.clone());
@@ -230,7 +243,11 @@ pub async fn connect(
     } else {
         None
     };
+    if reserved.is_some() && (remote.is_some() || selected != pending) {
+        return Err("Conflicting peer for interrupted connect".into());
+    }
     let room = match name {
+        None if reserved.is_some() => reserved.clone().ok_or("reserved room missing")?,
         Some(r) => h.room(r)?,
         None if selected.is_some() && remote.is_none() && !dry && h.path().is_file() => {
             let (id, room, _) = selected_room(h, bound.clone().or(selected))?;
@@ -246,6 +263,9 @@ pub async fn connect(
             .unwrap_or(h.room("shared:general")?),
     };
 
+    if reserved.as_ref().is_some_and(|r| *r != room) {
+        return Err("Interrupted connect belongs to a different room".into());
+    }
     let mut peer = if let Some((id, r, _)) = remote {
         for other in TOOLS {
             let path = h.dir.join(format!("connect-{other}"));
@@ -267,7 +287,7 @@ pub async fn connect(
         Some(id)
     } else if let Some(s) = &bound {
         let id = PeerId::new(s)?;
-        if !dry {
+        if !dry && reserved.is_none() {
             let (_, r, joined) = selected_room(h, Some(s.clone()))?;
             if joined || r != room {
                 return Err("existing connection belongs to another hub or room".into());
@@ -281,7 +301,7 @@ pub async fn connect(
     merged(target, old.as_deref(), h, &preview)?;
     let mut info = serde_json::to_value(display.fields(target, None))?;
     if !dry {
-        if let Some(id) = &peer {
+        if let Some(id) = peer.as_ref().filter(|_| reserved.is_none()) {
             let previous = h.sender(id)?;
             info = if pending.is_some() {
                 previous
@@ -297,19 +317,23 @@ pub async fn connect(
                 None,
                 display.fields(target, None),
                 false,
+                Some(&journal),
             )?;
             peer = Some(serde_json::from_value(info["peer_id"].clone())?);
         }
         let id = peer.as_ref().ok_or("registration failed")?;
         let body = merged(target, old.as_deref(), h, id)?;
-        if pending.is_none() {
+        if pending.is_none() || reserved.is_some() {
+            uninstall::check(&journal)?;
             private_write(&journal, id.as_str().as_bytes())?;
+            backup::sync_dir(&h.dir)?;
         }
         install(&skill, previous.as_deref(), SKILL)?;
         install(&config, old.as_deref(), &body)?;
         install(&binding, installed.as_deref(), id.as_str())?;
         private_write(&h.dir.join("current"), id.as_str().as_bytes())?;
-        fs::remove_file(journal)?;
+        backup::sync_dir(&h.dir)?;
+        journal_remove(&journal)?;
     }
     let mut result = json!({"dry_run":dry,"cli":target,"room":room.canonical(),"peer_id":peer,"config":config,"skill":skill});
     for key in [

@@ -1554,6 +1554,88 @@ mod supervised {
     }
 
     #[test]
+    fn prepared_finish_replays_without_spawning_and_starting_fails_closed() {
+        let h = three_threads();
+        let (mut db, mut a, seq) = broadcast(&h, "original".into());
+        let dir = h.root().join("local");
+        let path = dir.join("runner-leases-T2.json");
+        let marker = dir.join("unexpected-spawn");
+        let exe = program(&h, &format!("touch '{}'", marker.display()));
+        let mut record = json!({"state":"starting","room":"local:shared:general","seq":seq,"lease_token":"test-lease","claim_op_id":"replay"});
+        fs::write(&path, record.to_string()).unwrap();
+        let refusal = h.raw(&[
+            "--as-peer",
+            "T2",
+            "runner",
+            "--trust-peer",
+            "T1",
+            "--once",
+            "--exec",
+            &exe,
+        ]);
+        assert!(!refusal.status.success());
+        assert!(String::from_utf8_lossy(&refusal.stderr).contains("re-execution refused"));
+        assert!(path.exists());
+        let key = ctxbus_transport::Identity::load_or_create(
+            &dir.join("T2.key"),
+            PeerId::new("T2").unwrap(),
+        )
+        .unwrap();
+        let actor = db.registered_peer(&key.peer, &key.public()).unwrap();
+        a.peer_id = key.peer.clone();
+        let token = "test-lease".to_owned();
+        db.room_request(
+            &a,
+            RoomRequest::ClaimOp {
+                seq,
+                claim_op_id: "replay".into(),
+                token_hash: canonical::digest(&token),
+            },
+        )
+        .unwrap();
+        db.room_request(
+            &a,
+            RoomRequest::RunnerState {
+                seq,
+                token: token.clone(),
+                generation: 1,
+                attempt_state: "running".into(),
+                process_state: "alive".into(),
+                detail: String::new(),
+            },
+        )
+        .unwrap();
+        let mut e = runner_fixture::message();
+        e.from_room = actor.room.clone();
+        e.to_room = actor.room;
+        e.origin_peer_id = key.peer.clone();
+        e.target_peer_id = Some(PeerId::new("T1").unwrap());
+        e.access_tier = actor.tier;
+        e.coordinator_epoch = a.coordinator_epoch;
+        e.set_reply_parent(seq).unwrap();
+        key.sign_envelope(&mut e).unwrap();
+        record["state"] = json!("finish_prepared");
+        record["renewals"] = json!(0);
+        record["request"] = json!(RoomRequest::RunnerFinish {
+            seq,
+            token,
+            generation: 1,
+            success: true,
+            process_state: Some("exited".into()),
+            envelope: Box::new(e)
+        });
+        for _ in 0..2 {
+            fs::write(&path, record.to_string()).unwrap();
+            let result = run(&h, &exe, "10");
+            assert_eq!(result["state"], "completed");
+            assert_eq!(result["reply_seq"], seq + 1);
+            assert_eq!(db.head().unwrap(), seq + 1);
+            assert!(!path.exists());
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
     fn lost_claim_race_retires_pending_and_runs_next() {
         let h = three_threads();
         let (mut db, mut a, seq) = broadcast(&h, "contested".into());
@@ -1956,7 +2038,15 @@ mod supervised {
                     refuse(&apply);
                     assert_eq!(list()[0]["state"], "stale");
                 } else {
+                    let journal = h.root().join(format!("local/patch-apply-{seq}.txn"));
+                    fs::write(&journal, "interrupted").unwrap();
+                    let refused = h.raw(&apply);
+                    assert!(!refused.status.success());
+                    assert!(String::from_utf8_lossy(&refused.stderr).contains("hub decision"));
+                    assert_eq!(fs::read_to_string(&tracked).unwrap(), "original\n");
+                    fs::remove_file(&journal).unwrap();
                     assert_eq!(h.ok(&apply)["state"], "applied");
+                    assert!(!journal.exists());
                     assert_eq!(
                         fs::read_to_string(clone.join("tracked")).unwrap(),
                         "changed\n"
@@ -1997,7 +2087,15 @@ mod supervised {
                     assert_eq!(list()[0]["state"], "stale");
                 }
                 _ => {
+                    let journal = h.root().join(format!("local/patch-apply-{seq}.txn"));
+                    fs::write(&journal, "interrupted").unwrap();
+                    let refused = h.raw(&apply);
+                    assert!(!refused.status.success());
+                    assert!(String::from_utf8_lossy(&refused.stderr).contains("hub decision"));
+                    assert_eq!(fs::read_to_string(&tracked).unwrap(), "original\n");
+                    fs::remove_file(&journal).unwrap();
                     assert_eq!(h.ok(&apply)["state"], "applied");
+                    assert!(!journal.exists());
                     assert_eq!(fs::read_to_string(&tracked).unwrap(), "changed\n");
                     assert!(!h.raw(&apply).status.success());
                 }
@@ -2099,6 +2197,7 @@ fn operator_snapshot_includes_wal_and_archived_history() {
     assert_eq!(fs::read(&segment.path).unwrap(), b"bad");
     fs::remove_file(segment.path).unwrap();
     assert_eq!(h.ok(&restore)["restored"], true);
+    assert!(!dir.join("restore.txn").exists());
     assert_eq!(open().verify_chain().unwrap(), head);
     fs::remove_file(&file).unwrap();
     h.ok(&restore);

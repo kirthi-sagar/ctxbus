@@ -138,6 +138,8 @@ ctxbus --operator patch show SEQ --file "$HOME/review/proposal.patch"
 ctxbus --operator patch apply SEQ --sha256 DIGEST --file "$HOME/review/proposal.patch" --repo "$HOME/trusted-clone"
 ```
 
+Explicit operator patch application overrides HOLD. HOLD fences automated execution. Operators can still show or reject a patch. If `patch-apply-SEQ.txn` remains, inspect the checkout and the hub decision before clearing it. A Git change may have succeeded even if the decision was never recorded. Do not blindly reapply.
+
 Show records the content read. Both commands check the regular file (maximum 1 MiB), byte length and SHA-256 against the hub record. A matching digest confirms the proposal's identity. It says nothing about code safety. To decline, use `ctxbus --operator patch reject SEQ --reason "declined"`.
 
 Imported apply requires both paths. It checks readiness, cleanliness and HEAD, marks a changed base stale, checks the diff with Git, then applies it without committing and records the decision. Avoid concurrent edits. If recording fails after application, inspect the checkout and hub before retrying. Without `--file`, review uses the hub-local path and apply still requires its local `.binding`.

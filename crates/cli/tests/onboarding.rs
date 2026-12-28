@@ -1435,3 +1435,55 @@ fn fresh_init_resumes_only_with_journal() {
     c.fails(&["init"]);
     assert!(!txn.exists());
 }
+
+#[test]
+fn connect_resumes_reserved_key_before_and_after_registration() {
+    use ctxbus_core::{PeerId, canonical};
+    let c = Client::new();
+    c.ok(&["init"]);
+    let home = c.home().join("bus/local");
+    let id = PeerId::new("T1").unwrap();
+    let key = ctxbus_transport::Identity::load_or_create(&home.join("T1.key"), id).unwrap();
+    let journal = home.join("connect-claude.txn");
+    let record =
+        json!({"peer_id":"T1","room":"local:A:b","key_digest":canonical::digest(key.public())})
+            .to_string();
+    fs::write(&journal, &record).unwrap();
+    c.fails(&["connect", "claude", "--room", "other:room"]);
+    for _ in 0..2 {
+        let result = c.json(&["connect", "claude"]);
+        assert_eq!(result["peer_id"], "T1");
+        assert_eq!(result["room"], "local:A:b");
+        assert!(!journal.exists());
+        assert!(!home.join("T2.key").exists());
+        fs::remove_file(home.join("connect-claude")).unwrap();
+        fs::write(&journal, &record).unwrap();
+    }
+}
+
+#[test]
+fn interrupted_restore_blocks_start_doctor_and_store_access() {
+    let c = Client::new();
+    c.ok(&["init"]);
+    let home = c.home().join("bus/local");
+    let rollback = home.join("saved-rollback");
+    fs::create_dir(&rollback).unwrap();
+    fs::write(rollback.join("bus.db"), "saved").unwrap();
+    let before = fs::read(home.join("bus.db")).unwrap();
+    let record=json!({"workspace_id":"local","schema_version":7,"phase":"verifying","rollback_dir":rollback,"target_created_at_ms":1}).to_string();
+    fs::write(home.join("restore.txn"), &record).unwrap();
+    for cmd in ["start", "doctor", "init", "status"] {
+        let out = c.cmd().arg(cmd).output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("saved-rollback"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(home.join("bus.db")).unwrap(), before);
+        assert_eq!(fs::read(rollback.join("bus.db")).unwrap(), b"saved");
+        assert_eq!(
+            fs::read_to_string(home.join("restore.txn")).unwrap(),
+            record
+        );
+    }
+}

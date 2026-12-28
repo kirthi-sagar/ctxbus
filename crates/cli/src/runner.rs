@@ -8,7 +8,6 @@ use ctxbus_adapters::{Handoff, mcp::Server};
 use std::time::Duration;
 use store::{ContextEvent, RoomRequest as R, WorkAction as W};
 use tokio::time::sleep;
-#[cfg(unix)]
 use tokio::time::timeout;
 
 fn eligible(o: &Runner, origin: &str, seq: u64, taint: TaintLevel) -> bool {
@@ -22,20 +21,43 @@ fn eligible(o: &Runner, origin: &str, seq: u64, taint: TaintLevel) -> bool {
     }
     true
 }
-fn save(path: &Path, v: &Value) -> Result<()> {
-    uninstall::check(path)?;
-    private_write(path, &serde_json::to_vec(v)?)?;
-    #[cfg(unix)]
-    fs::File::open(path.parent().ok_or("missing workspace")?)?.sync_all()?;
-    Ok(())
+async fn finish(server: &Server, path: &Path, record: &Value) -> Result<Value> {
+    let request: R = serde_json::from_value(record["request"].clone())?;
+    let R::RunnerFinish {
+        seq,
+        generation,
+        success,
+        ref token,
+        ref envelope,
+        ..
+    } = request
+    else {
+        return Err("Invalid prepared finish".into());
+    };
+    let room = envelope.to_room.canonical();
+    if record["seq"] != seq || record["room"] != room || record["lease_token"] != *token {
+        return Err("Prepared finish does not match the saved lease".into());
+    }
+    let reply = server.scoped(Some(room), request).await.map_err(|err| {
+        format!("ALERT seq={seq} finish unconfirmed: {err}. Saved for exact replay. Inspect activity if the lease expired.")
+    })?;
+    let reply_seq = reply["seq"].as_u64().ok_or("missing finish receipt")?;
+    let result = json!({
+        "seq": seq, "reply_seq": reply_seq, "generation": generation,
+        "renewals": record["renewals"],
+        "state": if success { "completed" } else { "failed" }
+    });
+    journal_write(
+        path,
+        &json!({"state":"complete","room":record["room"],"result":result}),
+    )?;
+    Ok(result)
 }
 pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()> {
     if (o.effect == "staged-patch") != o.repo.is_some() {
         return Err("--repo is required for staged-patch and forbidden for read-only".into());
     }
-    if let Some(repo) = &o.repo {
-        patch::base(repo)?;
-    }
+
     if !o.dry_run {
         if !cfg!(unix) {
             return Err("Live runner requires Windows Job Object support. Use --dry-run.".into());
@@ -63,14 +85,31 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
         uninstall::check(&path)?;
         if let Some(data) = onboarding::read(&path)? {
             let v = canonical::parse(data.as_bytes())?;
-            if v["room"] != room || v["state"] != "pending" {
-                return Err(
-                    "Inspect unfinished runner lease and activity before manual reconciliation"
-                        .into(),
-                );
+            if v["room"] != room {
+                return Err("Unfinished runner lease belongs to another room. Inspect activity before retrying.".into());
             }
-            pending = Some(v);
+            match v["state"].as_str() {
+                Some("pending") => pending = Some(v),
+                Some("finish_prepared" | "complete") => {
+                    let result = if v["state"] == "complete" {
+                        v["result"].clone()
+                    } else {
+                        finish(&server, &path, &v).await?
+                    };
+                    journal_remove(&path)?;
+                    h.emit(output::runner, result)?;
+                    if o.once {
+                        return Ok(());
+                    }
+                }
+                _ => {
+                    return Err("Inspect unfinished runner lease, child processes and activity. Automatic re-execution refused. Reconcile manually.".into());
+                }
+            }
         }
+    }
+    if let Some(repo) = &o.repo {
+        patch::base(repo)?;
     }
     let mut oversized = std::collections::BTreeSet::new();
     loop {
@@ -175,9 +214,9 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
                         json!({"state":"pending","room":room,"seq":seq,"claim_op_id":MessageId::fresh().to_string(),"lease_token":transport::random_token()?})
                     }
                 };
-                save(&path, &record)?;
+                journal_write(&path, &record)?;
                 let result = execute(&server, &o, &e, &path, record, &id.peer).await?;
-                fs::remove_file(&path)?;
+                journal_remove(&path)?;
                 let Some(result) = result else {
                     eprintln!(
                         "seq={seq} claim race lost or work no longer available. Retired pending claim."
@@ -249,7 +288,6 @@ impl Lease {
             )
             .await?)
     }
-    #[cfg(unix)]
     async fn renew(&self) -> bool {
         let request = R::Work {
             action: W::Renew,
@@ -356,7 +394,7 @@ async fn execute(
     }
     lease.state("running", "starting").await?;
     record["state"] = json!("starting");
-    save(path, &record)?;
+    journal_write(path, &record)?;
     let mut process = "none";
     let stage = o
         .repo
@@ -391,18 +429,20 @@ async fn execute(
                 stage.as_ref().map(|s| s.path.as_path()),
             )
             .await;
+            if result.is_ok() && process != "none" {
+                record["state"] = json!("child_exited");
+                record["process_state"] = json!(process);
+                journal_write(path, &record)?;
+            }
             match (result, stage) {
-                (Ok((true, _, count)), Some(tree)) => match tree.capture(&lease.token) {
-                    Ok((request, summary)) => server
-                        .scoped(Some(room.clone()), request)
-                        .await
-                        .map(|_| (true, summary, count))
-                        .map_err(Into::into),
-                    Err(err) => {
-                        eprintln!("Patch refused: {err}");
-                        Ok((false, "patch refused; inspect runner alerts".into(), count))
+                (Ok((true, _, count)), Some(tree)) => {
+                    let staged = stage_patch(tree, &lease, count, o.renew_secs).await;
+                    if matches!(staged, Ok((true, _, _))) {
+                        record["state"] = json!("artifact_staged");
+                        journal_write(path, &record)?;
                     }
-                },
+                    staged
+                }
                 (other, _) => other,
             }
         }
@@ -439,29 +479,64 @@ async fn execute(
             ..Default::default()
         })
         .await?;
-    let reply = server
-        .scoped(
-            Some(room),
-            R::RunnerFinish {
-                seq,
-                token: lease.token.clone(),
-                generation: lease.generation,
-                success,
-                process_state: Some(process.into()),
-                envelope: Box::new(envelope),
-            },
-        )
-        .await;
-    match reply {
-        Ok(v) => Ok(Some(
-            json!({"seq":seq,"reply_seq":v["seq"],"generation":lease.generation,"renewals":renewals,"state":if success{"completed"}else{"failed"}}),
-        )),
-        Err(err) => {
-            eprintln!("ALERT seq={seq} finish uncertain. Inspect activity before retry.");
-            let _ = lease.state("effect_uncertain", process).await;
-            Err(err.into())
+    record["state"] = json!("finish_prepared");
+    record["renewals"] = json!(renewals);
+    record["request"] = serde_json::to_value(R::RunnerFinish {
+        seq,
+        token: lease.token.clone(),
+        generation: lease.generation,
+        success,
+        process_state: Some(process.into()),
+        envelope: Box::new(envelope),
+    })?;
+    journal_write(path, &record)?;
+    Ok(Some(finish(server, path, &record).await?))
+}
+
+// Git and worktree cleanup can block. Keep renewing while capture and the
+// fenced registration run, and never publish success after losing ownership.
+async fn stage_patch(
+    tree: patch::Stage,
+    lease: &Lease,
+    mut count: u64,
+    period: u64,
+) -> Result<(bool, String, u64)> {
+    let token = lease.token.clone();
+    let register = async {
+        let captured =
+            tokio::task::spawn_blocking(move || tree.capture(&token).map_err(|e| e.to_string()))
+                .await?;
+        let (request, summary) = match captured {
+            Ok(data) => data,
+            Err(err) => {
+                eprintln!("Patch refused: {err}");
+                return Ok::<_, Box<dyn std::error::Error>>((
+                    false,
+                    "patch refused; inspect runner alerts".to_string(),
+                ));
+            }
+        };
+        lease
+            .server
+            .scoped(Some(lease.room.clone()), request)
+            .await?;
+        Ok((true, summary))
+    };
+    let renew = async {
+        loop {
+            sleep(Duration::from_secs(period)).await;
+            if !lease.renew().await {
+                break;
+            }
+            count += 1;
         }
-    }
+    };
+    let (ok, text) = tokio::select! {
+        result=register=>result?,
+        _=shutdown()=>return Err("interrupted during patch capture".into()),
+        _=renew=>return Err("lease lost during patch capture or registration".into()),
+    };
+    Ok((ok, text, count))
 }
 
 #[cfg(not(unix))]
@@ -497,51 +572,80 @@ fn drain(
     })
 }
 #[cfg(unix)]
-struct Group(std::process::Child);
+struct Group {
+    child: std::process::Child,
+    pgid: u32,
+    confirmed: bool,
+}
+#[cfg(unix)]
+fn signal_result(success: bool, stderr: &[u8]) -> std::io::Result<bool> {
+    if success {
+        return Ok(true);
+    }
+    // /bin/kill also fails for permission and invocation errors. Only ESRCH
+    // under the C locale is evidence that the group no longer exists.
+    if String::from_utf8_lossy(stderr)
+        .trim_end()
+        .ends_with(": No such process")
+    {
+        return Ok(false);
+    }
+    Err(std::io::Error::other(
+        "process group termination unconfirmed",
+    ))
+}
 #[cfg(unix)]
 impl Group {
     fn signal(&self, sig: &str) -> std::io::Result<bool> {
-        let pid = self.0.id();
-        if pid <= 1 {
+        if self.pgid <= 1 {
             return Err(std::io::Error::other("invalid process group"));
         }
-        Ok(std::process::Command::new("/bin/kill")
-            .args([sig, "--", &format!("-{pid}")])
-            .stderr(std::process::Stdio::null())
-            .status()?
-            .success())
+        let out = std::process::Command::new("/bin/kill")
+            .env("LC_ALL", "C")
+            .args([sig, "--", &format!("-{}", self.pgid)])
+            .output()?;
+        signal_result(out.status.success(), &out.stderr)
     }
     fn stop(&mut self) -> Result<()> {
-        if self.signal("-TERM")? {
+        if self.signal("-TERM").unwrap_or(true) {
             for _ in 0..20 {
                 std::thread::sleep(Duration::from_millis(100));
-                self.0.try_wait()?;
-                if !self.signal("-0")? {
+                self.child.try_wait()?;
+                if !matches!(self.signal("-0"), Ok(true)) {
                     break;
                 }
             }
-            if self.signal("-0")? {
-                self.signal("-KILL")?;
+            if !matches!(self.signal("-0"), Ok(false)) {
+                let _ = self.signal("-KILL");
             }
         }
-        if self.0.try_wait()?.is_none() {
-            let _ = self.0.kill();
-            self.0.wait()?;
+        if self.child.try_wait()?.is_none() {
+            let _ = self.child.kill();
+            self.child.wait()?;
         }
         if self.signal("-0")? {
             return Err("group stop unconfirmed".into());
         }
+        self.confirmed = true;
         Ok(())
     }
 }
 #[cfg(unix)]
 impl Drop for Group {
     fn drop(&mut self) {
-        if self.0.try_wait().is_ok_and(|s| s.is_none()) {
+        if !self.confirmed {
             let _ = self.stop();
         }
     }
 }
+#[cfg(unix)]
+#[test]
+fn ambiguous_group_probe_is_not_proof_of_exit() {
+    assert!(signal_result(false, b"kill: Operation not permitted").is_err());
+    assert!(signal_result(false, b"").is_err());
+    assert!(!signal_result(false, b"kill: -42: No such process").unwrap());
+}
+
 #[cfg(unix)]
 async fn supervise(
     o: &Runner,
@@ -584,14 +688,18 @@ async fn supervise(
         .stderr(Stdio::piped())
         .spawn();
     let mut group = match child {
-        Ok(child) => Group(child),
+        Ok(child) => Group {
+            pgid: child.id(),
+            child,
+            confirmed: false,
+        },
         Err(error) => {
             eprintln!("Runner spawn failed: {error}");
             return Ok((false, "runner could not start".into(), 0));
         }
     };
     *process = "lost";
-    let child = &mut group.0;
+    let child = &mut group.child;
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
@@ -628,7 +736,7 @@ async fn supervise(
                 return Err("interrupted".into())
             }
             _=&mut deadline=>break None,
-            _=sleep(Duration::from_millis(30))=>match group.0.try_wait(){
+            _=sleep(Duration::from_millis(30))=>match group.child.try_wait(){
                 Ok(Some(status))=>break Some(status),
                 Ok(None)=>continue,
                 Err(err)=>{heartbeat.abort();return Err(err.into())}
