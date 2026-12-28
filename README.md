@@ -20,7 +20,7 @@ $f = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).ps1"; try { Invo
 
 The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
 
-To pin a release, run `export CTXBUS_VERSION=v0.8.3` or `$env:CTXBUS_VERSION = 'v0.8.3'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
+To pin a release, run `export CTXBUS_VERSION=v0.8.4` or `$env:CTXBUS_VERSION = 'v0.8.4'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
 Linux releases target x86_64 GNU/Linux. The build runner and linked libraries determine the minimum glibc for each archive. For a downloaded, verified binary, run `readelf --version-info ./ctxbus` and check the highest numeric `GLIBC_*` requirement against `ldd --version` on your host. The installer checks `--version` before and after replacement. Build from source if your runtime is too old.
 
@@ -37,7 +37,7 @@ Uninstall and update coordinate through a lock beside the executable. If removal
 ```sh
 ctxbus update --check       # Check the latest release without installing
 ctxbus update               # Install a newer release
-ctxbus update --to v0.8.3   # Select an exact tag, including a rollback
+ctxbus update --to v0.8.4   # Select an exact tag, including a rollback
 ctxbus --json update --check
 ```
 
@@ -182,9 +182,11 @@ ctxbus watch --once
 ctxbus send --to shared:general --intent review "Please review the changes"
 ```
 
-v0.8.3 requires contiguous progress for page-receipt acknowledgements. Direct delivers prompts in ascending sequence order within each room and deduplicates by purpose and lease generation. Until Direct can verify session binding, it warns at startup to use `--mode wake` when MCP runs under a separate session UUID.
+v0.8.4 writes durable journals before database replacement (`restore.txn`), patch application (`patch-apply-{seq}.txn`) and peer enrollment (`connect-{target}.txn`). After a restart, the runner can replay a `finish_prepared` request without rerunning the child. It treats ambiguous Unix process-group probes as unconfirmed and limits each Git operation to 30 seconds.
 
-The runner retires pending claims after confirmed lost races and quarantines oversized prompts locally so later work can proceed. Local IPC persists mutation IDs across retries, bounds connect, write and read times, and opens Windows named pipes with the Tokio reactor active. `WireInfo` advertises the full execution and delivery capabilities, including `direct_queue`.
+The hub isolates unauthenticated traffic from the nonce cache and reserves capacity for local operators. It supervises the HTTPS listener and retries transient accept failures. Managed clients can reload certificates rotated by another process. Revocation interrupts active remote dashboard connections.
+
+Direct compacts acknowledged journal entries and logs metadata by default. Use `--log-prompts` to include prompt text. Hourly pruning removes up to 512 eligible rows per table.
 
 `ctxbus update` continues to verify release signatures by default using the enrolled offline Ed25519 key.
 
