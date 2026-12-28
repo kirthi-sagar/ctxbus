@@ -91,6 +91,10 @@ pub enum RoomRequest {
         after: Seq,
         limit: usize,
     },
+    DirectQueue {
+        after: Seq,
+        max_hops: u8,
+    },
     Channels,
     Notifications {
         only: Option<RoomId>,
@@ -306,6 +310,7 @@ impl Store {
                     | RunnerFinish { .. }
                     | RecordPhase { .. }
                     | Journal { .. }
+                    | DirectQueue { .. }
                     | Search { .. }
                     | Work { .. }
                     | SnapshotPage { .. }
@@ -415,6 +420,7 @@ impl Store {
                 self.record_phase(a, room, seq, &phase, &detail)?
             }
             Journal { seq, before_id } => self.journal(&p, room, seq, before_id)?,
+            DirectQueue { after, max_hops } => self.direct_queue(a, room, after, max_hops)?,
             Channels => object!(self.list_channels(id)?),
             Notifications {
                 only,

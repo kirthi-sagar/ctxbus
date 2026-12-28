@@ -247,13 +247,7 @@ fn blocked(tail: &str, o: &Relay) -> bool {
             .any(|s| matches!(s, "allow" | "approve" | "permission" | "sudo"))
 }
 
-#[derive(Clone, Copy)]
-struct Bell {
-    generation: Option<u64>,
-    seq: u64,
-    hops: u64,
-    limit: u64,
-}
+use store::DirectCandidate as Bell;
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Attempts {
     seq: u64,
@@ -655,6 +649,9 @@ impl Progress {
 
 async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     if o.mode == "direct" {
+        eprintln!(
+            "Warning: Direct reads are charged to the relay’s default execution context. Assistant session binding is unverified. Use --mode wake if MCP runs with a separate --session UUID until authenticated endpoint binding ships."
+        );
         if !o.dry_run && o.trust_peer.is_empty() && !o.trust_all_room_peers {
             return Err("direct delivery requires --trust-peer ID or --trust-all-room-peers. Use --mode wake for metadata only".into());
         }
@@ -814,9 +811,12 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             let elapsed_ms = cursor.last.map_or(u128::MAX, |t| t.elapsed().as_millis());
             let mut key = channel.clone();
             let mut lane = &mut *cursor;
-            if let Some(b) = Cursor::work_bell(&row)
-                && direct.as_ref().is_none_or(|d| !d.seen(b.seq))
-            {
+            if let Some(d) = &direct {
+                if row.state != NotificationState::Ready {
+                    continue;
+                }
+                lane.pending = d.next(&mut source, room, lane.after, o.max_hops).await?;
+            } else if let Some(b) = Cursor::work_bell(&row) {
                 let k = format!("*work:{channel}:{}:{}", b.seq, row.work_generation);
                 let w = active_work
                     .entry(k.clone())
@@ -830,9 +830,6 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
                 }
             }
             let Some(b) = lane.pending else { continue };
-            if direct.as_ref().is_some_and(|d| d.seen(b.seq)) {
-                continue;
-            }
             if direct.is_none() && !lane.attempts.due(b.seq, now() as u64) {
                 if let Some(reason) = lane.escalation(b.seq) {
                     eprintln!("{channel} {reason}");

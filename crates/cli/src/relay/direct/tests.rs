@@ -79,13 +79,20 @@ fn private_spool_and_inspected_recovery() {
         symlink(h.dir.join("other"), &path).unwrap();
         assert!(prompt(&h.dir, "[ctxbus]", &room, 7, &text, &o).is_err());
     }
-    let mut d = Delivery::open(&h, &root(), &o).unwrap();
-    d.entries.insert(7, (room, vec![("pasted".into(), now())]));
-    d.save().unwrap();
+    let d = Delivery::open(&h, &root(), &o).unwrap();
+    fs::write(
+        &d.path,
+        serde_json::to_vec(&json!({"7":[room,[["pasted",now()]]]})).unwrap(),
+    )
+    .unwrap();
     drop(d);
     assert!(Delivery::open(&h, &root(), &o).is_err());
     o.clear_pending_paste = true;
-    assert!(!Delivery::open(&h, &root(), &o).unwrap().seen(7));
+    assert!(
+        !Delivery::open(&h, &root(), &o)
+            .unwrap()
+            .seen(&room, Bell::message(7))
+    );
 }
 
 #[derive(Default)]
@@ -187,7 +194,7 @@ async fn roundtrip(
                 .await
                 .unwrap()
         );
-        assert!(delivery.seen(seq));
+        assert!(delivery.seen(&room, bell));
         assert_eq!(src.batch(Some(&room), 6).await.unwrap()[0].applied_seq, 0);
         if !preview {
             let page = src
@@ -206,7 +213,10 @@ async fn roundtrip(
             .unwrap();
             let row = src.batch(Some(&room), 6).await.unwrap().remove(0);
             delivery.observe(&mut src, &row).await.unwrap();
-            assert_eq!(phase_of(&delivery.entries[&seq]), "acknowledged");
+            assert_eq!(
+                phase_of(&delivery.entries[&key(&room, bell)]),
+                "acknowledged"
+            );
             assert_eq!(
                 src.get(R::Journal {
                     before_id: None,
@@ -440,7 +450,7 @@ async fn paused_delivery(driver: &dyn TerminalDriver) {
                 .await
                 .unwrap()
         );
-        assert_eq!(phase_of(&journal.entries[&seq]), phase);
+        assert_eq!(phase_of(&journal.entries[&key(&room, bell)]), phase);
         let entries = source
             .get(R::Journal {
                 before_id: None,
@@ -459,4 +469,103 @@ async fn paused_messages_never_paste_or_submit() {
     paused_delivery(&d).await;
     assert!(d.payload.borrow().is_empty());
     assert_eq!(d.enters.get(), 0);
+}
+
+#[tokio::test]
+async fn ordered_direct_skips_pauses_without_coalescing() {
+    let (dir, mut db, root) = fixtures::fixture();
+    let (_, a) = member(&mut db, &root, "T1");
+    let (id, b) = member(&mut db, &root, "T2");
+    let (_, other) = member(&mut db, &root, "T3");
+    let room = fixtures::room();
+    let mut src = Source::Local(Box::new(fixtures::reopen(&dir)), id);
+    let o = options(&["--trust-peer", "T1"]);
+    let mut d = Delivery::open(&home(dir.path()), &b.peer_id, &o).unwrap();
+    let pane = Fake::default();
+    for (from, text) in [(&a, "first"), (&other, "paused"), (&a, "second")] {
+        fixtures::submit(&mut db, from, &message(from, &b, text)).unwrap();
+    }
+    db.operator_hold(&root, None, true).unwrap();
+    assert!(d.next(&mut src, &room, 0, 6).await.unwrap().is_none());
+    db.operator_hold(&root, None, false).unwrap();
+    assert_eq!(
+        src.batch(Some(&room), 6).await.unwrap()[0]
+            .latest
+            .as_ref()
+            .unwrap()
+            .seq,
+        3
+    );
+    for (seq, text) in [(1, Some("first")), (2, None), (3, Some("second"))] {
+        let bell = d.next(&mut src, &room, 0, 6).await.unwrap().unwrap();
+        assert_eq!(bell.seq, seq);
+        pane.tail.replace(">".into());
+        assert_eq!(
+            d.deliver(&mut src, &room, bell, Some(&pane), ">", &o)
+                .await
+                .unwrap(),
+            text.is_some()
+        );
+        if let Some(text) = text {
+            assert!(pane.payload.borrow().ends_with(text));
+        }
+    }
+    assert_eq!(pane.enters.get(), 2);
+    assert!(d.next(&mut src, &room, 0, 6).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_ack_does_not_suppress_mark_or_expired_generation() {
+    let (dir, mut db, root) = fixtures::fixture();
+    let (_, a) = member(&mut db, &root, "T1");
+    let (id, b) = member(&mut db, &root, "T2");
+    let room = fixtures::room();
+    let mut src = Source::Local(Box::new(fixtures::reopen(&dir)), id);
+    let o = options(&["--trust-peer", "T1"]);
+    let h = home(dir.path());
+    let seq = fixtures::submit(&mut db, &a, &message(&a, &b, "original prompt"))
+        .unwrap()
+        .seq;
+    let page = src.get(R::Events { after: 0, limit: 1 }).await.unwrap();
+    src.get(R::AckPage {
+        seq,
+        page_receipt: page["page_receipt"].as_str().unwrap().into(),
+        receipt: None,
+    })
+    .await
+    .unwrap();
+    fs::write(
+        h.dir.join("relay-inject-T2.json"),
+        serde_json::to_vec(&json!({"1":[room,[["submitted",1],["acknowledged",2]]]})).unwrap(),
+    )
+    .unwrap();
+    let mut d = Delivery::open(&h, &b.peer_id, &o).unwrap();
+    assert!(d.seen(&room, Bell::message(seq)));
+    let work = |action| R::Work {
+        action,
+        seq: Some(seq),
+        token: None,
+    };
+    db.room_request(&a, work(store::WorkAction::Mark)).unwrap();
+    let pane = Fake::default();
+    for generation in 0..=1 {
+        let bell = d.next(&mut src, &room, seq, 6).await.unwrap().unwrap();
+        assert_eq!(bell.generation, Some(generation));
+        pane.tail.replace(">".into());
+        assert!(
+            d.deliver(&mut src, &room, bell, Some(&pane), ">", &o)
+                .await
+                .unwrap()
+        );
+        assert!(pane.payload.borrow().contains("Work invitation"));
+        assert!(!pane.payload.borrow().contains("original prompt"));
+        drop(d);
+        d = Delivery::open(&h, &b.peer_id, &o).unwrap();
+        assert!(d.next(&mut src, &room, seq, 6).await.unwrap().is_none());
+        if generation == 0 {
+            // Fixture time is 1000ms. The relay uses the real clock, so this lease has expired.
+            db.room_request(&b, work(store::WorkAction::Claim)).unwrap();
+        }
+    }
+    assert_eq!(pane.enters.get(), 2);
 }

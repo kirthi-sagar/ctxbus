@@ -323,16 +323,17 @@ fn receipt_scope_tracks_policy_epoch_session_and_range() {
         assert!(page["page_receipt"].is_string());
         assert_ne!(token, &page["page_receipt"]);
     };
-    changed(
-        db.room_request(
+    let gap = db
+        .room_request(
             &b,
             R::Events {
                 after: 1,
                 limit: 10,
             },
         )
-        .unwrap(),
-    );
+        .unwrap();
+    assert_eq!(gap["ackable"], false);
+    assert!(gap["page_receipt"].is_null());
     let short = db
         .room_request(&b, R::Events { after: 0, limit: 1 })
         .unwrap();
@@ -347,7 +348,26 @@ fn receipt_scope_tracks_policy_epoch_session_and_range() {
         )
         .is_err()
     );
+    db.room_request(
+        &b,
+        R::AckPage {
+            seq: 1,
+            page_receipt: short["page_receipt"].as_str().unwrap().into(),
+            receipt: None,
+        },
+    )
+    .unwrap();
     changed(short);
+    changed(
+        db.room_request(
+            &b,
+            R::Events {
+                after: 1,
+                limit: 10,
+            },
+        )
+        .unwrap(),
+    );
     let id = db.issue_execution(&root, &b.peer_id).unwrap();
     db.with_execution(&b.peer_id, &id, |db| {
         changed(db.room_request(&b, poll()).unwrap());
@@ -1395,4 +1415,55 @@ fn cancelled_approvals_can_be_denied_or_reconciled() {
                 .unwrap()
         );
     }
+}
+
+#[test]
+fn page_receipts_require_contiguous_progress_at_issue_and_ack() {
+    let (dir, mut db, root) = fixture();
+    let b = join(&mut db, &root, "B", "A:a");
+    for _ in 0..8 {
+        submit(&mut db, &root, &message()).unwrap();
+    }
+    let sql = raw(&dir);
+    let cursor = || {
+        sql.query_row(
+            "SELECT coalesce(max(applied_seq),0) FROM sync_cursors WHERE peer_id='B'",
+            [],
+            |r| r.get::<_, u64>(0),
+        )
+        .unwrap()
+    };
+    let poll = |after| R::Events { after, limit: 1 };
+    let ack = |page: &serde_json::Value| R::AckPage {
+        seq: page["through_seq"].as_u64().unwrap(),
+        page_receipt: page["page_receipt"].as_str().unwrap().into(),
+        receipt: None,
+    };
+    let first = db.room_request(&b, poll(0)).unwrap();
+    db.room_request(&b, ack(&first)).unwrap();
+    assert_eq!(cursor(), 1);
+    let gap = db.room_request(&b, poll(6)).unwrap();
+    assert_eq!(gap["ackable"], false);
+    assert!(gap["page_receipt"].is_null());
+    let second = db.room_request(&b, poll(1)).unwrap();
+    sql.execute("DELETE FROM sync_cursors WHERE peer_id='B'", [])
+        .unwrap();
+    assert!(matches!(
+        db.room_request(&b, ack(&second)),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(cursor(), 0);
+    db.room_request(&b, ack(&first)).unwrap();
+    db.room_request(&b, ack(&second)).unwrap();
+    db.room_request(&b, ack(&first)).unwrap();
+    assert_eq!(cursor(), 2);
+    sql.execute("UPDATE room_acl SET joined_seq=4 WHERE peer_id='B'", [])
+        .unwrap();
+    let joined = db.room_request(&b, poll(4)).unwrap();
+    db.room_request(&b, ack(&joined)).unwrap();
+    assert_eq!(cursor(), 5);
+    db.archive(&root, 6).unwrap();
+    let recovered = db.room_request(&b, poll(6)).unwrap();
+    db.room_request(&b, ack(&recovered)).unwrap();
+    assert_eq!(cursor(), 7);
 }

@@ -924,6 +924,7 @@ pub(crate) fn pageable(r: &store::RoomRequest) -> bool {
         | Peers
         | Changes
         | Notifications { .. }
+        | DirectQueue { .. }
         | Recent
         | Snapshot { .. }
         | SnapshotPage { .. }

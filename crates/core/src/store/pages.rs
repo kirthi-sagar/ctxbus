@@ -96,7 +96,7 @@ impl Store {
             through = page.through_seq;
         }
         let receipt = if issue && through >= after && through <= self.head()? {
-            Some(self.page_receipt(a, room, after, through, (tier, floor))?)
+            self.page_receipt(a, room, after, through, (tier, floor))?
         } else {
             None
         };

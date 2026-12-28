@@ -1,6 +1,47 @@
 //! Only server-selected messages may reach this path. Never infer acknowledgement from Enter.
 use super::*;
 use corebus::display_block::{format_block, sanitize};
+fn key(room: &RoomId, b: Bell) -> String {
+    let purpose = if b.generation.is_some() {
+        "work"
+    } else {
+        "message"
+    };
+    format!(
+        "{}:{}:{purpose}:{}",
+        room.canonical(),
+        b.seq,
+        b.generation.unwrap_or_default()
+    )
+}
+
+impl Source {
+    async fn queue(&mut self, room: &RoomId, after: u64, max_hops: u8) -> Result<Vec<Bell>> {
+        let page: Vec<Bell> = serde_json::from_value(
+            retry(async || {
+                self.get(scoped(room, R::DirectQueue { after, max_hops }))
+                    .await
+            })
+            .await?,
+        )?;
+        if page.len() > NOTIFICATION_PAGE
+            || page.first().is_some_and(|b| b.seq <= after)
+            || page.windows(2).any(|w| w[0].seq >= w[1].seq)
+        {
+            return Err("invalid direct queue".into());
+        }
+        Ok(page)
+    }
+    async fn direct_ready(&mut self, room: &RoomId, b: Bell, max_hops: u8) -> Result<bool> {
+        Ok(self
+            .queue(room, b.seq - 1, max_hops)
+            .await?
+            .first()
+            .is_some_and(|candidate| {
+                candidate.seq == b.seq && candidate.generation == b.generation
+            }))
+    }
+}
 type Entry = (RoomId, Vec<(String, i64)>);
 fn phase_of(entry: &Entry) -> &str {
     entry.1.last().map_or("", |x| x.0.as_str())
@@ -8,8 +49,8 @@ fn phase_of(entry: &Entry) -> &str {
 pub(super) struct Delivery {
     path: PathBuf,
     _lock: Option<fs::File>,
-    entries: BTreeMap<u64, Entry>,
-    attempted: std::collections::BTreeSet<u64>,
+    entries: BTreeMap<String, Entry>,
+    attempted: std::collections::BTreeSet<String>,
 }
 
 fn scoped(room: &RoomId, request: R) -> R {
@@ -46,7 +87,16 @@ impl Delivery {
         uninstall::check(&h.dir.join(&lock))?;
         d._lock = Some(h.lock(&lock)?);
         if d.path.try_exists()? {
-            d.entries = serde_json::from_slice(&fs::read(&d.path)?)?;
+            let saved: BTreeMap<String, Entry> = serde_json::from_slice(&fs::read(&d.path)?)?;
+            for (id, entry) in saved {
+                let id = match id.parse::<u64>() {
+                    Ok(seq) => key(&entry.0, Bell::message(seq)),
+                    Err(_) => id,
+                };
+                if d.entries.insert(id, entry).is_some() {
+                    return Err("duplicate Direct journal key".into());
+                }
+            }
         }
         // Prepared also covers a crash between tmux accepting the paste and the disk write.
         for entry in d.entries.values_mut() {
@@ -68,24 +118,47 @@ impl Delivery {
         }
         Ok(())
     }
-    pub(super) fn seen(&self, seq: u64) -> bool {
-        self.attempted.contains(&seq)
+    fn seen(&self, room: &RoomId, b: Bell) -> bool {
+        let id = key(room, b);
+        self.attempted.contains(&id)
             || self
                 .entries
-                .get(&seq)
+                .get(&id)
                 .is_some_and(|e| matches!(phase_of(e), "submitted" | "acknowledged"))
+    }
+    pub(super) async fn next(
+        &self,
+        source: &mut Source,
+        room: &RoomId,
+        baseline: u64,
+        max_hops: u8,
+    ) -> Result<Option<Bell>> {
+        let mut after = 0;
+        loop {
+            let page = source.queue(room, after, max_hops).await?;
+            for &b in &page {
+                if (b.generation.is_some() || b.seq > baseline) && !self.seen(room, b) {
+                    return Ok(Some(b));
+                }
+                after = b.seq;
+            }
+            if page.len() < NOTIFICATION_PAGE {
+                return Ok(None);
+            }
+        }
     }
     async fn phase(
         &mut self,
         source: &mut Source,
         room: &RoomId,
-        seq: u64,
+        b: Bell,
         phase: &str,
     ) -> Result<()> {
-        self.attempted.insert(seq);
+        let seq = b.seq;
+        self.attempted.insert(key(room, b));
         let entry = self
             .entries
-            .entry(seq)
+            .entry(key(room, b))
             .or_insert_with(|| (room.clone(), Vec::new()));
         if phase_of(entry) == phase {
             return Ok(());
@@ -113,13 +186,21 @@ impl Delivery {
     pub(super) async fn observe(&mut self, source: &mut Source, row: &Notification) -> Result<()> {
         let applied = self
             .entries
-            .range(..=row.applied_seq)
-            .filter_map(|(&seq, e)| {
-                (e.0 == row.room_id && phase_of(e) == "submitted").then_some(seq)
+            .iter()
+            .filter_map(|(id, e)| {
+                // A message cursor never confirms a work invitation.
+                let seq = id
+                    .strip_suffix(":message:0")?
+                    .rsplit_once(':')?
+                    .1
+                    .parse::<u64>()
+                    .ok()?;
+                (seq <= row.applied_seq && e.0 == row.room_id && phase_of(e) == "submitted")
+                    .then_some(seq)
             })
             .collect::<Vec<_>>();
         for seq in applied {
-            self.phase(source, &row.room_id, seq, "acknowledged")
+            self.phase(source, &row.room_id, Bell::message(seq), "acknowledged")
                 .await?;
         }
         Ok(())
@@ -148,7 +229,7 @@ impl Delivery {
         })
         .await?;
         let Some(event) = page["events"].get(0) else {
-            self.attempted.insert(seq);
+            self.attempted.insert(key(room, b));
             eprintln!("No inline event for seq={seq}; check archive or item size manually.");
             return Ok(false);
         };
@@ -178,7 +259,7 @@ impl Delivery {
                 "{phase} seq={seq} from={origin} taint={} {reason}",
                 e.taint_level.as_str()
             );
-            self.phase(source, room, seq, phase).await?;
+            self.phase(source, room, b, phase).await?;
             return Ok(false);
         }
         let hint = source.get(R::Peers).await.ok().and_then(|v| {
@@ -197,26 +278,32 @@ impl Delivery {
             eprintln!("seq={seq} stripped terminal escapes or controls");
         }
         let dir = self.path.parent().ok_or("missing workspace")?;
-        let payload = prompt(dir, &header, room, seq, &body, o)?;
+        let payload = if let Some(generation) = b.generation {
+            format!(
+                "{header}\nWork invitation generation={generation}. Review work seq={seq} in this channel and claim it before executing. Do not execute without a valid lease."
+            )
+        } else {
+            prompt(dir, &header, room, seq, &body, o)?
+        };
         let display = format_block(&format!("Direct delivery seq={seq}"), &payload);
         let Some(d) = live else {
             println!("{display}");
-            self.attempted.insert(seq);
+            self.attempted.insert(key(room, b));
             return Ok(true);
         };
-        if !source.ready(room, b, o.max_hops).await? || d.capture_tail()? != tail {
+        if !source.direct_ready(room, b, o.max_hops).await? || d.capture_tail()? != tail {
             return Ok(false);
         }
-        self.phase(source, room, seq, "prepared").await?;
+        self.phase(source, room, b, "prepared").await?;
         let result = async {
-            if !source.ready(room, b, o.max_hops).await? || d.capture_tail()? != tail {
+            if !source.direct_ready(room, b, o.max_hops).await? || d.capture_tail()? != tail {
                 return Err("readiness changed before paste".into());
             }
             d.verify_owner()?;
             d.paste_buffer(&payload)?;
-            self.phase(source, room, seq, "pasted").await?;
+            self.phase(source, room, b, "pasted").await?;
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if !source.ready(room, b, o.max_hops).await? {
+            if !source.direct_ready(room, b, o.max_hops).await? {
                 return Err("delivery no longer authorized".into());
             }
             confirm(d, o, tail, &payload)?;
@@ -224,10 +311,10 @@ impl Delivery {
         }
         .await;
         if let Err(err) = result {
-            self.phase(source, room, seq, "paused_ambiguous").await?;
+            self.phase(source, room, b, "paused_ambiguous").await?;
             return Err(format!("{err}. {INSPECT}").into());
         }
-        self.phase(source, room, seq, "submitted").await?;
+        self.phase(source, room, b, "submitted").await?;
         eprintln!("{display}");
         Ok(true)
     }
@@ -322,7 +409,7 @@ fn prompt(
     let preview: String = text.chars().take(512).collect();
     let action = if o.dry_run { "would spool" } else { "spooled" };
     Ok(format!(
-        "{prefix}{header}\n{action} {} bytes seq={seq} at {name}\nFetch with ctxbus_poll after_seq={} limit=1 in this channel. Preview:\n{preview}",
+        "{prefix}{header}\n{action} {} bytes seq={seq} at {name}\nRead only with ctxbus_poll after_seq={} limit=1 in this channel. Do not acknowledge this single-item poll. Ask the human before advancing past this oversized item. Preview:\n{preview}",
         body.len(),
         seq - 1
     ))

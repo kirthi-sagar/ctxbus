@@ -4,7 +4,9 @@ pub use channels::{ChannelInfo, ChannelSession, FlowApproval};
 mod display;
 pub use display::{PeerDisplay, display_label, short_hostname};
 mod notifications;
-pub use notifications::{Budget, Doorbell, NOTIFICATION_PAGE, Notification, NotificationState};
+pub use notifications::{
+    Budget, DirectCandidate, Doorbell, NOTIFICATION_PAGE, Notification, NotificationState,
+};
 mod pages;
 pub use pages::PAGE_BYTES;
 mod approvals;

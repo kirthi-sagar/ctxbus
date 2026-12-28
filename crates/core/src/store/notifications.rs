@@ -201,3 +201,95 @@ impl Store {
         Ok(object!(page))
     }
 }
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct DirectCandidate {
+    pub generation: Option<u64>,
+    pub seq: u64,
+    pub hops: u64,
+    pub limit: u64,
+}
+impl DirectCandidate {
+    pub fn message(seq: u64) -> Self {
+        Self {
+            seq,
+            generation: None,
+            hops: 0,
+            limit: 6,
+        }
+    }
+}
+// Direct needs an ordered stream, while wake deliberately coalesces per room.
+// A claimable mark takes precedence over the same unread event. It survives ACK.
+impl Store {
+    pub(super) fn direct_queue(
+        &self,
+        a: &CommitAuthority,
+        room: &RoomId,
+        after: Seq,
+        max_hops: u8,
+    ) -> Result<Value> {
+        let tx = self.db.unchecked_transaction()?;
+        let p = principal(&tx, &a.peer_id)?;
+        if counter(&tx, "coordinator_epoch")? != a.coordinator_epoch {
+            return Err(Error::StaleEpoch);
+        }
+        let access = policy(&tx, &p, room)?;
+        if p.mode != DeliveryMode::Auto
+            || !access.capabilities.read
+            || !policy(&tx, &p, &p.room)?.capabilities.read
+        {
+            return Err(Error::Denied);
+        }
+        let name = room.canonical();
+        let floor = after
+            .max(channels::joined(&tx, &p.peer_id, room)?)
+            .max(counter(&tx, "archive_anchor_seq")?);
+        let mut page = Vec::new();
+        if !operator::held(&tx, &name)? && !Budget::read(&tx, &name)?.room_capped {
+            let mut stmt=tx.prepare_cached(
+            "SELECT m.seq,m.hop_count,m.max_hops,w.generation
+             FROM context_events m
+             LEFT JOIN work_items w USING(workspace_id,room_id,seq)
+             LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
+             LEFT JOIN sync_cursors c ON c.workspace_id=m.workspace_id AND c.room_id=m.room_id AND c.peer_id=?3
+             WHERE m.workspace_id=?1 AND m.room_id=?2 AND m.seq>?4
+               AND m.seq>coalesce((SELECT CAST(meta_value AS INTEGER) FROM cluster_meta WHERE meta_key='exchange_floor:'||?2),0)
+               AND m.visibility_tier>=?5 AND m.event_kind='user_input' AND m.origin_peer_id<>?3
+               AND m.hop_count<min(m.max_hops,?6)
+               AND json_extract(m.payload_json,'$.data.delivery_mode')='auto'
+               AND coalesce(json_extract(m.payload_json,'$.data.target_peer_id'),?3)=?3
+               AND i.delivery_mode IS NOT 'runner' AND i.effect_class IS NOT 'external_approval'
+               AND i.attempt_state IS NOT 'effect_uncertain'
+               AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn:'||?2||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=?7)
+               AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn_floor:'||?2||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=m.seq)
+               AND ((w.seq IS NULL AND m.seq>coalesce(c.applied_seq,0))
+                 OR (?8 AND w.visibility>=?5 AND w.origin<>?3 AND (w.recipient IS NULL OR w.recipient=?3)
+                 AND (w.state='accepted' OR (w.state IN ('claimed','running') AND (w.epoch IS NOT ?9 OR coalesce(w.until_ms,0)<=?10)))))
+             ORDER BY m.seq ASC LIMIT ?11")?;
+            let mut rows = stmt.query(params![
+                self.workspace.as_str(),
+                name,
+                p.peer_id.as_str(),
+                floor,
+                access.tier as u8,
+                max_hops,
+                events::TURNS,
+                access.capabilities.send,
+                a.coordinator_epoch,
+                a.now_ms,
+                NOTIFICATION_PAGE
+            ])?;
+            while let Some(r) = rows.next()? {
+                page.push(DirectCandidate {
+                    seq: r.get(0)?,
+                    hops: r.get(1)?,
+                    limit: r.get(2)?,
+                    generation: r.get(3)?,
+                });
+            }
+        }
+        self.finish_read(tx)?;
+        Ok(object!(page))
+    }
+}

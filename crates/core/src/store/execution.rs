@@ -1,5 +1,12 @@
 use super::*;
 
+fn watermark(db: &Connection, room: &RoomId, peer: &PeerId, joined: Seq) -> Result<Seq> {
+    let applied: Seq = db.query_row(
+        "SELECT coalesce((SELECT applied_seq FROM sync_cursors WHERE workspace_id=?1 AND room_id=?2 AND peer_id=?3),0)",
+        params![room.workspace().as_str(),room.canonical(),peer.as_str()], |r|r.get(0))?;
+    Ok(applied.max(joined).max(counter(db, "archive_anchor_seq")?))
+}
+
 pub(super) fn valid_id(s: &str) -> Result<()> {
     if s.is_empty()
         || s.len() > 128
@@ -233,7 +240,7 @@ impl Store {
         after: Seq,
         through: Seq,
         scope: (AccessTier, Seq),
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let session = self.session.0.to_string();
         self.write(a, |tx, p| {
             let access = policy(tx, p, room)?;
@@ -242,6 +249,7 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
+            if after > watermark(tx,room,&p.peer_id,scope.1)? {return Ok(None);}
             // RoomMore regenerates the same authorized page for every fragment.
             let token = canonical::digest(json(&(
                 receipt_key(tx, a.now_ms)?,
@@ -271,7 +279,7 @@ impl Store {
                     a.now_ms
                 ],
             )?;
-            Ok(token)
+            Ok(Some(token))
         })
     }
     pub(super) fn ack_page(
@@ -284,9 +292,14 @@ impl Store {
         let session = self.session.0.to_string();
         self.write(a,|tx,p|{
             let access=policy(tx,p,room)?;
-            if !access.capabilities.read || tx.execute("UPDATE delivery_receipts SET consumed_at_ms=coalesce(consumed_at_ms,?1)
+            if !access.capabilities.read {return Err(Error::Denied)}
+            let joined=channels::joined(tx,&p.peer_id,room)?;
+            let after: Seq = tx.query_row("UPDATE delivery_receipts SET consumed_at_ms=coalesce(consumed_at_ms,?1)
              WHERE receipt_hash=?2 AND workspace_id=?3 AND room_id=?4 AND peer_id=?5 AND session_id=?6 AND epoch=?7
-             AND access_tier=?8 AND joined_seq=?9 AND through_seq=?10",params![a.now_ms,canonical::digest(token),room.workspace().as_str(),room.canonical(),p.peer_id.as_str(),session,a.coordinator_epoch,access.tier as u8,channels::joined(tx,&p.peer_id,room)?,seq])?!=1{return Err(Error::Denied)}
+             AND access_tier=?8 AND joined_seq=?9 AND through_seq=?10 RETURNING after_seq",
+             params![a.now_ms,canonical::digest(token),room.workspace().as_str(),room.canonical(),p.peer_id.as_str(),session,a.coordinator_epoch,access.tier as u8,joined,seq],
+             |r|r.get(0)).optional()?.ok_or(Error::Denied)?;
+            if after > watermark(tx,room,&p.peer_id,joined)? {return Err(Error::Conflict)}
             Self::advance_in(tx,p,a,room,seq)?;
             Ok(true)
         })
