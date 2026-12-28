@@ -13,13 +13,20 @@ const ADMISSION_LIMIT: usize = 64;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const NONCE_LIMIT: usize = 65536;
+const OPERATOR_RESERVE: usize = 1024;
 #[derive(Default)]
 struct Nonces {
     live: std::collections::HashSet<MessageId>,
     fifo: std::collections::VecDeque<(Instant, MessageId)>,
 }
 impl Nonces {
+    #[cfg(test)]
     fn accept(&mut self, id: MessageId, now: Instant) -> Result<()> {
+        self.check(id, now, false)?;
+        self.insert(id, now);
+        Ok(())
+    }
+    fn check(&mut self, id: MessageId, now: Instant, operator: bool) -> Result<()> {
         while self
             .fifo
             .front()
@@ -32,12 +39,14 @@ impl Nonces {
         if self.live.contains(&id) {
             return Err(Failure::Auth);
         }
-        if self.live.len() >= NONCE_LIMIT {
+        if self.live.len() >= NONCE_LIMIT + if operator { OPERATOR_RESERVE } else { 0 } {
             return Err(Failure::Busy);
         }
+        Ok(())
+    }
+    fn insert(&mut self, id: MessageId, now: Instant) {
         self.live.insert(id);
         self.fifo.push_back((now, id));
-        Ok(())
     }
 }
 struct Live {
@@ -211,10 +220,6 @@ impl Hub {
         if now().abs_diff(b.at) > 60_000 || !verify(&b.key, &encode(&b)?, &req.signature) {
             return Err(Failure::Auth);
         }
-        {
-            let mut seen = self.seen.lock().map_err(|_| Failure::Offline)?;
-            seen.accept(b.nonce, Instant::now())?;
-        }
         let hub = self.clone();
         self.access(move |db| {
             let mut b = b;
@@ -234,6 +239,27 @@ impl Hub {
             }
             hub.process(db, remote, b)
         })
+    }
+    /// Share revocation notifications with the hub without exposing its issuing authority.
+    pub async fn serve_dashboard(&self, listener: TcpListener, app: Router) -> Result<()> {
+        serve_dashboard(listener, app, self.ca.clone()).await
+    }
+    fn remember(&self, nonce: MessageId, peer: Option<&PeerId>, operator: bool) -> Result<()> {
+        let mut seen = self.seen.lock().map_err(|_| Failure::Offline)?;
+        let at = Instant::now();
+        // Reject replays before charging the authenticated peer's rate budget.
+        // Busy requests never enter the replay window.
+        seen.check(nonce, at, operator)?;
+        if let Some(peer) = peer
+            && !operator
+        {
+            self.rates
+                .lock()
+                .map_err(|_| Failure::Offline)?
+                .charge(peer, at)?;
+        }
+        seen.insert(nonce, at);
+        Ok(())
     }
     fn process(&self, db: &mut Store, remote: Remote, b: Body) -> Result<Reply> {
         let epoch = db.epoch()?;
@@ -275,6 +301,7 @@ impl Hub {
                 hardware,
             };
             let mut issued = None;
+            let mut refusal = None;
             db.enroll_with_receipt(
                 &admin,
                 &store::EnrollmentSecret(t.secret),
@@ -282,6 +309,11 @@ impl Hub {
                 &reg,
                 display.map(|d| *d),
                 || {
+                    // This callback runs after the transaction validates the single-use token.
+                    if let Err(e) = self.remember(b.nonce, None, false) {
+                        refusal = Some(e);
+                        return Err(ctxbus_core::Error::Denied);
+                    }
                     issued = Some(
                         self.ca
                             .issue(b.key)
@@ -290,11 +322,12 @@ impl Hub {
                     Ok(issued.clone())
                 },
             )
-            .map_err(|_| Failure::Auth)?;
+            .map_err(|_| refusal.unwrap_or(Failure::Auth))?;
             return Ok(Reply::Leaf(issued.ok_or(Failure::Auth)?));
         }
         // A signed probe can only confirm this exact key is already retired.
         if matches!(b.op, Op::RetirementStatus) && db.retired_key(&b.peer, &b.key)? {
+            self.remember(b.nonce, Some(&b.peer), false)?;
             return Ok(Reply::Closed);
         }
         let peer = db
@@ -310,12 +343,6 @@ impl Hub {
                     | Op::Room { .. }
                     | Op::RoomMore { .. }
             );
-        if !local_admin {
-            self.rates
-                .lock()
-                .map_err(|_| Failure::Offline)?
-                .charge(&b.peer, Instant::now())?;
-        }
         if let Op::Recover {
             token_hash,
             device,
@@ -327,6 +354,7 @@ impl Hub {
             }
             let leaf = db.enrollment_receipt(&auth, &token_hash, &room, device)?;
             self.ca.check_leaf(&leaf, &b.key)?;
+            self.remember(b.nonce, Some(&b.peer), false)?;
             return Ok(Reply::Leaf(leaf));
         }
         if let Remote::Network(cert) = &remote {
@@ -346,6 +374,9 @@ impl Hub {
         {
             return Err(Failure::Auth);
         }
+        // IPC has its own permits. Keep nonce headroom for authenticated local
+        // containment even if the network replay window is completely full.
+        self.remember(b.nonce, Some(&b.peer), local_admin)?;
         #[cfg(not(test))]
         let frame_page = room_frame;
         #[cfg(test)]
@@ -594,6 +625,8 @@ impl Hub {
     // Membership is durably revoked before filesystem cleanup. An operator
     // can repeat the sweep after a crash without needing the peer secret.
     fn forget(&self, target: &PeerId, key: &[u8; 32]) -> Result<Reply> {
+        // Peer revocation is already durable, even if the CA sweep later fails.
+        self.ca.revocations.send_replace(());
         self.live
             .lock()
             .map_err(|_| Failure::Offline)?
@@ -661,6 +694,12 @@ fn reserve(slots: &Slots) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
 async fn quic_deadline<T>(io: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::time::timeout(REQUEST_TIMEOUT, io).await.ok()
 }
+fn retry_accept(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    // Resource exhaustion (including EMFILE/ENFILE) and network failures can clear.
+    !matches!(error.kind(), InvalidInput | NotConnected | Unsupported)
+        && !matches!(error.raw_os_error(), Some(9 | 10038))
+}
 pub struct Listeners {
     pub address: SocketAddr,
     tls: ServerConfig,
@@ -670,6 +709,14 @@ pub struct Listeners {
     hub: Arc<Hub>,
 }
 impl Listeners {
+    pub async fn supervise_https(&mut self) -> Result<()> {
+        if let Err(e) = (&mut self.https).await {
+            eprintln!("HTTPS listener task failed: {e}");
+        }
+        Err(Failure::Io(std::io::Error::other(
+            "HTTPS listener exited unexpectedly",
+        )))
+    }
     pub async fn bind(hub: Arc<Hub>, addr: SocketAddr) -> Result<Self> {
         let tcp = TcpListener::bind(addr).await?;
         let address = tcp.local_addr()?;
@@ -682,11 +729,32 @@ impl Listeners {
         let https = tokio::spawn(async move {
             // Reserve bounded headroom to deliver Busy without admitting work.
             let overflow = Arc::new(tokio::sync::Semaphore::new(8));
+            let mut delay = Duration::from_millis(10);
             let mut refresh = tokio::time::interval(Duration::from_secs(900));
             loop {
                 let (socket, _) = tokio::select! {
-                    res=tcp.accept()=>match res {Ok(pair)=>pair,Err(_)=>break},
-                    _=refresh.tick()=>{if let Err(e)=keys.refresh(now()){eprintln!("Hub leaf renewal failed: {e}");}continue;}
+                    res = tcp.accept() => match res {
+                        Ok(pair) => {
+                            delay = Duration::from_millis(10);
+                            pair
+                        }
+                        Err(e) if retry_accept(&e) => {
+                            eprintln!("HTTPS accept failed: {e}. Retrying in {delay:?}");
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(Duration::from_secs(2));
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!("Fatal HTTPS accept failure: {e}");
+                            break;
+                        }
+                    },
+                    _ = refresh.tick() => {
+                        if let Err(e) = keys.refresh(now()) {
+                            eprintln!("Hub leaf renewal failed: {e}");
+                        }
+                        continue;
+                    }
                 };
                 let permit = reserve(&shared);
                 let Some(connection) = permit.clone().or_else(|| reserve(&overflow)) else {
@@ -890,6 +958,7 @@ pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authori
             else {
                 return;
             };
+            let revoked = ca.revocations.subscribe();
             let Ok(record) = std::fs::read(ca.dir.join(canonical::digest(cert))) else {
                 return;
             };
@@ -900,12 +969,16 @@ pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authori
                 return;
             }
             let svc = hyper_util::service::TowerToHyperService::new(app);
-            let _ = tokio::time::timeout(
-                Duration::from_millis((until - now()).max(0) as u64).min(Duration::from_secs(300)),
-                hyper::server::conn::http1::Builder::new()
-                    .timer(hyper_util::rt::TokioTimer::new())
-                    .header_read_timeout(HEADER_TIMEOUT)
-                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc),
+            until_revoked(
+                revoked,
+                tokio::time::timeout(
+                    Duration::from_millis((until - now()).max(0) as u64)
+                        .min(Duration::from_secs(300)),
+                    hyper::server::conn::http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(HEADER_TIMEOUT)
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc),
+                ),
             )
             .await;
         });
@@ -1053,6 +1126,29 @@ async fn signed_replay_is_denied_even_when_hub_is_busy() {
         let signature = id.sign(&encode(&body).unwrap());
         encode(&Request { body, signature }).unwrap()
     };
+    for _ in 0..4 {
+        let mut expired: Request = decode(&profile()).unwrap();
+        expired.body.at -= 61_000;
+        expired.signature = id.sign(&encode(&expired.body).unwrap());
+        assert!(matches!(
+            hub.clone().handle(Remote::Local, expired),
+            Err(Failure::Auth)
+        ));
+        let mut bad: Request = decode(&profile()).unwrap();
+        bad.body.nonce = MessageId::fresh();
+        assert!(matches!(
+            hub.clone().handle(Remote::Local, bad),
+            Err(Failure::Auth)
+        ));
+        let mut unknown: Request = decode(&profile()).unwrap();
+        unknown.body.peer = PeerId::new("unknown").unwrap();
+        unknown.signature = id.sign(&encode(&unknown.body).unwrap());
+        assert!(matches!(
+            hub.clone().handle(Remote::Local, unknown),
+            Err(Failure::Auth)
+        ));
+    }
+    assert!(hub.seen.lock().unwrap().live.is_empty());
     let frame = profile();
     assert!(matches!(
         hub.clone().dispatch(Remote::Local, frame.clone()).await,
@@ -1167,6 +1263,16 @@ async fn burst_is_peer_scoped_and_local_operator_is_exempt() {
         call(&two, Op::Profile).await,
         Reply::Profile { .. }
     ));
+    {
+        let mut cache = hub.seen.lock().unwrap();
+        while cache.live.len() < NONCE_LIMIT {
+            cache.accept(MessageId::fresh(), Instant::now()).unwrap();
+        }
+    }
+    // HOLD uses the local board/store directly, outside transport admission.
+    let a = fixtures::auth(&reg);
+    hub.access(move |db| Ok(db.operator_hold(&a, None, true)?))
+        .unwrap();
     hub.rates
         .lock()
         .unwrap()
@@ -1188,9 +1294,61 @@ async fn burst_is_peer_scoped_and_local_operator_is_exempt() {
         Reply::Closed
     ));
     assert!(matches!(call(&two, Op::Profile).await, Reply::Denied));
+    *hub.seen.lock().unwrap() = Nonces::default();
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(matches!(
         call(&one, Op::Profile).await,
         Reply::Profile { .. }
     ));
+}
+
+async fn until_revoked(
+    mut revoked: tokio::sync::watch::Receiver<()>,
+    connection: impl std::future::Future,
+) {
+    tokio::select! {
+        biased;
+        _ = revoked.changed() => {},
+        _ = connection => {},
+    }
+}
+
+#[test]
+fn transient_accept_errors_retry() {
+    use std::io::{Error, ErrorKind::*};
+    for kind in [
+        Interrupted,
+        ConnectionAborted,
+        WouldBlock,
+        TimedOut,
+        OutOfMemory,
+    ] {
+        assert!(retry_accept(&Error::from(kind)));
+    }
+    assert!(retry_accept(&Error::from_raw_os_error(24)));
+    assert!(!retry_accept(&Error::from(InvalidInput)));
+}
+
+#[tokio::test]
+async fn dashboard_revocation_interrupts_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Authority::initialize(&dir.path().join("ca")).unwrap();
+    let cert = ca
+        .issue(
+            Identity::generate(PeerId::new("A").unwrap())
+                .unwrap()
+                .public(),
+        )
+        .unwrap();
+    let (active, started) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(until_revoked(ca.revocations.subscribe(), async {
+        active.send(()).unwrap();
+        std::future::pending::<()>().await
+    }));
+    started.await.unwrap();
+    ca.revoke(&cert).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
 }

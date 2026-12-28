@@ -1467,3 +1467,27 @@ fn page_receipts_require_contiguous_progress_at_issue_and_ack() {
     db.room_request(&b, ack(&recovered)).unwrap();
     assert_eq!(cursor(), 7);
 }
+
+#[test]
+fn periodic_prune_bounds_writes_and_retains_active_journal() {
+    let (dir, mut db, mut a) = fixture();
+    db.room_request_verified(&a, request(message()), |_, _, _| true)
+        .unwrap();
+    let sql = raw(&dir);
+    sql.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<520)
+        INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,created_at_ms)
+        SELECT 'local','local:A:a',NULL,'T0','hub','submitted','',0 FROM n;").unwrap();
+    a.now_ms = 31 * 86400000;
+    for expected in [512, 8, 0] {
+        assert_eq!(
+            db.prune_batch(&a).unwrap()["counts"]["delivery_journal"],
+            expected
+        );
+    }
+    assert_eq!(
+        sql.query_row("SELECT seq FROM delivery_journal", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        1
+    );
+}

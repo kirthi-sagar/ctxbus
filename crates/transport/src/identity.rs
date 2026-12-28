@@ -108,6 +108,7 @@ pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub struct Authority {
+    pub(crate) revocations: tokio::sync::watch::Sender<()>,
     pub(crate) root: Vec<u8>,
     issuer: Issuer<'static, KeyPair>,
     pub(crate) dir: PathBuf,
@@ -177,6 +178,7 @@ impl Authority {
         };
         Ok(Self {
             root,
+            revocations: tokio::sync::watch::channel(()).0,
             issuer: Issuer::new(params, key),
             dir: dir.into(),
         })
@@ -272,6 +274,7 @@ impl Authority {
             let (stored, _): ([u8; 32], i64) = decode(&fs::read(&path)?)?;
             if stored == *key {
                 fs::rename(&path, path.with_extension("revoked"))?;
+                self.revocations.send_replace(());
             }
         }
         Ok(())
@@ -279,6 +282,7 @@ impl Authority {
     pub fn revoke(&self, cert: &[u8]) -> Result<()> {
         let file = self.dir.join(canonical::digest(cert));
         fs::rename(&file, file.with_extension("revoked"))?;
+        self.revocations.send_replace(());
         let next = file.with_extension("next");
         if next.try_exists()? {
             self.revoke(&fs::read(next)?)?;
@@ -312,6 +316,21 @@ fn roots(root: &[u8]) -> Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(root.to_vec()))?;
     Ok(roots)
+}
+pub(crate) fn validate_client_leaf(root: &[u8], cert: &[u8]) -> Result<()> {
+    rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots(root)?),
+        ring_provider(),
+    )
+    .build()
+    .map_err(|_| Failure::Auth)?
+    .verify_client_cert(
+        &CertificateDer::from(cert),
+        &[],
+        rustls::pki_types::UnixTime::now(),
+    )
+    .map_err(|_| Failure::Auth)?;
+    Ok(())
 }
 pub(crate) fn tls(root: &[u8], id: &Identity, cert: Option<&[u8]>) -> Result<ClientConfig> {
     let cfg = ClientConfig::builder_with_provider(ring_provider())

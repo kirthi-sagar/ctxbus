@@ -46,7 +46,15 @@ type Entry = (RoomId, Vec<(String, i64)>);
 fn phase_of(entry: &Entry) -> &str {
     entry.1.last().map_or("", |x| x.0.as_str())
 }
+const HISTORY: usize = 32;
+const MAX_ENTRIES: usize = 4096;
+
+fn sequence(id: &str) -> Option<u64> {
+    id.rsplit(':').nth(2)?.parse().ok()
+}
+
 pub(super) struct Delivery {
+    message_prefix: BTreeMap<RoomId, u64>,
     path: PathBuf,
     _lock: Option<fs::File>,
     entries: BTreeMap<String, Entry>,
@@ -76,6 +84,7 @@ impl Delivery {
         let mut d = Self {
             path,
             _lock: None,
+            message_prefix: Default::default(),
             entries: BTreeMap::new(),
             attempted: Default::default(),
         };
@@ -87,7 +96,12 @@ impl Delivery {
         uninstall::check(&h.dir.join(&lock))?;
         d._lock = Some(h.lock(&lock)?);
         if d.path.try_exists()? {
-            let saved: BTreeMap<String, Entry> = serde_json::from_slice(&fs::read(&d.path)?)?;
+            let mut data: Value = serde_json::from_slice(&fs::read(&d.path)?)?;
+            if data.get("message_prefix").is_some() {
+                d.message_prefix = serde_json::from_value(data["message_prefix"].take())?;
+                data = data["entries"].take();
+            }
+            let saved: BTreeMap<String, Entry> = serde_json::from_value(data)?;
             for (id, entry) in saved {
                 let id = match id.parse::<u64>() {
                     Ok(seq) => key(&entry.0, Bell::message(seq)),
@@ -107,24 +121,69 @@ impl Delivery {
                 entry.1.push(("cleared".into(), now()));
             }
         }
-        if o.clear_pending_paste {
+        if d.compact() || o.clear_pending_paste {
             d.save()?;
         }
         Ok(d)
     }
+    // Only the room cursor acknowledges messages. Work invitations can appear
+    // out of sequence and must retain their exact generation, never a cursor.
+    fn compact(&mut self) -> bool {
+        let mut completed = Vec::new();
+        for (id, entry) in &self.entries {
+            if phase_of(entry) == "acknowledged"
+                && id.ends_with(":message:0")
+                && let Some(seq) = sequence(id)
+            {
+                let prefix = self.message_prefix.entry(entry.0.clone()).or_default();
+                *prefix = (*prefix).max(seq);
+                completed.push((seq, id.clone()));
+            }
+        }
+        let count = completed.len().saturating_sub(HISTORY);
+        if count == 0 {
+            return false;
+        }
+        completed.sort_unstable();
+        for (_, id) in completed.into_iter().take(count) {
+            self.entries.remove(&id);
+            self.attempted.remove(&id);
+        }
+        eprintln!("Direct compacted {count} acknowledged records, retaining room message cursors");
+        true
+    }
+    fn check_head(&self, room: &RoomId, head: u64) -> Result<()> {
+        if self.message_prefix.get(room).is_some_and(|s| *s > head)
+            || self
+                .entries
+                .iter()
+                .any(|(id, e)| &e.0 == room && sequence(id).is_some_and(|seq| seq > head))
+        {
+            return Err(format!("ALERT: {} head {head} precedes Direct journal. Check for a restored database and reconcile {} before restarting.",room.canonical(),self.path.display()).into());
+        }
+        Ok(())
+    }
     fn save(&self) -> Result<()> {
         if self._lock.is_some() {
-            persist(&self.path, &serde_json::to_vec(&self.entries)?)?
+            persist(
+                &self.path,
+                &serde_json::to_vec(
+                    &json!({"entries":self.entries,"message_prefix":self.message_prefix}),
+                )?,
+            )?
         }
         Ok(())
     }
     fn seen(&self, room: &RoomId, b: Bell) -> bool {
         let id = key(room, b);
         self.attempted.contains(&id)
-            || self
-                .entries
-                .get(&id)
-                .is_some_and(|e| matches!(phase_of(e), "submitted" | "acknowledged"))
+            || match self.entries.get(&id) {
+                Some(e) => matches!(phase_of(e), "submitted" | "acknowledged"),
+                None => {
+                    b.generation.is_none()
+                        && self.message_prefix.get(room).is_some_and(|s| b.seq <= *s)
+                }
+            }
     }
     pub(super) async fn next(
         &self,
@@ -155,6 +214,9 @@ impl Delivery {
         phase: &str,
     ) -> Result<()> {
         let seq = b.seq;
+        if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key(room, b)) {
+            return Err("Direct journal full. Inspect outstanding invitations and paused deliveries before restarting. No pending state was discarded.".into());
+        }
         self.attempted.insert(key(room, b));
         let entry = self
             .entries
@@ -164,6 +226,12 @@ impl Delivery {
             return Ok(());
         }
         entry.1.push((phase.to_owned(), now()));
+        if entry.1.len() > 16 {
+            entry.1.remove(0);
+        }
+        if phase == "acknowledged" {
+            self.compact();
+        }
         self.save()?;
         if self._lock.is_some()
             && source
@@ -184,6 +252,7 @@ impl Delivery {
         Ok(())
     }
     pub(super) async fn observe(&mut self, source: &mut Source, row: &Notification) -> Result<()> {
+        self.check_head(&row.room_id, row.head_seq)?;
         let applied = self
             .entries
             .iter()
@@ -315,8 +384,29 @@ impl Delivery {
             return Err(format!("{err}. {INSPECT}").into());
         }
         self.phase(source, room, b, "submitted").await?;
-        eprintln!("{display}");
+        eprintln!(
+            "{}",
+            live_log(o, seq, origin, room, payload.len(), &display)
+        );
         Ok(true)
+    }
+}
+
+fn live_log(
+    o: &Relay,
+    seq: u64,
+    origin: &str,
+    room: &RoomId,
+    bytes: usize,
+    display: &str,
+) -> String {
+    if o.log_prompts {
+        display.to_owned()
+    } else {
+        format!(
+            "Direct seq={seq} from={origin} channel={} bytes={bytes} phase=submitted",
+            room.canonical()
+        )
     }
 }
 

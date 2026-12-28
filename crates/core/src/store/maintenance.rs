@@ -647,6 +647,15 @@ impl Store {
 impl Store {
     /// Retire operational records only. Use the same predicates for preview and deletion.
     pub fn prune(&mut self, a: &CommitAuthority, dry_run: bool) -> Result<Value> {
+        self.prune_inner(a, dry_run, false)
+    }
+
+    /// Bound writes per transaction. Keep operator previews and manual sweeps exhaustive.
+    pub fn prune_batch(&mut self, a: &CommitAuthority) -> Result<Value> {
+        self.prune_inner(a, false, true)
+    }
+
+    fn prune_inner(&mut self, a: &CommitAuthority, dry_run: bool, bounded: bool) -> Result<Value> {
         self.write(a, |tx, p| {
             admin(p)?;
             if p.peer_id.as_str() != "T0" { return Err(Error::Denied); }
@@ -681,7 +690,17 @@ impl Store {
                     SELECT id FROM keep)")
             ] {
                 let action = if dry_run { "SELECT count(*) FROM" } else { "DELETE FROM" };
-                let sql = format!("{action} {table} WHERE {predicate}");
+                let sql = if bounded {
+                    // Delete only leaves of the inbox relation graph in a batch.
+                    // Keep the row until its failure metadata has also been retired.
+                    let guard = if table=="inbox_messages" {
+                        "AND NOT EXISTS (SELECT 1 FROM inbox_messages child WHERE child.related_message_id=inbox_messages.message_id)
+                         AND NOT EXISTS (SELECT 1 FROM cluster_meta WHERE meta_key='execution_failure:'||inbox_messages.message_id)"
+                    } else { "" };
+                    format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE ({predicate}) {guard} LIMIT 512)")
+                } else {
+                    format!("{action} {table} WHERE {predicate}")
+                };
                 let count = if dry_run {
                     tx.query_row(&sql, [cutoff], |r| r.get(0))?
                 } else {

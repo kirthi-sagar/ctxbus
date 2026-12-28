@@ -36,6 +36,7 @@ pub struct Session {
     network: Option<Network>,
     policy: Transport,
     profile_path: Option<PathBuf>,
+    profile_room: Option<RoomId>,
     execution: Option<String>,
     renewal: Option<RenewalTask>,
 }
@@ -246,6 +247,7 @@ impl Transport {
             network: None,
             policy: self,
             profile_path: None,
+            profile_room: None,
             execution: None,
             renewal: None,
         }
@@ -261,6 +263,7 @@ impl Transport {
             local: None,
             policy: self,
             profile_path: None,
+            profile_room: None,
             execution: None,
             renewal: None,
         })
@@ -389,8 +392,17 @@ pub fn update_profile(
     identity::replace_private(path, &encode(&profile)?)
 }
 
-fn stored_credentials(path: &Path, expected: &Credentials) -> Result<Credentials> {
+fn scoped_credentials(
+    path: &Path,
+    expected: &Credentials,
+    room: Option<&RoomId>,
+) -> Result<Credentials> {
     let profile = canonical::parse(&std::fs::read(path)?)?;
+    if let Some(room) = room
+        && serde_json::from_value::<RoomId>(profile["room"].clone())? != *room
+    {
+        return Err(Failure::Auth);
+    }
     let saved: Credentials = serde_json::from_value(profile["credentials"].clone())?;
     if saved.address != expected.address || saved.root != expected.root {
         return Err(Failure::Auth);
@@ -410,16 +422,20 @@ impl Session {
     pub fn managed(mut self, path: PathBuf) -> Result<Self> {
         let id = self.id.clone();
         let initial = self.credentials().ok_or(Failure::Protocol)?.clone();
+        let profile = canonical::parse(&std::fs::read(&path)?)?;
+        let room: Option<RoomId> = serde_json::from_value(profile["room"].clone())?;
+        self.profile_room = room.clone();
         self.profile_path = Some(path.clone());
         self.renewal = Some(RenewalTask(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(900)).await;
                 let result = async {
-                    let saved = stored_credentials(&path, &initial)?;
+                    let saved = scoped_credentials(&path, &initial, room.as_ref())?;
                     if leaf_expiry_ms(&saved.certificate)? - now() > RENEW_WINDOW_MS {
                         return Ok(());
                     }
                     let mut worker = Transport::default().connect(saved, id.clone())?;
+                    worker.profile_room = room.clone();
                     worker.profile_path = Some(path.clone());
                     worker.renew_if_due().await
                 }
@@ -452,7 +468,7 @@ impl Session {
             return Ok(());
         }
         if let Some(path) = &self.profile_path {
-            let saved = stored_credentials(path, current)?;
+            let saved = scoped_credentials(path, current, self.profile_room.as_ref())?;
             if saved.certificate != current.certificate {
                 self.install(saved.certificate)?;
             }
@@ -515,6 +531,10 @@ impl Session {
             },
             &self.id,
         )?;
+        #[cfg(test)]
+        {
+            n.drop_quic_reply = old.drop_quic_reply.clone();
+        }
         n.retry = old.retry;
         n.failures = old.failures;
         self.network = Some(n);
@@ -580,6 +600,50 @@ impl Session {
         local::request(path, data).await
     }
     async fn exchange(&mut self, op: Op) -> Result<Reply> {
+        let result = self.exchange_current(&op).await;
+        if !matches!(result, Err(Failure::Auth)) {
+            return result;
+        }
+        let safe = match &op {
+            Op::Profile | Op::Poll { .. } | Op::RoomMore { .. } | Op::Send(_) | Op::Renew => true,
+            Op::Room { request, .. } => server::pageable(request) || replayable(request),
+            _ => false,
+        };
+        let (Some(path), Some(old)) = (&self.profile_path, self.credentials()) else {
+            return result;
+        };
+        if !safe || self.profile_room.is_none() {
+            return result;
+        }
+        let saved = scoped_credentials(path, old, self.profile_room.as_ref())?;
+        if saved.certificate == old.certificate
+            || leaf_expiry_ms(&saved.certificate)? < leaf_expiry_ms(&old.certificate)?
+        {
+            return result;
+        }
+        identity::validate_client_leaf(&old.root, &saved.certificate)?;
+        // TLS matches the leaf to our unchanged signing identity. The hub
+        // still checks registration and revocation on the single retry.
+        self.install(saved.certificate)?;
+        if matches!(op, Op::Renew)
+            && leaf_expiry_ms(&self.credentials().ok_or(Failure::Protocol)?.certificate)? - now()
+                > RENEW_WINDOW_MS
+        {
+            // A concurrent rotation already renewed the leaf. Confirm that the
+            // hub accepts it before treating the renewal as successful.
+            if let Reply::Profile { .. } = self.attempt(Op::Profile).await? {
+                return Ok(Reply::Leaf(
+                    self.credentials()
+                        .ok_or(Failure::Protocol)?
+                        .certificate
+                        .clone(),
+                ));
+            }
+            return Err(Failure::Auth);
+        }
+        self.attempt(op).await
+    }
+    async fn exchange_current(&mut self, op: &Op) -> Result<Reply> {
         // Busy is a definite pre-admission refusal. An ambiguous fallback stays uncertain.
         for delay in [100, 400] {
             match self.attempt(op.clone()).await {
@@ -587,7 +651,7 @@ impl Session {
                 result => return result,
             }
         }
-        self.attempt(op).await
+        self.attempt(op.clone()).await
     }
     async fn attempt(&mut self, op: Op) -> Result<Reply> {
         let mutation = match &op {
@@ -1128,6 +1192,14 @@ fn key_mutation(request: store::RoomRequest, id: MessageId) -> store::RoomReques
         other => other,
     }
 }
+fn replayable(request: &store::RoomRequest) -> bool {
+    use store::RoomRequest::*;
+    match request {
+        InChannel { request, .. } => replayable(request),
+        Once { .. } | Submit { .. } | ClaimOp { .. } | RunnerFinish { .. } | AckPage { .. } => true,
+        _ => false,
+    }
+}
 fn mutation_id(request: &store::RoomRequest) -> Option<String> {
     use store::RoomRequest::*;
     match request {
@@ -1377,11 +1449,12 @@ mod tests {
         let path = dir.path().join("owner.remote");
         identity::replace_private(
             &path,
-            &encode(&serde_json::json!({"credentials":initial,"label":"keep"})).unwrap(),
+            &encode(&serde_json::json!({"credentials":initial,"label":"keep","room":reg.room}))
+                .unwrap(),
         )
         .unwrap();
         let open = || {
-            let credentials = stored_credentials(&path, &initial).unwrap();
+            let credentials = scoped_credentials(&path, &initial, Some(&reg.room)).unwrap();
             let mut session = Transport::default()
                 .connect(credentials, id.clone())
                 .unwrap()
@@ -1392,10 +1465,29 @@ mod tests {
             n.retry = Some(Instant::now() + Duration::from_secs(300));
             session
         };
+        let mut stale = open();
         let mut session = open();
         session.rotate().await.unwrap();
         let cert = session.credentials().unwrap().certificate.clone();
         assert_ne!(cert, initial.certificate);
+        update_profile(&path, |v| {
+            v["room"] = serde_json::json!("elsewhere:A:a");
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(stale.profile().await, Err(Failure::Auth)));
+        assert_eq!(
+            stale.credentials().unwrap().certificate,
+            initial.certificate
+        );
+        update_profile(&path, |v| {
+            v["room"] = serde_json::json!(reg.room);
+            Ok(())
+        })
+        .unwrap();
+        stale.profile().await.unwrap();
+        assert_eq!(stale.credentials().unwrap().certificate, cert);
+        drop(stale);
         drop(session);
         let mut session = open();
         assert_eq!(session.credentials().unwrap().certificate, cert);
@@ -1459,6 +1551,8 @@ mod tests {
         assert_eq!(result["version"], 3);
         assert!(result.get("value_json").is_none());
         assert_eq!(pending(), 0);
+        hub.revoke(&cert).unwrap();
+        assert!(matches!(session.profile().await, Err(Failure::Auth)));
     }
     #[tokio::test]
     async fn ipc_group_reuses_durable_id_after_lost_reply() {

@@ -51,7 +51,7 @@ pub async fn serve(
     };
     let board = h.board()?;
     let hub = Hub::with_backend(Arc::new(board.0.clone()), h.ca()?, root());
-    let lanes = transport::Listeners::bind(hub.clone(), lan).await?;
+    let mut lanes = transport::Listeners::bind(hub.clone(), lan).await?;
     let addr = lanes.address;
     private_write(&h.dir.join("address"), addr.to_string().as_bytes())?;
     let mut dashboard_url = None;
@@ -81,11 +81,11 @@ pub async fn serve(
         dashboard_url = Some(format!("{url}/#{}", s.token()));
         let credentials = s.clone();
         hub.dashboard_rotation(move || Ok(format!("{url}/#{}", credentials.rotate()?)))?;
-        Some((listener, s.router(), Arc::new(h.ca()?)))
+        Some((listener, s.router(), hub.clone()))
     };
     let dashboard = async move {
         match web {
-            Some((l, app, ca)) => transport::serve_dashboard(l, app, ca).await,
+            Some((l, app, hub)) => hub.serve_dashboard(l, app).await,
             None => std::future::pending().await,
         }
     };
@@ -122,6 +122,7 @@ pub async fn serve(
     tokio::select! {
         biased;
         r=transport::local::serve(&socket,hub)=>r?,
+        r=lanes.supervise_https()=>r?,
         r=control=>r?,
         r=dashboard=>r?,
         r=maintenance=>r?,

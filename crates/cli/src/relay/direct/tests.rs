@@ -569,3 +569,45 @@ async fn legacy_ack_does_not_suppress_mark_or_expired_generation() {
     }
     assert_eq!(pane.enters.get(), 2);
 }
+
+#[test]
+fn compact_prefix_preserves_pauses_and_detects_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(dir.path());
+    let o = options(&[]);
+    let room = fixtures::room();
+    let mut d = Delivery::open(&h, &root(), &o).unwrap();
+    for seq in 1..=100 {
+        let phase = if seq == 2 {
+            "paused_taint"
+        } else {
+            "acknowledged"
+        };
+        d.entries.insert(
+            key(&room, Bell::message(seq)),
+            (room.clone(), vec![(phase.into(), 1)]),
+        );
+    }
+    assert!(d.compact());
+    d.save().unwrap();
+    drop(d);
+    let d = Delivery::open(&h, &root(), &o).unwrap();
+    assert_eq!(d.entries.len(), HISTORY + 1);
+    assert!(d.seen(&room, Bell::message(1)));
+    assert!(!d.seen(&room, Bell::message(2)));
+    assert!(!d.seen(
+        &room,
+        Bell {
+            generation: Some(0),
+            ..Bell::message(1)
+        }
+    ));
+    assert!(d.check_head(&room, 99).is_err());
+    d.check_head(&room, 100).unwrap();
+    let line = live_log(&o, 1, "T2", &room, 6, "secret");
+    assert!(!line.contains("secret") && line.contains("bytes=6 phase=submitted"));
+    assert_eq!(
+        live_log(&options(&["--log-prompts"]), 1, "T2", &room, 6, "secret"),
+        "secret"
+    );
+}

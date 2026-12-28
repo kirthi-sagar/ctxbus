@@ -445,7 +445,7 @@ impl Writer {
             ticks += 1;
             if ticks == 121 {
                 ticks = 1;
-                if let Err(e) = self.execute(Priority::P2, |db, a| db.prune(a, false)).await {
+                if let Err(e) = self.execute(Priority::P2, |db, a| db.prune_batch(a)).await {
                     tracing::warn!(%e,"retention pruning failed; retrying next hour");
                 }
             }

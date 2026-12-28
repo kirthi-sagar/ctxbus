@@ -415,6 +415,9 @@ pub struct Relay {
     /// Inspect and clear any unsent text in the pane before authorizing a retry.
     #[arg(long)]
     pub clear_pending_paste: bool,
+    /// Echo full Direct prompts to stderr. Logs may contain private content.
+    #[arg(long)]
+    pub log_prompts: bool,
     /// Exact tmux pane ID, e.g. %3. Omit only for a policy preview.
     #[arg(long, required_unless_present = "dry_run")]
     pub pane: Option<String>,
