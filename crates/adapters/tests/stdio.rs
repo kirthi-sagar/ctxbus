@@ -21,6 +21,14 @@ async fn main() {
         )
         .unwrap();
         conflict(&mut db, &root);
+        let mut external = message();
+        external.taint_level = TaintLevel::UntrustedExternal;
+        external.payload.text = "external evidence".into();
+        id.sign_envelope(&mut external).unwrap();
+        db.commit(&root, &external, |_, data, sig| {
+            ctxbus_transport::verify(&id.public(), data, sig)
+        })
+        .unwrap();
         join(&mut db, &root, "T3", "B:b");
         grant(&mut db, &root, &root, &"B:b".parse().unwrap());
         let terminal = Terminal::attach(Writer::start(db, root.peer_id).unwrap(), id)
@@ -115,6 +123,20 @@ async fn exercise(inline: bool) {
         assert!(c.schemas.get(name).is_none());
         c.schemas[name] = schema.clone();
     }
+    let source = c.tool("poll", json!({"query":"external evidence"})).await;
+    let parent = source["entries"][0]["seq"].as_u64().unwrap();
+    c.tool(
+        "send",
+        json!({"text":"quoted material","reply_to_seq":parent}),
+    )
+    .await;
+    let page = c.tool("poll", json!({"after_seq":parent})).await;
+    assert!(
+        page["entries"][0]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("<untrusted_external_data")
+    );
     let args = json!({"text":"amber notebook","message_id":MessageId::fresh(),"intent":"review","diff_ref":"git:a1","reply_to":"A:a","correlation_id":"job"});
     let sent = c.tool("send", args.clone()).await;
     assert!(sent["display_block"].is_string());

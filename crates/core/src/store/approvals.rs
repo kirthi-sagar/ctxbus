@@ -186,7 +186,7 @@ impl Store {
         note: &str,
     ) -> Result<Value> {
         let session = self.session;
-        const PENDING:&str="SELECT d.room_id,d.payload_digest FROM approval_decisions d JOIN work_items w USING(seq)
+        const PENDING:&str="SELECT d.room_id,d.payload_digest,w.visibility FROM approval_decisions d JOIN work_items w USING(seq)
                 WHERE d.workspace_id=?1 AND seq=?2 AND d.state='pending' AND w.state='accepted'";
         const FAIL_WORK: &str = "UPDATE work_items SET state='failed' WHERE seq=?1";
         const CANCEL_INTENT: &str =
@@ -194,15 +194,15 @@ impl Store {
         const DECIDE: &str = "UPDATE approval_decisions SET state=?2,approver=?3,reason=?4,decided_at_ms=?5 WHERE seq=?1";
         self.write(a, |tx, p| {
             operator(p)?;
-            let (room, expected): (String, String) = tx
+            let (room, expected, tier): (String, String, u8) = tx
                 .query_row(PENDING, params![p.room.workspace().as_str(), seq], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })
                 .optional()?
                 .ok_or(Error::Conflict)?;
             let note = reason(note);
             if !note.is_empty() {
-                session.guard(tx, a, &RoomId::parse(&room)?, None)?;
+                session.guard_detail(tx, a, &RoomId::parse(&room)?, tier)?;
             }
             let state = if let Some(digest) = digest {
                 if operator::held(tx, &room)? {
@@ -246,19 +246,19 @@ impl Store {
                 "rejected" => "patch_rejected",
                 _ => return Err(Error::Invalid("patch decision")),
             };
-            let room: String = tx
+            let (room,tier): (String,u8) = tx
                 .query_row(
-                    "SELECT s.room_id FROM staged_patches s JOIN work_items w USING(seq)
+                    "SELECT s.room_id,w.visibility FROM staged_patches s JOIN work_items w USING(seq)
                 WHERE s.workspace_id=?1 AND seq=?2 AND s.state='staged' AND s.patch_sha256=?3
                 AND (?4='rejected' OR (w.state='completed' AND w.generation=s.generation))",
                     params![p.room.workspace().as_str(), seq, sha, state],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?
                 .ok_or(Error::Conflict)?;
             let note = reason(note);
             if !note.is_empty() {
-                session.guard(tx, a, &RoomId::parse(&room)?, None)?;
+                session.guard_detail(tx, a, &RoomId::parse(&room)?, tier)?;
             }
             tx.execute(
                 "UPDATE staged_patches SET state=?2,reviewer=?3,decided_at_ms=?4 WHERE seq=?1",

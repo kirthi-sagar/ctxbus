@@ -895,10 +895,302 @@ fn stage_requires_current_class_b_lease_and_preserves_review_history() {
             db.prune(&a, false).unwrap()["counts"]["delivery_journal"],
             0
         );
+        restricted_parent(&mut db, &a);
+        assert!(matches!(
+            db.decide_patch(&a, seq, &sha, "rejected", "hidden"),
+            Err(Error::FlowDenied { .. })
+        ));
         db.decide_patch(&a, seq, &sha, "rejected", "").unwrap();
         assert_eq!(
             db.prune(&a, false).unwrap()["counts"]["delivery_journal"],
             2
         );
     }
+}
+
+fn restricted_parent(db: &mut Store, a: &store::CommitAuthority) -> Seq {
+    let mut secret = fact("secret", "hidden", 0);
+    secret.visibility_tier = Some(AccessTier::RoomOwner);
+    db.put_fact(a, secret).unwrap();
+    db.snapshot(&a.peer_id, &room()).unwrap();
+    submit(db, a, &message()).unwrap().seq
+}
+
+#[test]
+fn inherited_visibility_survives_projection_reopen_and_archive() {
+    let (dir, mut db, a) = fixture();
+    let reg = peer("owner", "A:a", AccessTier::RoomOwner);
+    db.register_peer(&a, &reg).unwrap();
+    let owner = auth(&reg);
+    let member = join(&mut db, &a, "member", "A:a");
+    let parent = restricted_parent(&mut db, &a);
+    let mut e = message();
+    e.origin_peer_id = owner.peer_id.clone();
+    e.access_tier = reg.tier;
+    e.set_reply_parent(parent).unwrap();
+    let mut targeted = message();
+    targeted.origin_peer_id = owner.peer_id.clone();
+    targeted.access_tier = reg.tier;
+    targeted.set_reply_parent(parent).unwrap();
+    targeted.target_peer_id = Some(member.peer_id.clone());
+    let seq = db
+        .room_request_verified(&owner, request(e), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let sql = raw(&dir);
+    let tiers: (u8, u8, u8) = sql
+        .query_row(
+            "SELECT visibility_tier, json_extract(payload_json,'$.audit.visibility'), visibility
+         FROM context_events JOIN work_items USING(seq) WHERE seq=?1",
+            [seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(tiers, (1, 1, 1));
+    assert!(matches!(
+        submit(&mut db, &owner, &targeted),
+        Err(Error::Denied)
+    ));
+    assert_eq!(db.head().unwrap(), seq);
+
+    for _ in 0..2 {
+        assert_eq!(
+            db.events_after(&a.peer_id, &room(), parent, 1)
+                .unwrap()
+                .events[0]
+                .visibility_tier,
+            AccessTier::RoomOwner
+        );
+        assert!(
+            db.events_after(&member.peer_id, &room(), parent, 1)
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        let n = db
+            .room_request(
+                &member,
+                R::Notifications {
+                    only: Some(room()),
+                    after: None,
+                    max_hops: 6,
+                },
+            )
+            .unwrap();
+        assert!(n[0]["latest"].is_null() && n[0]["claimable_work_seq"].is_null());
+        let list = db
+            .room_request(
+                &member,
+                R::Work {
+                    action: WorkAction::List,
+                    seq: None,
+                    token: None,
+                },
+            )
+            .unwrap();
+        assert!(list["items"].as_array().unwrap().is_empty());
+        assert!(
+            db.room_request(
+                &member,
+                R::Journal {
+                    seq: Some(seq),
+                    before_id: None
+                }
+            )
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty()
+        );
+        db.verify_chain().unwrap();
+        drop(db);
+        db = reopen(&dir);
+    }
+    let work = |action, token| R::Work {
+        action,
+        seq: Some(seq),
+        token,
+    };
+    let claim = db
+        .room_request(&owner, work(WorkAction::Claim, None))
+        .unwrap();
+    db.room_request(
+        &owner,
+        work(
+            WorkAction::Complete,
+            Some(claim["lease_token"].as_str().unwrap().into()),
+        ),
+    )
+    .unwrap();
+    let head = db.verify_chain().unwrap();
+    db.archive(&a, seq).unwrap();
+    assert_eq!(db.verify_chain().unwrap(), head);
+    assert!(
+        db.room_request(
+            &member,
+            R::Journal {
+                seq: Some(seq),
+                before_id: None
+            }
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn causal_external_reply_cannot_be_automated() {
+    let (dir, mut db, a) = fixture();
+    let mut reg = peer("manual", "A:a", AccessTier::Member);
+    reg.mode = DeliveryMode::Manual;
+    db.register_peer(&a, &reg).unwrap();
+    let mut m = message();
+    m.origin_peer_id = reg.id.clone();
+    m.access_tier = reg.tier;
+    m.delivery_mode = reg.mode;
+    m.taint_level = TaintLevel::UntrustedExternal;
+    let mut parent = submit(&mut db, &auth(&reg), &m).unwrap().seq;
+    for _ in 0..2 {
+        let mut reply = message();
+        reply.set_reply_parent(parent).unwrap();
+        let seq = submit(&mut db, &a, &reply).unwrap().seq;
+        let ev = &db
+            .events_after(&a.peer_id, &room(), parent, 1)
+            .unwrap()
+            .events[0];
+        assert_eq!(ev.taint_level, TaintLevel::UntrustedExternal);
+        assert_eq!(ev.payload["audit"]["taint"], "untrusted_external");
+        assert!(raw(&dir).prepare("SELECT 1 FROM inbox_messages WHERE created_seq=?1 AND json_extract(payload_json,'$.taint_level')='untrusted_external' AND auto_reply_allowed=0").unwrap().exists([seq]).unwrap());
+        assert!(
+            db.room_request(
+                &a,
+                R::Work {
+                    action: WorkAction::Mark,
+                    seq: Some(seq),
+                    token: None
+                }
+            )
+            .is_err()
+        );
+        db.verify_chain().unwrap();
+        parent = seq;
+    }
+}
+
+#[test]
+fn restricted_journal_prose_is_denied_but_markers_survive() {
+    let (_dir, mut db, a) = fixture();
+    let seq = submit(&mut db, &a, &message()).unwrap().seq;
+    let private = restricted_parent(&mut db, &a);
+    let phase = |seq, detail: &str| R::RecordPhase {
+        seq,
+        phase: "prepared".into(),
+        mode: "direct".into(),
+        detail: detail.into(),
+    };
+    assert!(matches!(
+        db.room_request(&a, phase(seq, "secret")),
+        Err(Error::FlowDenied { .. })
+    ));
+    db.room_request(&a, phase(seq, "")).unwrap();
+    db.room_request(&a, phase(private, "safe")).unwrap();
+    let b = join(&mut db, &a, "B", "A:a");
+    let mut caps = acl::Capabilities::FULL;
+    caps.send = false;
+    db.grant_room_access(&a, &b.peer_id, &room(), AccessTier::Member, caps)
+        .unwrap();
+    assert!(matches!(
+        db.room_request(&b, phase(seq, "note")),
+        Err(Error::Denied)
+    ));
+    db.room_request(&b, phase(seq, "")).unwrap();
+}
+
+#[test]
+fn restricted_approval_reason_cannot_widen() {
+    let (_dir, mut db, a) = fixture();
+    let seq = db
+        .room_request_verified(&a, intent("external_approval", "direct"), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    restricted_parent(&mut db, &a);
+    assert!(matches!(
+        db.decide_approval(&a, seq, None, "hidden"),
+        Err(Error::FlowDenied { .. })
+    ));
+    db.decide_approval(&a, seq, None, "").unwrap();
+}
+
+#[test]
+fn historical_policy_diagnostic_is_read_only() {
+    let (dir, mut db, a) = fixture();
+    let seq = db
+        .room_request_verified(&a, request(message()), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    drop(db);
+    let sql = raw(&dir);
+    sql.execute_batch("DROP TRIGGER immutable_events").unwrap();
+    sql.execute(
+        "UPDATE context_events SET visibility_tier=1,taint_level='untrusted_external' WHERE seq=?1",
+        [seq],
+    )
+    .unwrap();
+    drop(sql);
+    let path = dir.path().join("bus.db");
+    let before = std::fs::read(&path).unwrap();
+    let db = Store::open_readonly(
+        &path,
+        store::StoreConfig {
+            workspace: WorkspaceId::default(),
+            now_ms: a.now_ms,
+        },
+    )
+    .unwrap();
+    let counts = db.audit_visibility_mismatches().unwrap();
+    assert_eq!(
+        counts,
+        serde_json::json!({"event_visibility":1,"event_taint":1,"work_visibility":1})
+    );
+    assert!(db.verify_chain().is_err());
+    drop(db);
+    assert_eq!(before, std::fs::read(path).unwrap());
+}
+
+#[test]
+fn runner_detail_cannot_widen_a_restricted_read() {
+    let (_dir, mut db, a) = fixture();
+    let seq = db
+        .room_request_verified(&a, intent("read_only", "runner"), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    db.room_request(
+        &a,
+        R::ClaimOp {
+            seq,
+            claim_op_id: "claim".into(),
+            token_hash: canonical::digest("token"),
+        },
+    )
+    .unwrap();
+    restricted_parent(&mut db, &a);
+    let state = |detail: &str| R::RunnerState {
+        seq,
+        token: "token".into(),
+        generation: 1,
+        attempt_state: "running".into(),
+        process_state: "alive".into(),
+        detail: detail.into(),
+    };
+    assert!(matches!(
+        db.room_request(&a, state("hidden")),
+        Err(Error::FlowDenied { .. })
+    ));
+    db.room_request(&a, state("")).unwrap();
 }

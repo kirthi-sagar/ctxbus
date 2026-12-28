@@ -135,12 +135,12 @@ fn inherit_reply(
         return Err(Error::Denied);
     }
     let access = policy(tx, p, &e.to_room)?;
-    let (id, hops, limit, tier, correlation): (String, u16, u16, u8, Option<String>) = tx
+    let (id, hops, limit, tier, correlation, taint): (String, u16, u16, u8, Option<String>, String) = tx
         .query_row(
-            "SELECT event_id,hop_count,max_hops,visibility_tier,correlation_id FROM context_events
+            "SELECT event_id,hop_count,max_hops,visibility_tier,correlation_id,taint_level FROM context_events
         WHERE workspace_id=?1 AND room_id=?2 AND seq=?3 AND event_kind IN ('user_input','reply')",
             params![e.workspace_id.as_str(), e.to_room.canonical(), seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?
         .ok_or(Error::Denied)?;
@@ -154,6 +154,7 @@ fn inherit_reply(
         ev.correlation_id = Some(CorrelationId::new(&parent)?);
     }
     ev.visibility_tier = ev.visibility_tier.min(tier);
+    ev.taint_level = ev.taint_level.combine(taint.parse()?);
     ev.hop_count = ev.hop_count.max(hops + 1);
     ev.max_hops = ev.max_hops.min(limit);
     if ev.hop_count > ev.max_hops {
@@ -272,6 +273,15 @@ pub(super) fn append(
     p: &Principal,
     d: Draft<'_>,
 ) -> Result<CommitOutcome> {
+    Ok(append_event(tx, auth, p, d)?.0)
+}
+
+fn append_event(
+    tx: &Transaction<'_>,
+    auth: &CommitAuthority,
+    p: &Principal,
+    mut d: Draft<'_>,
+) -> Result<(CommitOutcome, ContextEvent)> {
     let seq = counter(tx, "head_seq")?
         .checked_add(1)
         .ok_or(Error::Overflow)?;
@@ -319,6 +329,14 @@ pub(super) fn append(
     }
     if let Some(e) = env {
         inherit_reply(tx, p, e, &mut ev)?;
+        // Project effective policy without changing signed bytes or the retry hash.
+        d.data["taint_level"] = object!(ev.taint_level);
+        if let Some(id) = &e.target_peer_id
+            && !policy(tx, &principal(tx, id)?, &e.to_room)?
+                .readable(&e.to_room, ev.visibility_tier)
+        {
+            return Err(Error::Denied);
+        }
         if e.event_kind == EventKind::UserInput {
             exchange(tx, auth, &ev, e.delivery_mode == DeliveryMode::Manual)?;
         }
@@ -345,7 +363,7 @@ pub(super) fn append(
             p.room.canonical(),
             p.tier as u8,
             d.kind.as_str(),
-            d.taint.as_str(),
+            ev.taint_level.as_str(),
             ev.relation.as_ref().map(json).transpose()?,
             json(&ev.causal_parents)?,
             json(&ev.affected_paths)?,
@@ -360,7 +378,7 @@ pub(super) fn append(
             ev.correlation_id.as_ref().map(|x| x.as_str()),
             ev.observed_seq,
             ev.reasoned_seq,
-            d.visibility as u8
+            ev.visibility_tier as u8
         ],
     )?;
     let outcome = CommitOutcome {
@@ -386,7 +404,7 @@ pub(super) fn append(
     )?;
     set_meta(tx, "head_seq", seq, auth.now_ms)?;
     set_meta(tx, "head_hash", &ev.event_hash, auth.now_ms)?;
-    Ok(outcome)
+    Ok((outcome, ev))
 }
 
 pub(super) fn decode(row: &rusqlite::Row<'_>) -> Result<ContextEvent> {
@@ -653,15 +671,9 @@ impl Store {
             if !access.readable(&e.to_room, visibility) {
                 return Err(Error::Denied);
             }
-            if let Some(id) = &e.target_peer_id
-                && !policy(tx, &principal(tx, id)?, &e.to_room)?.readable(&e.to_room, visibility)
-            {
-                return Err(Error::Denied);
-            }
             if e.payload.explicit_targets.iter().any(|t| t != &e.to_room) {
                 session.check_visibility(tx, &p.peer_id, &e.to_room, AccessTier::Restricted)?;
             }
-            let body = json(&data)?;
             let draft = Draft {
                 room: &e.to_room,
                 kind: e.event_kind,
@@ -676,11 +688,12 @@ impl Store {
                 }
                 r.apply(tx, p, auth, &e.to_room, session, Some(e))?;
             }
-            let out = append(tx, auth, p, draft)?;
-            enqueue(tx, auth, e, &body, out.seq, allow_auto)?;
+            let (out, event) = append_event(tx, auth, p, draft)?;
+            allow_auto &= event.taint_level != TaintLevel::UntrustedExternal;
+            enqueue(tx, auth, e, &event, allow_auto)?;
             if let Some(i) = intent {
                 work::mark(tx, p, auth, &e.to_room, session, out.seq)?;
-                i.insert(tx, auth, e, &out, &digest(json(&raw)?))?;
+                i.insert(tx, auth, &event, &out, &digest(json(&raw)?))?;
             }
             Ok(out)
         })?;
@@ -833,8 +846,7 @@ fn enqueue(
     tx: &Transaction<'_>,
     auth: &CommitAuthority,
     e: &Envelope,
-    body: &str,
-    seq: Seq,
+    event: &ContextEvent,
     allow_auto: bool,
 ) -> Result<()> {
     let control = e.relation.is_some_and(MessageRelation::control);
@@ -854,11 +866,11 @@ fn enqueue(
             if control { 0 } else { 2 },
             e.event_kind.as_str(),
             e.relation.as_ref().map(json).transpose()?,
-            body,
-            seq,
+            json(&event.payload["data"])?,
+            event.seq,
             auth.now_ms,
             e.origin_peer_id.as_str(),
-            e.correlation_id.as_str(),
+            event.correlation_id.as_ref().ok_or(Error::Schema)?.as_str(),
             target.map(|id| id.to_string()),
             allow_auto,
             auth.coordinator_epoch

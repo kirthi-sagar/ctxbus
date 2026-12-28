@@ -415,7 +415,19 @@ async fn paused_delivery(driver: &dyn TerminalDriver) {
         ),
     ] {
         let mut e = message(from, &b, text);
-        e.taint_level = taint;
+        if taint == TaintLevel::UntrustedExternal {
+            // The trusted sender replies with an internal draft to imported evidence.
+            let mut reg = fixtures::peer("manual", "A:a", AccessTier::Member);
+            reg.mode = DeliveryMode::Manual;
+            db.register_peer(&root, &reg).unwrap();
+            let manual = fixtures::auth(&reg);
+            let mut parent = message(&manual, &a, "external evidence");
+            parent.target_peer_id = None;
+            parent.delivery_mode = reg.mode;
+            parent.taint_level = taint;
+            let seq = fixtures::submit(&mut db, &manual, &parent).unwrap().seq;
+            e.set_reply_parent(seq).unwrap();
+        }
         let seq = fixtures::submit(&mut db, from, &e).unwrap().seq;
         let row = source.batch(Some(&room), 6).await.unwrap().remove(0);
         let mut cursor = Cursor::default();

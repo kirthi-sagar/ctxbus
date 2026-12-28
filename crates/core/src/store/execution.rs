@@ -77,12 +77,12 @@ impl Intent {
         &self,
         tx: &Transaction<'_>,
         a: &CommitAuthority,
-        e: &Envelope,
+        e: &ContextEvent,
         out: &CommitOutcome,
         hash: &str,
     ) -> Result<()> {
-        let ws = e.workspace_id.as_str();
-        let room = e.to_room.canonical();
+        let ws = e.room_id.workspace().as_str();
+        let room = e.room_id.canonical();
         tx.execute("INSERT INTO execution_intents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'submitted','none',?10,?10)",params![out.seq,ws,room,self.id,self.hash(hash)?,a.peer_id.as_str(),self.mode,self.effect,self.slash,a.now_ms])?;
         if self.effect == "external_approval" {
             let digest = approvals::payload_digest(tx, out.seq)?;
@@ -133,21 +133,32 @@ impl Store {
             .take(256)
             .collect();
         let session = self.session;
-        self.write(a,|tx,p|{
+        self.write(a, |tx,p| {
             let access=policy(tx,p,room)?;
-            if !access.capabilities.read || seq<=channels::joined(tx,&p.peer_id,room)?{return Err(Error::Denied)}
-            // Free-form notes are content. Fixed relay phase markers carry no prose.
-            if !detail.is_empty(){session.guard(tx,a,room,None)?;}
-            let n=tx.execute("INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms)
-            SELECT ?1,?2,?3,?4,'direct',?5,?6,e.taint_level,?7
-            FROM (SELECT ?1 AS workspace_id,?2 AS room_id,?3 AS seq) s
-            LEFT JOIN work_items w USING(workspace_id,room_id,seq)
-            LEFT JOIN context_events e USING(workspace_id,room_id,seq)
-            WHERE coalesce(w.visibility,e.visibility_tier)>=?8
-              AND (coalesce(w.origin,e.origin_peer_id)=?4 OR
-                coalesce(CASE WHEN w.seq IS NOT NULL THEN w.recipient ELSE json_extract(e.payload_json,'$.data.target_peer_id') END,?4)=?4)",
-            params![room.workspace().as_str(),room.canonical(),seq,p.peer_id.as_str(),phase,detail,a.now_ms,access.tier as u8])?;
-            if n!=1{return Err(Error::Denied)}
+            if !access.capabilities.read || seq<=channels::joined(tx,&p.peer_id,room)? ||
+                (!detail.is_empty() && !access.capabilities.send) {
+                return Err(Error::Denied);
+            }
+            let ws=room.workspace().as_str();
+            let name=room.canonical();
+            let id=p.peer_id.as_str();
+            let (tier,taint)=tx.query_row(
+                "SELECT coalesce(w.visibility,e.visibility_tier),e.taint_level
+                 FROM (SELECT ?1 AS workspace_id,?2 AS room_id,?3 AS seq) s
+                 LEFT JOIN work_items w USING(workspace_id,room_id,seq)
+                 LEFT JOIN context_events e USING(workspace_id,room_id,seq)
+                 WHERE coalesce(w.visibility,e.visibility_tier)>=?5
+                   AND (coalesce(w.origin,e.origin_peer_id)=?4 OR
+                     coalesce(CASE WHEN w.seq IS NOT NULL THEN w.recipient ELSE json_extract(e.payload_json,'$.data.target_peer_id') END,?4)=?4)",
+                params![ws,name,seq,id,access.tier as u8],
+                |r| Ok((r.get(0)?,r.get::<_,Option<String>>(1)?))
+            ).optional()?.ok_or(Error::Denied)?;
+            if !detail.is_empty() {
+                session.guard_detail(tx,a,room,tier)?;
+            }
+            tx.execute("INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms)
+                VALUES(?1,?2,?3,?4,'direct',?5,?6,?7,?8)",
+                params![ws,name,seq,id,phase,detail,taint,a.now_ms])?;
             Ok(object!({"recorded":true}))
         })
     }
@@ -341,10 +352,10 @@ impl Runner<'_> {
         let id = p.peer_id.as_str();
         // A late stop report can only describe the same generation. Never
         // overwrite a replacement owner's intent using a historic claim.
-        let (live, state, origin, mode, effect, prior) = tx
+        let (live, state, origin, mode, effect, prior, tier) = tx
             .query_row(
                 "SELECT coalesce(w.epoch=?8 AND w.until_ms>?9,0),w.state,w.origin,
-                    i.delivery_mode,i.effect_class,i.attempt_state
+                    i.delivery_mode,i.effect_class,i.attempt_state,w.visibility
              FROM work_items w JOIN execution_intents i USING(workspace_id,room_id,seq)
              WHERE w.workspace_id=?1 AND w.room_id=?2 AND w.seq=?3 AND w.owner=?4
                AND w.generation=?5 AND w.token_hash=?6 AND w.visibility>=?7
@@ -368,6 +379,7 @@ impl Runner<'_> {
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
                         r.get::<_, String>(5)?,
+                        r.get::<_, u8>(6)?,
                     ))
                 },
             )
@@ -429,7 +441,7 @@ impl Runner<'_> {
             .take(256)
             .collect::<String>();
         if !detail.is_empty() {
-            session.guard(tx, a, room, None)?;
+            session.guard_detail(tx, a, room, tier)?;
         }
         if matches!(self.attempt, "completed" | "failed") {
             tx.execute(

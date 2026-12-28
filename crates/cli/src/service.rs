@@ -533,6 +533,17 @@ pub async fn doctor(h: &Home) -> Result<()> {
         },
     )?;
     db.integrity_check()?;
+    let mismatches = db.audit_visibility_mismatches()?;
+    if mismatches
+        .as_object()
+        .is_some_and(|counts| counts.values().any(|n| n != 0))
+    {
+        h.emit(
+            output::doctor,
+            json!({"versions":versions,"healthy":false,"policy_mismatches":mismatches}),
+        )?;
+        return Err("History policy mismatch. Stop the hub, back up the workspace and investigate before resuming. No rows were repaired.".into());
+    }
     let verified = db.verify_chain()?;
     let wal = db.wal_stats()?;
     let ca = h.ca()?;
@@ -565,7 +576,7 @@ pub async fn doctor(h: &Home) -> Result<()> {
     let mut report = json!(hardware);
     report["cpu_description"] = json!(cpu::report(hardware.vcpus));
     h.emit(output::doctor,
-        json!({"versions":versions,"leaves":leaves,"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":report,"daemon_running":online,"lanes":lanes}),
+        json!({"versions":versions,"policy_mismatches":mismatches,"leaves":leaves,"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":report,"daemon_running":online,"lanes":lanes}),
     )?;
     if !reachable {
         return Err("transport health check failed".into());

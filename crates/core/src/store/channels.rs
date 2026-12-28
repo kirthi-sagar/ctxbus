@@ -354,6 +354,18 @@ impl ChannelSession {
         Ok(())
     }
 
+    // Journal readers inherit the audience of the backing work item or event.
+    pub(super) fn guard_detail(
+        self,
+        tx: &Transaction<'_>,
+        a: &CommitAuthority,
+        room: &RoomId,
+        tier: u8,
+    ) -> Result<()> {
+        self.guard(tx, a, room, None)?;
+        self.check_visibility(tx, &a.peer_id, room, tier.try_into()?)
+    }
+
     pub(super) fn guard(
         self,
         tx: &Transaction<'_>,

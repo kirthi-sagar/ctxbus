@@ -391,6 +391,15 @@ pub fn doctor(v: &Value) {
     if v.get("versions").is_none() && versions["mismatch"] == true {
         return;
     }
+    if let Some(counts) = v.get("policy_mismatches") {
+        println!(
+            "Retained history mismatches  event visibility {}  event taint {}  work visibility {}",
+            counts["event_visibility"], counts["event_taint"], counts["work_visibility"]
+        );
+        if v.get("verify_chain").is_none() {
+            return;
+        }
+    }
     for leaf in rows(&v["leaves"]) {
         let warning = if leaf["renewal"] == "ok" {
             ""

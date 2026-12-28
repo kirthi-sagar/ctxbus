@@ -153,6 +153,21 @@ impl Store {
         })?;
         Ok(hash)
     }
+    /// Compare retained projections in one read snapshot. Archived events have
+    /// no relational row and are checked separately by chain verification.
+    pub fn audit_visibility_mismatches(&self) -> Result<Value> {
+        let counts = self.db.query_row(
+            "SELECT count(*) FILTER (WHERE e.visibility_tier IS NOT json_extract(e.payload_json,'$.audit.visibility')),
+                    count(*) FILTER (WHERE e.taint_level IS NOT json_extract(e.payload_json,'$.audit.taint')),
+                    count(*) FILTER (WHERE w.seq IS NOT NULL AND w.visibility IS NOT e.visibility_tier)
+             FROM context_events e LEFT JOIN work_items w USING(workspace_id,room_id,seq)
+             WHERE e.workspace_id=?1",
+            [self.workspace.as_str()],
+            |r| Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?)),
+        )?;
+        Ok(object!({"event_visibility":counts.0,"event_taint":counts.1,"work_visibility":counts.2}))
+    }
+
     pub fn verify_chain(&self) -> Result<ArchiveAnchor> {
         self.verified_archive.replace(None);
         let boundary = (self.epoch()?, self.archive_anchor()?);

@@ -2329,3 +2329,26 @@ fn checkpoint_detects_rollback_fork_and_epoch_regression() {
     send("fork");
     assert!(!live(path));
 }
+
+#[test]
+fn doctor_reports_projection_mismatch_before_chain_failure() {
+    let h = Home::new();
+    h.ok(&[
+        "--as-peer",
+        "T0",
+        "send",
+        "--to",
+        "system:operator",
+        "audit visibility",
+    ]);
+    let path = h.root().join("local/bus.db");
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute_batch("DROP TRIGGER immutable_events; UPDATE context_events SET visibility_tier=0 WHERE event_kind='user_input'").unwrap();
+    drop(sql);
+    let before = fs::read(&path).unwrap();
+    let result = h.raw(&["--json", "doctor"]);
+    assert!(!result.status.success());
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["policy_mismatches"]["event_visibility"], 1);
+    assert_eq!(fs::read(path).unwrap(), before);
+}
