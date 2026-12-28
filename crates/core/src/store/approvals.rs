@@ -40,6 +40,86 @@ fn reason(text: &str) -> String {
         .take(256)
         .collect()
 }
+fn valid_patch_path(path: &str, token: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 4096
+        || path.chars().any(char::is_control)
+        || path.contains(token)
+    {
+        return false;
+    }
+    // A dot breaks generic token runs but remains valid in bearer, provider
+    // and field values. This also catches a secret component whose entropy
+    // would otherwise be diluted by surrounding directories.
+    let components = path.replace('/', ".");
+    if SecretScrubber.scrub_text(&components) != components {
+        return false;
+    }
+    // A slash can also be base64. Recheck suspicious runs with slashes
+    // intact. Neither dots nor backslashes can continue a base64 token.
+    for run in path.split(['.', '\\']).filter(|s| s.len() >= 32) {
+        let mut uppercase = false;
+        for part in run.split('/') {
+            let has_upper = part.bytes().any(|b| b.is_ascii_uppercase());
+            if part.len() >= 16 || part.contains(['+', '=']) || (uppercase && has_upper) {
+                if SecretScrubber.scrub_text(run) != run {
+                    return false;
+                }
+                break;
+            }
+            uppercase |= has_upper;
+        }
+    }
+    true
+}
+
+#[test]
+fn patch_paths_do_not_change_message_or_diff_scrubbing() {
+    for name in ["tmpnHIWw0", "tmpiRNHBW"] {
+        let path = format!("/private/tmp/.{name}/bus/workspaces/local/patches/13-1.patch");
+        for text in [format!("Review {path}"), format!("+path = {path}")] {
+            assert!(SecretScrubber.scrub_text(&text).contains("[REDACTED:"));
+        }
+        assert!(valid_patch_path(&path, "lease"));
+        assert!(valid_patch_path(
+            &format!("/long-parent-directory{path}"),
+            "lease"
+        ));
+    }
+}
+
+#[test]
+fn patch_paths_reject_secrets_and_invalid_metadata() {
+    let lease = "a".repeat(64);
+    for value in [
+        "-----BEGIN PRIVATE KEY-----",
+        "Bearer abc/def",
+        "sk-a/b",
+        "ghp_x",
+        "xoxb-y",
+        "api_key=a/b",
+        "password=x",
+        "access_token=x",
+        "lease_token=x",
+        "page_receipt=x",
+        "token_hash=x",
+        "secret=x",
+        "authorization: x",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
+        "AZ09bcDE12fgHI34/jkLM56noPQ78rsTU",
+        "AZ09bcDE12/fgHI34jkLM/56noPQ78rsTU",
+        &lease,
+        "control\nchar",
+    ] {
+        assert!(
+            !valid_patch_path(&format!("/repo/{value}/file"), &lease),
+            "{value}"
+        );
+    }
+    assert!(!valid_patch_path("", &lease));
+    assert!(!valid_patch_path(&"a".repeat(4097), &lease));
+}
+
 impl Store {
     pub(super) fn stage_patch(
         &mut self,
@@ -69,13 +149,8 @@ impl Store {
             || !hex(&base_commit_sha, 40)
             || !hex(&patch_sha256, 64)
             || !(1..=1048576).contains(&patch_bytes)
-            || [&repo_path, &patch_path].iter().any(|s| {
-                s.is_empty()
-                    || s.len() > 4096
-                    || s.chars().any(char::is_control)
-                    || s.contains(&token)
-                    || SecretScrubber.scrub_text(s) != **s
-            })
+            || !valid_patch_path(&repo_path, &token)
+            || !valid_patch_path(&patch_path, &token)
         {
             return Err(Error::Invalid("patch metadata"));
         }
