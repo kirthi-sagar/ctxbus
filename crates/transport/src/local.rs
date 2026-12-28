@@ -180,22 +180,55 @@ pub async fn serve(path: &Path, hub: Arc<Hub>) -> Result<()> {
         listener = next;
     }
 }
+#[cfg(unix)]
+async fn connect(path: &Path) -> Result<tokio::net::UnixStream> {
+    check_path(path)?;
+    private_dir(path.parent().ok_or(Failure::Auth)?)?;
+    let socket = tokio::net::UnixStream::connect(path).await?;
+    check(&socket)?;
+    Ok(socket)
+}
+#[cfg(windows)]
+async fn connect(path: &Path) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    validate_pipe(path)?;
+    let path = path.to_owned();
+    Ok(tokio::task::spawn_blocking(move || {
+        tokio::net::windows::named_pipe::ClientOptions::new().open(path)
+    })
+    .await
+    .map_err(|_| Failure::Offline)??)
+}
 pub(crate) async fn request(path: &Path, data: &[u8]) -> Result<Reply> {
-    #[cfg(unix)]
-    let mut socket = {
-        check_path(path)?;
-        private_dir(path.parent().ok_or(Failure::Auth)?)?;
-        let s = tokio::net::UnixStream::connect(path).await?;
-        check(&s)?;
-        s
-    };
-    #[cfg(windows)]
-    let mut socket = {
-        validate_pipe(path)?;
-        tokio::net::windows::named_pipe::ClientOptions::new().open(path)?
-    };
-    write(&mut socket, data).await?;
-    decode(&read(&mut socket).await?)
+    let mut socket = tokio::time::timeout(Duration::from_secs(5), connect(path))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "IPC connect timed out before send. Safe to retry.",
+            )
+        })??;
+    exchange(&mut socket, data, Duration::from_secs(20)).await
+}
+async fn exchange(
+    socket: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
+    data: &[u8],
+    read_limit: Duration,
+) -> Result<Reply> {
+    tokio::time::timeout(Duration::from_secs(5), write(socket, data))
+        .await
+        .map_err(|_| Failure::Uncertain("IPC write timed out".into()))??;
+    let bytes = tokio::time::timeout(read_limit, read(socket))
+        .await
+        .map_err(|_| Failure::Uncertain("IPC read timed out after send".into()))??;
+    decode(&bytes)
+}
+
+#[tokio::test]
+async fn stalled_ipc_reply_has_uncertain_outcome() {
+    let (mut client, mut server) = tokio::io::duplex(128);
+    let result = exchange(&mut client, b"request", Duration::from_millis(20)).await;
+    assert!(matches!(result,Err(Failure::Uncertain(reason)) if reason.contains("read timed out")));
+    assert_eq!(read(&mut server).await.unwrap(), b"request");
 }
 
 /// Called only in the short-lived Windows launcher, before spawning the hub.

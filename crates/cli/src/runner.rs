@@ -72,6 +72,7 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
             pending = Some(v);
         }
     }
+    let mut oversized = std::collections::BTreeSet::new();
     loop {
         let mut after = None;
         let mut preview = vec![];
@@ -115,6 +116,12 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
                     );
                     continue;
                 }
+                let generation = item["generation"]
+                    .as_u64()
+                    .ok_or("invalid work generation")?;
+                if oversized.contains(&(seq, generation)) {
+                    continue;
+                }
                 let data = server
                     .scoped(
                         Some(room.clone()),
@@ -124,7 +131,26 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
                         },
                     )
                     .await?;
-                let e: ContextEvent = serde_json::from_value(data["events"][0].clone())?;
+                if data["oversized"]
+                    .as_array()
+                    .is_some_and(|markers| markers.iter().any(|m| m["seq"] == seq))
+                {
+                    eprintln!(
+                        "ALERT seq={seq} generation={generation} oversized runner prompt exceeds inline limit. Review manually."
+                    );
+                    if oversized.len() >= 1024 {
+                        oversized.pop_first();
+                    }
+                    oversized.insert((seq, generation));
+                    if o.dry_run {
+                        preview.push(json!({"seq":seq,"room":room,"decision":"oversized"}));
+                    }
+                    continue;
+                }
+                let Some(event) = data["events"].get(0) else {
+                    continue;
+                };
+                let e: ContextEvent = serde_json::from_value(event.clone())?;
                 if e.seq != seq
                     || e.room_id.canonical() != room
                     || e.origin_peer_id == id.peer
@@ -150,8 +176,14 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
                     }
                 };
                 save(&path, &record)?;
-                let result = execute(&server, &o, &e, &path, record).await?;
+                let result = execute(&server, &o, &e, &path, record, &id.peer).await?;
                 fs::remove_file(&path)?;
+                let Some(result) = result else {
+                    eprintln!(
+                        "seq={seq} claim race lost or work no longer available. Retired pending claim."
+                    );
+                    continue;
+                };
                 h.emit(output::runner, result)?;
                 if o.once {
                     return Ok(());
@@ -230,13 +262,56 @@ impl Lease {
     }
 }
 
+fn refused(err: &ctxbus_adapters::Failure) -> bool {
+    use corebus::Error::{Conflict, Denied};
+    use ctxbus_adapters::Failure as F;
+    matches!(
+        err,
+        F::Core(Conflict | Denied)
+            | F::Coordinator(ctxbus_coordinator::Fault::Storage(Conflict | Denied))
+            | F::Transport(transport::Failure::Store(Conflict | Denied) | transport::Failure::Auth)
+    )
+}
+
+// Missing rows may indicate an ACL change. Retain the recovery secret unless
+// an authoritative re-read confirms this claim cannot be used.
+async fn retired(server: &Server, room: &str, seq: u64, peer: &PeerId) -> Result<bool> {
+    let page = server
+        .scoped(
+            Some(room.into()),
+            R::Work {
+                action: W::List,
+                seq: Some(seq - 1),
+                token: None,
+            },
+        )
+        .await?;
+    let item = &page["items"][0];
+    Ok(item["seq"] == seq
+        && (matches!(
+            item["state"].as_str(),
+            Some(
+                "completed"
+                    | "failed"
+                    | "cancelled"
+                    | "cancellation_requested"
+                    | "reconciliation_required"
+                    | "expired"
+            )
+        ) || item["attempt_state"] == "effect_uncertain"
+            || item["lease_owner_peer_id"]
+                .as_str()
+                .is_some_and(|owner| owner != peer.as_str())))
+}
+
 async fn execute(
     server: &Server,
     o: &Runner,
     e: &ContextEvent,
     path: &Path,
     mut record: Value,
-) -> Result<Value> {
+    peer: &PeerId,
+) -> Result<Option<Value>> {
     let seq = e.seq;
     let room = e.room_id.canonical();
     let input = sanitize(
@@ -259,9 +334,13 @@ async fn execute(
         token_hash: canonical::digest(&token),
     };
     let claim = async || server.scoped(Some(room.clone()), request.clone()).await;
-    let result = match claim().await {
-        Ok(v) => v,
-        Err(_) => claim().await?,
+    let response = match claim().await {
+        Err(err) if !refused(&err) => claim().await,
+        result => result,
+    };
+    let result = match response {
+        Err(err) if refused(&err) && retired(server, &room, seq, peer).await? => return Ok(None),
+        result => result?,
     };
     let lease = Arc::new(Lease {
         server: server.clone(),
@@ -374,9 +453,9 @@ async fn execute(
         )
         .await;
     match reply {
-        Ok(v) => Ok(
+        Ok(v) => Ok(Some(
             json!({"seq":seq,"reply_seq":v["seq"],"generation":lease.generation,"renewals":renewals,"state":if success{"completed"}else{"failed"}}),
-        ),
+        )),
         Err(err) => {
             eprintln!("ALERT seq={seq} finish uncertain. Inspect activity before retry.");
             let _ = lease.state("effect_uncertain", process).await;

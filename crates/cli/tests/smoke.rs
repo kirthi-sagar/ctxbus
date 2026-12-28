@@ -1458,6 +1458,9 @@ fn offline_doctor_and_active_client_leave_old_schema_untouched() {
 }
 
 #[cfg(unix)]
+#[path = "../../core/tests/common/mod.rs"]
+mod runner_fixture;
+#[cfg(unix)]
 mod supervised {
     use super::*;
     use ctxbus_core::{store::*, *};
@@ -1502,6 +1505,105 @@ mod supervised {
             secs,
         ])
     }
+    fn broadcast(h: &Home, text: String) -> (Store, CommitAuthority, u64) {
+        let dir = h.root().join("local");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut db = Store::open(
+            &dir.join("bus.db"),
+            StoreConfig {
+                workspace: WorkspaceId::default(),
+                now_ms,
+            },
+        )
+        .unwrap();
+        let key = ctxbus_transport::Identity::load_or_create(
+            &dir.join("T1.key"),
+            PeerId::new("T1").unwrap(),
+        )
+        .unwrap();
+        let actor = db.registered_peer(&key.peer, &key.public()).unwrap();
+        let auth = CommitAuthority {
+            peer_id: key.peer.clone(),
+            coordinator_epoch: db.epoch().unwrap(),
+            now_ms,
+        };
+        let mut e = runner_fixture::message();
+        e.payload.text = text;
+        e.from_room = actor.room.clone();
+        e.to_room = actor.room;
+        e.origin_peer_id = key.peer.clone();
+        e.access_tier = actor.tier;
+        e.coordinator_epoch = auth.coordinator_epoch;
+        key.sign_envelope(&mut e).unwrap();
+        let request = RoomRequest::Submit {
+            client_op_id: MessageId::fresh().to_string(),
+            delivery_mode: "runner".into(),
+            effect_class: "read_only".into(),
+            allow_slash: None,
+            envelope: Box::new(e),
+        };
+        let result = db
+            .room_request_verified(&auth, request, |_, data, sig| {
+                ctxbus_transport::verify(&key.public(), data, sig)
+            })
+            .unwrap();
+        (db, auth, result["seq"].as_u64().unwrap())
+    }
+
+    #[test]
+    fn lost_claim_race_retires_pending_and_runs_next() {
+        let h = three_threads();
+        let (mut db, mut a, seq) = broadcast(&h, "contested".into());
+        a.peer_id = PeerId::new("T3").unwrap();
+        db.room_request(
+            &a,
+            RoomRequest::Work {
+                action: WorkAction::Claim,
+                seq: Some(seq),
+                token: None,
+            },
+        )
+        .unwrap();
+        drop(db);
+        let path = h.root().join("local/runner-leases-T2.json");
+        fs::write(&path,json!({"seq":seq,"room":"local:shared:general","claim_op_id":"lost","lease_token":"test-token","state":"pending"}).to_string()).unwrap();
+        let next = submit(&h, "read-only");
+        let result = run(&h, &program(&h, "cat"), "10");
+        assert_eq!(result["seq"], next["seq"]);
+        assert_eq!(result["state"], "completed");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn oversized_runner_prompt_does_not_block_next() {
+        let h = three_threads();
+        let (_, _, seq) = broadcast(&h, "x".repeat(PAGE_BYTES + 1));
+        let next = submit(&h, "read-only");
+        let out = h.raw(&[
+            "--json",
+            "--as-peer",
+            "T2",
+            "runner",
+            "--once",
+            "--exec",
+            &program(&h, "cat"),
+            "--trust-peer",
+            "T1",
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("ALERT seq={seq} generation=0 oversized")),
+            "{out:?}"
+        );
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["seq"], next["seq"]);
+        assert_eq!(result["state"], "completed");
+    }
+
     #[test]
     fn recovery_renews_and_replies_once() {
         let h = three_threads();

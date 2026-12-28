@@ -41,6 +41,8 @@ pub enum Failure {
         "Client certificate expired. Ask the hub operator for a fresh invite, re-enroll with ctxbus join --token-stdin and retire the expired identity."
     )]
     Expired,
+    #[error("Hub lacks direct_queue. Upgrade the hub or use relay --mode wake.")]
+    DirectUnsupported,
     #[error("transport unavailable")]
     Offline,
     #[error(
@@ -1095,13 +1097,55 @@ pub struct WireInfo {
     pub capabilities: Vec<String>,
 }
 impl WireInfo {
+    pub fn require_direct(&self) -> Result<()> {
+        if self.capabilities.iter().any(|c| c == "direct_queue") {
+            Ok(())
+        } else {
+            Err(Failure::DirectUnsupported)
+        }
+    }
+
     pub fn current() -> Self {
         Self {
             wire_revision: 1,
             schema_version: Store::SCHEMA_VERSION,
-            capabilities: ["submit", "claim_op", "ack_page", "journal"]
-                .map(String::from)
-                .to_vec(),
+            capabilities: [
+                "submit",
+                "claim_op",
+                "ack_page",
+                "journal",
+                "runner_state",
+                "runner_finish",
+                "stage_patch",
+                "record_phase",
+                "contiguous_ack_v1",
+                "direct_queue",
+            ]
+            .map(String::from)
+            .to_vec(),
         }
     }
+}
+
+#[test]
+fn execution_capabilities_and_legacy_direct_error() {
+    let mut wire = WireInfo::current();
+    for cap in [
+        "runner_state",
+        "runner_finish",
+        "stage_patch",
+        "record_phase",
+        "contiguous_ack_v1",
+        "direct_queue",
+    ] {
+        assert!(wire.capabilities.iter().any(|c| c == cap));
+    }
+    wire.require_direct().unwrap();
+    wire.capabilities.retain(|c| c != "direct_queue");
+    assert!(
+        wire.require_direct()
+            .unwrap_err()
+            .to_string()
+            .contains("--mode wake")
+    );
 }

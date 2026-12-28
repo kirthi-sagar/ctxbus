@@ -27,6 +27,10 @@ pub struct Credentials {
     pub certificate: Vec<u8>,
 }
 pub struct Session {
+    wire: WireInfo,
+    ipc_journal: Option<PathBuf>,
+    #[cfg(test)]
+    local_mock: Option<(Arc<Hub>, Option<PathBuf>)>,
     id: Arc<Identity>,
     local: Option<PathBuf>,
     network: Option<Network>,
@@ -231,6 +235,13 @@ impl Transport {
     pub fn local(self, path: PathBuf, id: Arc<Identity>) -> Session {
         Session {
             id,
+            wire: WireInfo::default(),
+            #[cfg(test)]
+            local_mock: None,
+            ipc_journal: path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && cfg!(unix))
+                .map(Path::to_owned),
             local: Some(path),
             network: None,
             policy: self,
@@ -243,6 +254,10 @@ impl Transport {
         Ok(Session {
             network: Some(Network::new(c, &id)?),
             id,
+            wire: WireInfo::default(),
+            #[cfg(test)]
+            local_mock: None,
+            ipc_journal: None,
             local: None,
             policy: self,
             profile_path: None,
@@ -545,6 +560,25 @@ impl Session {
         self.renew_if_due().await?;
         self.exchange(op).await
     }
+    async fn ipc_request(&self, path: &Path, data: &[u8]) -> Result<Reply> {
+        #[cfg(test)]
+        if let Some((hub, drop_reply)) = &self.local_mock {
+            if let Some(pending) = drop_reply {
+                let frame: Request = decode(data)?;
+                let Op::Room { request, .. } = frame.body.op else {
+                    panic!("expected room mutation")
+                };
+                let saved: MessageId = decode(&std::fs::read(pending)?)?;
+                assert_eq!(mutation_id(&request), Some(saved.to_string()));
+            }
+            let reply = hub.clone().dispatch(Remote::Local, data.to_vec()).await;
+            if drop_reply.is_some() {
+                return Err(Failure::Uncertain("dropped IPC reply".into()));
+            }
+            return Ok(reply);
+        }
+        local::request(path, data).await
+    }
     async fn exchange(&mut self, op: Op) -> Result<Reply> {
         // Busy is a definite pre-admission refusal. An ambiguous fallback stays uncertain.
         for delay in [100, 400] {
@@ -600,7 +634,7 @@ impl Session {
             return Err(Failure::Protocol);
         }
         let result = if let Some(path) = &self.local {
-            local::request(path, &data).await?
+            self.ipc_request(path, &data).await?
         } else {
             let n = self.network.as_mut().ok_or(Failure::Protocol)?;
             if n.retry.is_some_and(|t| t > Instant::now()) {
@@ -875,6 +909,14 @@ impl Session {
             _ => Err(Failure::Protocol),
         }
     }
+    pub fn wire(&self) -> &WireInfo {
+        &self.wire
+    }
+    /// Named pipes have no filesystem parent. Use the same workspace path on all platforms.
+    pub fn ipc_workspace(mut self, dir: &Path) -> Self {
+        self.ipc_journal = Some(dir.to_owned());
+        self
+    }
     pub async fn local_actor(
         &mut self,
         execution: Option<String>,
@@ -897,6 +939,7 @@ impl Session {
         if wire.wire_revision != 1 || wire.schema_version != Store::SCHEMA_VERSION {
             return Err(Failure::Protocol);
         }
+        self.wire = wire;
         Ok((
             acl::Principal {
                 peer_id: self.id.peer.clone(),
@@ -909,7 +952,12 @@ impl Session {
     }
     pub async fn profile(&mut self) -> Result<(u64, EnrollmentRole)> {
         match self.call(Op::Profile).await? {
-            Reply::Profile { epoch, role, .. } => Ok((epoch, role)),
+            Reply::Profile {
+                epoch, role, wire, ..
+            } => {
+                self.wire = wire;
+                Ok((epoch, role))
+            }
             _ => Err(Failure::Protocol),
         }
     }
@@ -937,46 +985,78 @@ impl Session {
         epoch: u64,
         request: store::RoomRequest,
     ) -> Result<serde_json::Value> {
+        if !needs_receipt(&request) {
+            return self.room_exchange(epoch, request).await;
+        }
         let mut id = MessageId::fresh();
-        let Some(profile) = self
-            .profile_path
-            .as_ref()
-            .filter(|_| needs_receipt(&request))
-        else {
+        let profile = if self.local.is_some() {
+            let dir = self.ipc_journal.as_ref().ok_or(Failure::Protocol)?;
+            local::private_dir(dir)?;
+            dir.join(format!("ipc-{}.journal", self.id.peer))
+        } else if let Some(profile) = &self.profile_path {
+            profile.clone()
+        } else {
             return self.room_exchange(epoch, key_mutation(request, id)).await;
         };
-        // Serialize managed mutations per profile, independently of renewal.
-        // Persist only an opaque ID under a digest of the logical operation.
+        // Serialize mutations per peer. Never persist the request body.
         let digest = canonical::digest(encode(&(&self.id.peer, &request))?);
         let path = profile.with_extension(format!("pending-{digest}"));
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(profile.with_extension("mutation-lock"))?;
+        let lock_path = profile.with_extension("mutation-lock");
+        let lock = match local::private_file(&lock_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !lock_path.symlink_metadata()?.is_file() {
+                    return Err(Failure::Auth);
+                }
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
         lock.try_lock().map_err(std::io::Error::from)?;
-        let replay = path.try_exists()?;
-        if replay {
-            id = decode(&std::fs::read(&path)?)?;
-        } else {
-            identity::replace_private(&path, &encode(&id)?)?;
-            #[cfg(unix)]
-            std::fs::File::open(path.parent().ok_or(Failure::Protocol)?)?.sync_all()?;
-        }
+        let replay = match path.symlink_metadata() {
+            Ok(meta) => {
+                if !meta.is_file() || meta.len() > 128 {
+                    return Err(Failure::Auth);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.mode() & 0o077 != 0 || meta.uid() != rustix::process::geteuid().as_raw()
+                    {
+                        return Err(Failure::Auth);
+                    }
+                }
+                id = decode(&std::fs::read(&path)?)?;
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                identity::replace_private(&path, &encode(&id)?)?;
+                #[cfg(unix)]
+                std::fs::File::open(path.parent().ok_or(Failure::Protocol)?)?.sync_all()?;
+                false
+            }
+            Err(e) => return Err(e.into()),
+        };
         let result = self.room_exchange(epoch, key_mutation(request, id)).await;
         if replay && result.is_err() {
             return Err(Failure::Uncertain(id.to_string()));
         }
-        if !matches!(
-            result,
-            Err(Failure::Uncertain(_)
-                | Failure::Io(_)
-                | Failure::Offline
-                | Failure::Json(_)
-                | Failure::TooLarge)
-        ) {
-            std::fs::remove_file(path).map_err(|_| Failure::Uncertain(id.to_string()))?;
+        if !(self.local.is_some() && matches!(result, Err(Failure::Protocol)))
+            && !matches!(
+                result,
+                Err(Failure::Uncertain(_)
+                    | Failure::Io(_)
+                    | Failure::Offline
+                    | Failure::Json(_)
+                    | Failure::TooLarge)
+            )
+        {
+            std::fs::remove_file(&path).map_err(|_| Failure::Uncertain(id.to_string()))?;
+            #[cfg(unix)]
+            std::fs::File::open(path.parent().ok_or(Failure::Protocol)?)?.sync_all()?;
         }
         result
     }
@@ -1380,6 +1460,63 @@ mod tests {
         assert!(result.get("value_json").is_none());
         assert_eq!(pending(), 0);
     }
+    #[tokio::test]
+    async fn ipc_group_reuses_durable_id_after_lost_reply() {
+        let (dir, mut db, admin) = fixture();
+        let other = join(&mut db, &admin, "other", "A:a");
+        let mut reg = fixtures::peer("owner", "A:a", AccessTier::Member);
+        let id = Arc::new(Identity::generate(reg.id.clone()).unwrap());
+        reg.public_key = id.public();
+        db.register_peer(&admin, &reg).unwrap();
+        let hub = Hub::new(
+            db,
+            Authority::initialize(&dir.path().join("ca")).unwrap(),
+            admin.peer_id,
+        );
+        let ws = dir.path().join("workspace");
+        let open = || {
+            Transport::default()
+                .local(ws.join("bus.sock"), id.clone())
+                .ipc_workspace(&ws)
+        };
+        let req = store::RoomRequest::CreateGroup {
+            label: "team".into(),
+            members: vec![other.peer_id.clone()],
+        };
+        let digest = canonical::digest(encode(&(&id.peer, &req)).unwrap());
+        let path = ws.join(format!("ipc-owner.pending-{digest}"));
+        let mut client = open();
+        client.local_mock = Some((hub.clone(), Some(path.clone())));
+        assert!(matches!(
+            client.room_request(1, req.clone()).await,
+            Err(Failure::Uncertain(_))
+        ));
+        drop(client);
+        let op: MessageId = decode(&std::fs::read(&path).unwrap()).unwrap();
+        let sql = fixtures::raw(&dir);
+        let committed: String = sql
+            .query_row(
+                "SELECT room_id FROM remote_requests WHERE request_id=?1",
+                [op.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut retry = open();
+        retry.local_mock = Some((hub, None));
+        retry.local_actor(None).await.unwrap();
+        retry.wire().require_direct().unwrap();
+        let reply = retry.room_request(1, req).await.unwrap();
+        assert_eq!(reply["channel"], committed);
+        assert!(!path.exists());
+        assert_eq!(
+            fixtures::reopen(&dir)
+                .list_channels(&other.peer_id)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
     #[tokio::test]
     async fn pending_group_survives_client_restart_and_fallback_denial() {
         let (dir, mut db, admin) = fixture();

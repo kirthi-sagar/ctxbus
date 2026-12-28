@@ -685,6 +685,9 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
     };
     let progress = Progress::open(h, source.peer(), o.dry_run)?;
     let mut direct = if o.mode == "direct" {
+        if let Source::Remote(session, _, _) = &source {
+            session.wire().require_direct()?;
+        }
         Some(direct::Delivery::open(h, source.peer(), &o)?)
     } else {
         None

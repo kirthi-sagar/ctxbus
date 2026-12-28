@@ -271,6 +271,13 @@ async fn request(h: &Home, id: &Arc<Identity>, req: RoomRequest) -> Result<Value
         }
         return Ok(session.room_request(epoch, req).await?);
     }
+    if service::running(h) {
+        let mut session = transport::Transport::default()
+            .local(h.socket(), id.clone())
+            .ipc_workspace(&h.dir);
+        let (_, epoch) = session.local_actor(None).await?;
+        return Ok(session.room_request(epoch, req).await?);
+    }
     let mut db = h.db()?;
     db.registered_peer(&id.peer, &id.public())?;
     let a = CommitAuthority {
@@ -347,7 +354,9 @@ pub async fn terminal(
     execution: Option<String>,
 ) -> Result<ctxbus_adapters::Terminal> {
     if service::running(h) {
-        let s = transport::Transport::default().local(h.socket(), identity.clone());
+        let s = transport::Transport::default()
+            .local(h.socket(), identity.clone())
+            .ipc_workspace(&h.dir);
         return Ok(ctxbus_adapters::Terminal::ipc(s, identity, execution).await?);
     }
     let mut db = h.db()?;
