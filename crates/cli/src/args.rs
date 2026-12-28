@@ -547,9 +547,19 @@ pub enum Checkpoint {
     },
 }
 
+#[derive(Args)]
+pub struct ReviewPage {
+    /// Return records older than this sequence (exclusive).
+    #[arg(long)]
+    pub before_seq: Option<u64>,
+    /// Return a page with items and next_before_seq (1 to 128).
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
 #[derive(Subcommand)]
 pub enum Patch {
-    List,
+    List(ReviewPage),
+    /// Inspect verified bytes. With --json, diff is the exact UTF-8 string.
     Show {
         seq: u64,
         /// Review an imported patch against the hub digest.
@@ -575,7 +585,11 @@ pub enum Patch {
 }
 #[derive(Subcommand)]
 pub enum Approvals {
-    List,
+    List(ReviewPage),
+    /// Inspect the bound payload, decision history and current work restrictions.
+    Show {
+        seq: u64,
+    },
     Approve {
         seq: u64,
         #[arg(long)]

@@ -44,3 +44,37 @@ pub fn format_block(header: &str, body: &str) -> String {
     let fence = "`".repeat(3.max(longest + 1));
     format!("{line}\n{fence}\n{body}\n{fence}")
 }
+
+/// Escape unsafe terminal characters without consuming any adjacent diff text.
+/// In escaped mode double literal backslashes so escape markers are unambiguous.
+pub fn review_text(text: &str) -> std::borrow::Cow<'_, str> {
+    fn unsafe_char(c: char) -> bool {
+        c != '\n'
+            && (c.is_control()
+                || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{206f}'))
+    }
+    if !text.chars().any(unsafe_char) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        if unsafe_char(c) {
+            out.extend(c.escape_unicode());
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+#[test]
+fn diff_review_is_exact_or_reversibly_escaped() {
+    let plain = "+hello 🙂 \\u{1b}\n";
+    assert!(matches!(review_text(plain), std::borrow::Cow::Borrowed(_)));
+    assert_eq!(
+        review_text("+\x1b[31mred\r\t\u{202e}abc\u{2067}\\u{1b}\n"),
+        "+\\u{1b}[31mred\\u{d}\\u{9}\\u{202e}abc\\u{2067}\\\\u{1b}\n"
+    );
+}

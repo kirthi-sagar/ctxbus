@@ -809,15 +809,41 @@ pub fn attestation(v: &Value) {
 
 pub fn review(v: &Value) {
     if let Some(diff) = v["diff"].as_str() {
-        print!("{}", corebus::display_block::sanitize(diff, true));
+        let view = corebus::display_block::review_text(diff);
+        let mode = if matches!(view, std::borrow::Cow::Borrowed(_)) {
+            "Exact verified UTF-8"
+        } else {
+            "Escaped display (controls and bidi escaped, backslashes doubled). Use --json diff for exact UTF-8"
+        };
+        println!(
+            "{mode} — {} bytes, SHA-256 {}",
+            v["patch_bytes"],
+            text(&v["patch_sha256"])
+        );
+        print!("{view}");
+    } else if v["history"].is_array() {
+        println!(
+            "Review #{} — {} ({})",
+            v["seq"],
+            text(&v["effect_class"]),
+            text(&v["state"])
+        );
+        if v["payload_digest"].is_string() {
+            println!(
+                "The approval digest covers the payload only. Git coordinates are not inferred from instructions."
+            );
+        } else {
+            println!("Use patch show to inspect the verified diff before applying.");
+        }
+        println!("{}", corebus::display_block::review_text(&format!("{v:#}")));
     } else if let Some(rows) = v.as_array() {
         if rows.is_empty() {
             println!("No review records.");
         }
         for row in rows {
-            println!("{row}");
+            println!("{}", corebus::display_block::review_text(&row.to_string()));
         }
     } else {
-        println!("{v}");
+        println!("{}", corebus::display_block::review_text(&format!("{v:#}")));
     }
 }

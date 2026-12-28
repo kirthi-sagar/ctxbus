@@ -838,6 +838,10 @@ fn external_approval_never_rings_and_requires_exact_payload() {
             let forged = canonical::digest("forged");
             sql.execute("UPDATE approval_decisions SET payload_digest=?1", [&forged])
                 .unwrap();
+            assert!(matches!(
+                db.approval_review(&a, seq),
+                Err(Error::Integrity(_))
+            ));
             assert!(db.decide_approval(&a, seq, Some(&forged), "").is_err());
             sql.execute("UPDATE approval_decisions SET payload_digest=?1", [&digest])
                 .unwrap();
@@ -1342,6 +1346,7 @@ fn private_runner_activity_is_metadata_only_for_nonmember_operator() {
         }),
     )
     .unwrap();
+    assert!(matches!(db.approval_review(&root, seq), Err(Error::Denied)));
     let rows = db.operator_activity(&root, None, Some(seq), None).unwrap();
     assert_eq!(rows[0]["phase"], "submitted");
     assert_eq!(rows[0]["peer_id"], "A");
@@ -1389,6 +1394,10 @@ fn cancelled_approvals_can_be_denied_or_reconciled() {
             },
         )
         .unwrap();
+        assert_eq!(
+            db.approval_review(&a, seq).unwrap()["cancellation_requested"],
+            true
+        );
         assert!(matches!(
             db.decide_approval(&a, seq, Some(digest), ""),
             Err(Error::Conflict)
@@ -1399,6 +1408,10 @@ fn cancelled_approvals_can_be_denied_or_reconciled() {
         } else {
             db.decide_approval(&a, seq, None, "withdrawn").unwrap();
         }
+        db.archive(&a, seq).unwrap();
+        let archived = db.approval_review(&a, seq).unwrap();
+        assert_eq!(archived["payload_digest"], digest);
+        assert_eq!(archived["state"], "denied");
         let sql = raw(&dir);
         let reason = if reconcile {
             "cancelled before operator decision"
@@ -1489,5 +1502,137 @@ fn periodic_prune_bounds_writes_and_retains_active_journal() {
             .get::<_, usize>(0))
             .unwrap(),
         1
+    );
+}
+
+#[test]
+fn snapshot_and_history_taint_only_returned_rows() {
+    let (dir, mut db, root) = fixture();
+    for name in ["snap", "hist", "cursor"] {
+        db.register_peer(&root, &peer(name, "A:a", AccessTier::RoomOwner))
+            .unwrap();
+    }
+    let member = join(&mut db, &root, "member", "A:a");
+    let large = "x".repeat(100_000);
+    for (name, tier) in [
+        ("alpha", AccessTier::Member),
+        ("beta", AccessTier::RoomOwner),
+    ] {
+        let mut f = fact(name, &large, 0);
+        f.visibility_tier = Some(tier);
+        db.put_fact(&root, f).unwrap();
+    }
+    let sql = raw(&dir);
+    let read = |id: &str| {
+        sql.query_row("SELECT min(first_seq),max(last_seq), (SELECT min(meta_value) FROM cluster_meta WHERE meta_key LIKE 'taint_vis:%:'||?1||':local:A:a') FROM session_taint WHERE peer_id=?1",[id],|r|Ok((r.get::<_,Option<u64>>(0)?,r.get::<_,Option<u64>>(1)?,r.get::<_,Option<String>>(2)?))).unwrap()
+    };
+    let snap = PeerId::new("snap").unwrap();
+    let empty = db.snapshot_page(&snap, &room(), true, None).unwrap();
+    assert_eq!(empty["facts"], serde_json::json!([]));
+    assert_eq!(read("snap"), (None, None, None));
+    let first = db.snapshot_page(&snap, &room(), false, None).unwrap();
+    assert_eq!(first["next_after_key"], "alpha");
+    assert_eq!(read("snap"), (Some(1), Some(1), Some("2".into())));
+    let second = db
+        .snapshot_page(&snap, &room(), false, Some("alpha"))
+        .unwrap();
+    assert_eq!(second["facts"][0]["fact_key"], "beta");
+    assert_eq!(read("snap"), (Some(1), Some(2), Some("1".into())));
+    db.snapshot_page(
+        &PeerId::new("cursor").unwrap(),
+        &room(),
+        false,
+        Some("beta"),
+    )
+    .unwrap();
+    assert_eq!(read("cursor"), (None, None, None));
+    db.snapshot_page(&member.peer_id, &room(), false, None)
+        .unwrap();
+    assert_eq!(read("member"), (Some(1), Some(1), Some("2".into())));
+    let hist = auth(&peer("hist", "A:a", AccessTier::RoomOwner));
+    let page = db
+        .room_request(
+            &hist,
+            R::Events {
+                after: 0,
+                limit: 10,
+            },
+        )
+        .unwrap();
+    assert_eq!(page["next_after_seq"], 1);
+    assert_eq!(read("hist"), (Some(1), Some(1), Some("2".into())));
+    db.room_request(
+        &hist,
+        R::Search {
+            after: 1,
+            limit: 10,
+        },
+    )
+    .unwrap();
+    assert_eq!(read("hist"), (Some(1), Some(2), Some("1".into())));
+}
+
+#[test]
+fn approval_review_binds_payload_history_holds_and_pages() {
+    let (_dir, mut db, a) = fixture();
+    let b = join(&mut db, &a, "member", "A:a");
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let mut req = intent("external_approval", "runner");
+        if let R::Submit { client_op_id, .. } = &mut req {
+            *client_op_id = format!("id-{i}");
+        }
+        ids.push(
+            db.room_request_verified(&a, req, |_, _, _| true).unwrap()["seq"]
+                .as_u64()
+                .unwrap(),
+        );
+    }
+    let seq = ids[2];
+    assert!(matches!(db.approval_review(&b, seq), Err(Error::Denied)));
+    let first = db.review_page(&a, false, None, 2).unwrap();
+    assert_eq!(first["next_before_seq"], ids[1]);
+    let second = db.review_page(&a, false, Some(ids[1]), 2).unwrap();
+    assert_eq!(second["items"][0]["seq"], ids[0]);
+    assert!(second["next_before_seq"].is_null());
+    db.operator_hold(&a, Some(&room()), true).unwrap();
+    let review = db.approval_review(&a, seq).unwrap();
+    assert_eq!(review["payload"]["text"], "request");
+    assert_eq!(review["room_hold"], true);
+    assert_eq!(review["global_hold"], false);
+    assert_eq!(
+        review["payload_digest"],
+        canonical::digest(canonical::json(&review["payload"]).unwrap())
+    );
+    db.decide_approval(&a, seq, None, "declined").unwrap();
+    let result = db.approval_review(&a, seq).unwrap();
+    assert_eq!(result["history"][0]["state"], "pending");
+    assert_eq!(result["history"][1]["reason"], "declined");
+}
+
+#[test]
+fn oversized_markers_do_not_charge_unreturned_content() {
+    let (dir, mut db, root) = fixture();
+    let b = join(&mut db, &root, "reader", "A:a");
+    db.put_fact(&root, fact("huge", &"x".repeat(180_000), 0))
+        .unwrap();
+    let page = db.snapshot_page(&b.peer_id, &room(), false, None).unwrap();
+    assert_eq!(page["oversized"][0]["fact_key"], "huge");
+    let history = db
+        .room_request(
+            &b,
+            R::Events {
+                after: 0,
+                limit: 10,
+            },
+        )
+        .unwrap();
+    assert_eq!(history["oversized"][0]["seq"], 1);
+    let sql = raw(&dir);
+    assert!(
+        !sql.prepare("SELECT 1 FROM session_taint WHERE peer_id='reader'")
+            .unwrap()
+            .exists([])
+            .unwrap()
     );
 }

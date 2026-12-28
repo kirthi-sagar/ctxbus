@@ -20,38 +20,61 @@ impl Store {
         conflicts: bool,
         after: Option<&str>,
     ) -> Result<Value> {
-        let (snap, revision) = self.snapshot_with_policy(id, room)?;
-        let mut used = 0;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let (acl, seq, floor, revision) = blackboard::snapshot_scope(&tx, id, room)?;
         let mut facts = Vec::new();
         let mut oversized = Vec::new();
+        let mut used = 0;
         let mut last = None;
         let mut next = None;
-        for (k, v) in snap.facts.iter() {
-            if after.is_some_and(|s| k.as_str() <= s)
-                || (conflicts && v.status != FactStatus::Conflicted)
-            {
-                continue;
+        const MAX_ROWS: usize = 512;
+        const BUDGET: usize = PAGE_BYTES - 1024;
+        {
+            let mut query = tx.prepare_cached(
+                "SELECT * FROM shared_blackboard WHERE workspace_id=?1 AND room_id=?2
+                 AND fact_key>?3 AND updated_by_seq>?4 AND visibility_tier>=?5
+                 AND (status='conflicted' OR (NOT ?6 AND status='active'))
+                 ORDER BY fact_key LIMIT ?7",
+            )?;
+            let mut rows = query.query(params![
+                room.workspace().as_str(),
+                room.canonical(),
+                after.unwrap_or_default(),
+                floor,
+                acl.tier as u8,
+                conflicts,
+                MAX_ROWS + 1
+            ])?;
+            while let Some(row) = rows.next()? {
+                if facts.len() + oversized.len() == MAX_ROWS {
+                    next = last;
+                    break;
+                }
+                let key = FactKey::new(&row.get::<_, String>("fact_key")?)?;
+                let fact = blackboard::decode_row(row, room, &key)?;
+                let bytes = json(&fact)?.len() + 1;
+                let marker = (bytes > BUDGET)
+                    .then(|| object!({"fact_key":key,"bytes":bytes,"error":"item_too_large"}));
+                let cost = match &marker {
+                    Some(v) => json(v)?.len() + 1,
+                    None => bytes,
+                };
+                if used + cost > BUDGET {
+                    next = last;
+                    break;
+                }
+                if let Some(marker) = marker {
+                    oversized.push(marker)
+                } else {
+                    facts.push(fact)
+                }
+                used += cost;
+                last = Some(key);
             }
-            let bytes = json(v.as_ref())?.len() + 1;
-            let cost = if bytes > PAGE_BYTES {
-                k.as_str().len() + 96
-            } else {
-                bytes
-            };
-            if used + cost > PAGE_BYTES {
-                next = last;
-                break;
-            }
-            if bytes > PAGE_BYTES {
-                oversized.push(object!({"fact_key":k,"bytes":bytes,"error":"item_too_large"}));
-            } else {
-                facts.push(v.as_ref());
-            }
-            last = Some(k.as_str());
-            used += cost;
         }
+        self.finish_facts(tx, id, room, facts.iter())?;
         Ok(
-            object!({"room_id":room,"seq":snap.seq,"policy_version":revision,"facts":facts,"oversized":oversized,"next_after_key":next}),
+            object!({"room_id":room,"seq":seq,"policy_version":revision,"facts":facts,"oversized":oversized,"next_after_key":next}),
         )
     }
 
@@ -70,31 +93,16 @@ impl Store {
             self.verified_boundary()?;
         }
         let head = self.room_head(room)?;
-        let (page, tier, floor) =
-            self.events_with_scope(&p.peer_id, room, after.max(anchor), limit.min(512))?;
-        let mut events = vec![];
         let mut oversized = vec![];
-        let mut through = after.max(anchor);
-        let mut used = 0;
-        let mut full = false;
-        for event in page.events {
-            let bytes = json(&event)?.len() + 1;
-            let cost = if bytes > PAGE_BYTES { 128 } else { bytes };
-            if used + cost > PAGE_BYTES {
-                full = true;
-                break;
-            }
-            through = event.seq;
-            if bytes > PAGE_BYTES {
-                oversized.push(object!({"seq":event.seq,"bytes":bytes,"error":"item_too_large"}));
-            } else {
-                events.push(event);
-            }
-            used += cost;
-        }
-        if !full {
-            through = page.through_seq;
-        }
+        let (page, tier, floor) = self.events_with_scope(
+            &p.peer_id,
+            room,
+            after.max(anchor),
+            limit.min(512),
+            Some(&mut oversized),
+        )?;
+        let through = page.through_seq;
+        let events = page.events;
         let receipt = if issue && through >= after && through <= self.head()? {
             self.page_receipt(a, room, after, through, (tier, floor))?
         } else {

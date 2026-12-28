@@ -465,7 +465,7 @@ impl Store {
         after: Seq,
         limit: usize,
     ) -> Result<EventPage> {
-        Ok(self.events_with_scope(id, room, after, limit)?.0)
+        Ok(self.events_with_scope(id, room, after, limit, None)?.0)
     }
     pub(super) fn events_with_scope(
         &self,
@@ -473,6 +473,7 @@ impl Store {
         room: &RoomId,
         after: Seq,
         limit: usize,
+        mut oversized: Option<&mut Vec<Value>>,
     ) -> Result<(EventPage, AccessTier, Seq)> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let p = principal(&tx, id)?;
@@ -507,12 +508,35 @@ impl Store {
             events: vec![],
             through_seq: after,
         };
+        let mut used = 0;
         while let Some(row) = rows.next()? {
-            let ev = decode(row)?;
-            page.through_seq = ev.seq;
-            if access.readable(room, ev.visibility_tier) {
-                page.events.push(ev)
+            let seq = row.get("seq")?;
+            if !access.readable(
+                room,
+                AccessTier::try_from(row.get::<_, u8>("visibility_tier")?)?,
+            ) {
+                page.through_seq = seq;
+                continue;
             }
+            let ev = decode(row)?;
+            if let Some(markers) = &mut oversized {
+                // Allow for two cancellation lists of up to 64 sequences
+                // each, receipt, budget and continuation metadata.
+                const BUDGET: usize = pages::PAGE_BYTES - 4096;
+                let bytes = json(&ev)?.len() + 1;
+                let cost = if bytes > BUDGET { 128 } else { bytes };
+                if used + cost > BUDGET {
+                    break;
+                }
+                used += cost;
+                if bytes > BUDGET {
+                    markers.push(object!({"seq":seq,"bytes":bytes,"error":"item_too_large"}));
+                    page.through_seq = seq;
+                    continue;
+                }
+            }
+            page.through_seq = seq;
+            page.events.push(ev);
         }
         drop(rows);
         drop(stmt);

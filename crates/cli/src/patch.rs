@@ -263,12 +263,29 @@ fn apply(repo: &Path, diff: &[u8], preview: bool) -> Result<()> {
     run_git(cmd.arg("-"), Some(diff), GIT_TIMEOUT)?;
     Ok(())
 }
+fn list(
+    db: &mut store::Store,
+    a: &store::CommitAuthority,
+    patch: bool,
+    page: args::ReviewPage,
+) -> Result<Value> {
+    let mut result = db.review_page(a, patch, page.before_seq, page.limit.unwrap_or(128))?;
+    if page.limit.is_none() && page.before_seq.is_none() {
+        if let Some(seq) = result["next_before_seq"].as_u64() {
+            eprintln!("More records available. Continue with --before-seq {seq}");
+        }
+        Ok(result["items"].take())
+    } else {
+        Ok(result)
+    }
+}
+
 pub fn review(h: &Home, cmd: Patch) -> Result<()> {
     check(&h.dir.join("patch-review.lock"))?;
     let _guard = h.lock("patch-review.lock")?;
     let (mut db, a) = channels::local_operator(h, h.key(root(), false)?.as_ref())?;
     let seq = match cmd {
-        Patch::List => return h.emit(output::review, db.reviews(&a, true, None)?),
+        Patch::List(page) => return h.emit(output::review, list(&mut db, &a, true, page)?),
         Patch::Show { seq, .. } | Patch::Apply { seq, .. } | Patch::Reject { seq, .. } => seq,
     };
     let journal = h.dir.join(format!("patch-apply-{seq}.txn"));
@@ -324,7 +341,7 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
         db.record_patch_read(&a, seq)?;
         return h.emit(
             output::review,
-            json!({"seq":seq,"patch_sha256":sha,"diff":String::from_utf8(diff)?}),
+            json!({"seq":seq,"patch_sha256":sha,"patch_bytes":diff.len(),"diff_is_exact":true,"diff":String::from_utf8(diff)?}),
         );
     };
     if row["state"] != "staged" || row["ready"] != 1 || sha256 != sha {
@@ -369,7 +386,8 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
 pub fn approvals(h: &Home, cmd: Approvals) -> Result<()> {
     let (mut db, a) = channels::local_operator(h, h.key(root(), false)?.as_ref())?;
     let value = match cmd {
-        Approvals::List => db.reviews(&a, false, None)?,
+        Approvals::List(page) => list(&mut db, &a, false, page)?,
+        Approvals::Show { seq } => db.approval_review(&a, seq)?,
         Approvals::Approve {
             seq,
             digest,

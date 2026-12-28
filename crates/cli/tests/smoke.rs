@@ -1864,6 +1864,16 @@ mod supervised {
             let list = h.ok(&["--operator", "approvals", "list"]);
             assert_eq!(list[0]["state"], "pending");
             let digest = list[0]["payload_digest"].as_str().unwrap();
+            let show = ["--operator", "approvals", "show", &seq];
+            let review = h.ok(&show);
+            assert_eq!(review["payload_digest"], digest);
+            assert_eq!(review["payload"]["text"], "review this");
+            assert!(String::from_utf8_lossy(&h.raw(&show).stdout).contains(digest));
+            assert!(
+                !h.raw(&["--as-peer", "T1", "approvals", "show", &seq])
+                    .status
+                    .success()
+            );
             let args = [
                 "--operator",
                 "approvals",
@@ -1973,11 +1983,18 @@ mod supervised {
                 .count(),
             0
         );
-        program(
-            &h,
-            "cat >/dev/null; echo changed >tracked; echo extra >extra",
-        );
         for decision in ["import", "import-stale", "reject", "stale", "apply"] {
+            if decision == "reject" {
+                program(
+                    &h,
+                    r"cat >/dev/null; printf '\033[31mred\342\200\256end\n' >tracked",
+                );
+            } else {
+                program(
+                    &h,
+                    "cat >/dev/null; echo changed >tracked; echo extra >extra",
+                );
+            }
             let seq = submit(&h, "staged-patch")["seq"].to_string();
             assert_eq!(h.ok(&runner)["state"], "completed");
             assert_eq!(fs::read_to_string(&tracked).unwrap(), "original\n");
@@ -1990,6 +2007,24 @@ mod supervised {
             );
             let records = list();
             let item = &records[0];
+            let review = h.ok(&["--operator", "approvals", "show", &seq]);
+            assert_eq!(review["patch_sha256"], item["patch_sha256"]);
+            assert_eq!(review["patch_bytes"], item["patch_bytes"]);
+            let page = h.ok(&["--operator", "patch", "list", "--limit", "1"]);
+            assert_eq!(page["items"][0], *item);
+            if records.as_array().unwrap().len() > 1 {
+                let older = h.ok(&[
+                    "--operator",
+                    "patch",
+                    "list",
+                    "--before-seq",
+                    &seq,
+                    "--limit",
+                    "1",
+                ]);
+                assert_eq!(page["next_before_seq"], item["seq"]);
+                assert_eq!(older["items"][0], records[1]);
+            }
             assert_eq!(item["state"], "staged");
             let sha = item["patch_sha256"].as_str().unwrap();
             let path = std::path::Path::new(item["patch_path"].as_str().unwrap());
@@ -2058,7 +2093,21 @@ mod supervised {
                 continue;
             }
             let show = ["--operator", "patch", "show", &seq];
-            let diff = h.ok(&show)["diff"].as_str().unwrap().to_string();
+            let exact = h.ok(&show);
+            assert_eq!(exact["diff_is_exact"], true);
+            let diff = exact["diff"].as_str().unwrap().to_string();
+            let human = h.raw(&show);
+            let view = String::from_utf8_lossy(&human.stdout);
+            assert!(view.contains(sha));
+            if decision == "reject" {
+                assert!(diff.contains("\x1b[31mred\u{202e}end"));
+                assert!(
+                    view.contains("Escaped display") && view.contains(r"\u{1b}[31mred\u{202e}end")
+                );
+                assert!(!view.contains(['\x1b', '\u{202e}']));
+            } else {
+                assert!(view.contains("Exact verified UTF-8") && view.ends_with(&diff));
+            }
             assert_eq!(canonical::digest(&diff), sha);
             let apply = ["--operator", "patch", "apply", &seq, "--sha256", sha];
             fs::write(path, "tampered").unwrap();

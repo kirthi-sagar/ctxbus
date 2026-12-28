@@ -37,7 +37,11 @@ pub(super) fn load(
     };
     Ok(Some(decode_row(r, room, key)?))
 }
-fn decode_row(r: &rusqlite::Row<'_>, room: &RoomId, key: &FactKey) -> Result<BlackboardEntry> {
+pub(super) fn decode_row(
+    r: &rusqlite::Row<'_>,
+    room: &RoomId,
+    key: &FactKey,
+) -> Result<BlackboardEntry> {
     let clock: Value = serde_json::from_str(&r.get::<_, String>("causal_clock_json")?)?;
     Ok(BlackboardEntry {
         room_id: room.clone(),
@@ -851,19 +855,7 @@ impl Store {
             self.data_version = version;
         }
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let acl = policy(&tx, &principal(&tx, id)?, room)?;
-        if !acl.capabilities.read {
-            return Err(Error::Denied);
-        }
-        let seq = tx.query_row(
-            "SELECT head_seq FROM rooms WHERE workspace_id=?1 AND room_id=?2",
-            params![room.workspace().as_str(), room.canonical()],
-            |r| r.get(0),
-        )?;
-        // Never reuse an earlier member's projection across a history boundary.
-        let (floor,revision):(Seq,u64)=tx.query_row(
-            "SELECT joined_seq,policy_version FROM room_acl WHERE workspace_id=?1 AND room_id=?2 AND peer_id=?3 AND revoked_at_ms IS NULL",
-            params![room.workspace().as_str(),room.canonical(),id.as_str()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (acl, seq, floor, revision) = snapshot_scope(&tx, id, room)?;
         let key = (room.clone(), acl.tier, floor);
         let prior = self.snapshots.get(&key);
         if let Some(snap) = prior
@@ -909,20 +901,54 @@ impl Store {
     }
 
     fn record_snapshot(&self, tx: Transaction<'_>, id: &PeerId, snap: &RoomSnapshot) -> Result<()> {
-        if let Some(first) = snap.facts.values().map(|r| r.updated_by_seq).min() {
-            self.session.record(
-                &tx,
-                id,
-                &snap.room_id,
-                first,
-                snap.seq,
-                snap.facts
-                    .values()
-                    .map(|f| f.visibility_tier)
-                    .min()
-                    .ok_or(Error::Schema)?,
-            )?;
+        self.finish_facts(
+            tx,
+            id,
+            &snap.room_id,
+            snap.facts.values().map(AsRef::as_ref),
+        )
+    }
+
+    /// The iterator must contain exactly the content returned to this caller.
+    pub(super) fn finish_facts<'a>(
+        &self,
+        tx: Transaction<'_>,
+        id: &PeerId,
+        room: &RoomId,
+        facts: impl Iterator<Item = &'a BlackboardEntry>,
+    ) -> Result<()> {
+        let mut first = Seq::MAX;
+        let mut last = 0;
+        let mut tier = AccessTier::Restricted;
+        for fact in facts {
+            first = first.min(fact.updated_by_seq);
+            last = last.max(fact.updated_by_seq);
+            tier = tier.min(fact.visibility_tier);
+        }
+        if first <= last {
+            self.session.record(&tx, id, room, first, last, tier)?;
         }
         self.finish_read(tx)
     }
+}
+
+pub(super) fn snapshot_scope(
+    tx: &Transaction<'_>,
+    id: &PeerId,
+    room: &RoomId,
+) -> Result<(AccessPolicy, Seq, Seq, u64)> {
+    let acl = policy(tx, &principal(tx, id)?, room)?;
+    if !acl.capabilities.read {
+        return Err(Error::Denied);
+    }
+    let seq = tx.query_row(
+        "SELECT head_seq FROM rooms WHERE workspace_id=?1 AND room_id=?2",
+        params![room.workspace().as_str(), room.canonical()],
+        |r| r.get(0),
+    )?;
+    // Never reuse an earlier member's projection across a history boundary.
+    let (floor,revision):(Seq,u64)=tx.query_row(
+            "SELECT joined_seq,policy_version FROM room_acl WHERE workspace_id=?1 AND room_id=?2 AND peer_id=?3 AND revoked_at_ms IS NULL",
+            params![room.workspace().as_str(),room.canonical(),id.as_str()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    Ok((acl, seq, floor, revision))
 }
