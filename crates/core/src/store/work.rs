@@ -14,8 +14,44 @@ pub enum WorkAction {
 }
 
 const LEASE_MS: i64 = 60_000;
+// Both non-runner modes route external requests through the manual approval queue.
+pub(super) fn supported(mode: &str, effect: &str) -> bool {
+    matches!(
+        (mode, effect),
+        ("direct" | "work", "read_only" | "external_approval")
+            | ("runner", "read_only" | "staged_patch")
+    )
+}
+
+// Shared SQL for list, explain, claims, counts and delivery projections.
+// Callers supply only internal column aliases and parameter placeholders.
+pub(super) fn claim_sql(w: &str, epoch: &str, now: &str) -> String {
+    format!("({w}.state='accepted' OR ({w}.state IN ('claimed','running') AND
+        ({w}.epoch IS NOT {epoch} OR coalesce({w}.until_ms,0)<={now})))
+        AND NOT EXISTS(SELECT 1 FROM execution_intents i LEFT JOIN approval_decisions d USING(seq)
+          WHERE i.seq={w}.seq AND (i.attempt_state='effect_uncertain'
+          OR (i.delivery_mode='runner' AND (i.process_state!='none' OR i.effect_class='external_approval'))
+          OR (i.delivery_mode!='runner' AND i.effect_class='staged_patch')
+          OR (i.effect_class='external_approval' AND d.state IS NOT 'approved')))")
+}
+
+impl Store {
+    pub fn unsupported_intents(&self) -> Result<u64> {
+        let mut stmt = self.db.prepare(
+            "SELECT delivery_mode,effect_class,count(*) FROM execution_intents GROUP BY 1,2",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            if !supported(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?) {
+                count += row.get::<_, u64>(2)?;
+            }
+        }
+        Ok(count)
+    }
+}
 struct Item {
-    cleared: bool,
+    eligible: bool,
     intent: [Option<String>; 4],
     seq: Seq,
     origin: String,
@@ -42,11 +78,7 @@ impl Item {
             item[field] = object!(val);
         }
         item["claimable"] = object!(
-            !held
-                && self.cleared
-                && self.intent[2].as_deref() != Some("effect_uncertain")
-                && matches!(self.state(a), "accepted" | "expired")
-                && self.recipient.as_deref().is_none_or(|target| target == id)
+            !held && self.eligible && self.recipient.as_deref().is_none_or(|target| target == id)
         );
         item
     }
@@ -57,7 +89,14 @@ impl Item {
         if self.state == "cancellation_requested" && (self.owner.is_none() || !self.active(a)) {
             "reconciliation_required"
         } else if matches!(self.state.as_str(), "claimed" | "running") && !self.active(a) {
-            "expired"
+            if self.intent[2].as_deref() == Some("effect_uncertain")
+                || (self.intent[0].as_deref() == Some("runner")
+                    && self.intent[3].as_deref() != Some("none"))
+            {
+                "reconciliation_required"
+            } else {
+                "expired"
+            }
         } else {
             &self.state
         }
@@ -146,12 +185,11 @@ fn transition(
             return Err(Error::Conflict);
         }
     }
-    let mut stmt=tx.prepare("SELECT seq,w.origin,recipient,w.state,owner,generation,token_hash,until_ms,epoch,i.delivery_mode,i.effect_class,i.attempt_state,i.process_state,
-            i.effect_class IS NOT 'external_approval' OR d.state IS 'approved'
+    let mut stmt=tx.prepare(&format!("SELECT seq,w.origin,recipient,w.state,owner,generation,token_hash,until_ms,epoch,i.delivery_mode,i.effect_class,i.attempt_state,i.process_state,
+            {}
             FROM work_items w LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
-            LEFT JOIN approval_decisions d USING(workspace_id,room_id,seq)
             WHERE workspace_id=?1 AND room_id=?2 AND seq>?3 AND visibility>=?4 AND (recipient IS NULL OR recipient=?5 OR w.origin=?5)
-            AND (?6 OR seq=?7) ORDER BY seq LIMIT 65")?;
+            AND (?6 OR seq=?7) ORDER BY seq LIMIT 65",claim_sql("w","?8","?9")))?;
     let mut items = stmt
         .query_map(
             params![
@@ -161,7 +199,9 @@ fn transition(
                 access.tier as u8,
                 id,
                 action == List,
-                n
+                n,
+                a.coordinator_epoch,
+                a.now_ms
             ],
             |r| {
                 Ok(Item {
@@ -174,7 +214,7 @@ fn transition(
                     hash: r.get(6)?,
                     until: r.get(7)?,
                     epoch: r.get(8)?,
-                    cleared: r.get(13)?,
+                    eligible: r.get(13)?,
                     intent: [r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?],
                 })
             },
@@ -201,9 +241,7 @@ fn transition(
     if action == Claim && uncertain {
         return Err(Error::Conflict);
     }
-    if action == Claim && !w.cleared {
-        return Err(Error::Denied);
-    }
+
     let mut secret = None;
     match action {
         Mark => return Ok(w.view(a)),
@@ -230,7 +268,12 @@ fn transition(
                     return Err(Error::Conflict);
                 }
             }
-            if !matches!(w.state(a), "accepted" | "expired") {
+            if !w.eligible {
+                if w.intent[1].as_deref() == Some("external_approval")
+                    && matches!(w.state(a), "accepted" | "expired")
+                {
+                    return Err(Error::Denied);
+                }
                 return Err(Error::Conflict);
             }
             if let Some((op, hash)) = claim {
@@ -343,7 +386,7 @@ impl Store {
             let changed = tx.execute(
                 "UPDATE work_items SET state='failed',token_hash=NULL,until_ms=NULL
                  WHERE workspace_id=?1 AND seq=?2 AND (state='cancellation_requested' OR ?5 OR EXISTS(
-                    SELECT 1 FROM execution_intents WHERE seq=?2 AND attempt_state='effect_uncertain'))
+                    SELECT 1 FROM execution_intents WHERE seq=?2 AND work_items.state IN ('claimed','running') AND (attempt_state='effect_uncertain' OR (delivery_mode='runner' AND process_state!='none'))))
                  AND (owner IS NULL OR epoch IS NOT ?3 OR until_ms IS NULL OR until_ms<=?4)",
                 params![
                     p.room.workspace().as_str(),
@@ -488,14 +531,13 @@ pub(super) fn claimable_count(
     if p.mode != DeliveryMode::Auto {
         return Ok(0);
     }
-    Ok(db.query_row("SELECT count(*) FROM work_items w JOIN room_acl r USING(workspace_id,room_id)
+    Ok(db.query_row(&format!("SELECT count(*) FROM work_items w JOIN room_acl r USING(workspace_id,room_id)
         WHERE r.peer_id=?1 AND r.revoked_at_ms IS NULL AND (?2 IS NULL OR w.room_id=?2)
         AND (w.recipient IS NULL OR w.recipient=r.peer_id)
         AND w.visibility>=max(r.access_tier,?3) AND w.seq>r.joined_seq
         AND json_extract(r.capabilities_json,'$.read') AND json_extract(r.capabilities_json,'$.send')
-        AND NOT EXISTS(SELECT 1 FROM execution_intents i LEFT JOIN approval_decisions d USING(seq) WHERE i.seq=w.seq AND (i.attempt_state='effect_uncertain' OR (i.effect_class='external_approval' AND d.state IS NOT 'approved')))
-        AND (w.state='accepted' OR (w.state IN ('claimed','running') AND (w.epoch IS NOT ?4 OR coalesce(w.until_ms,0)<=?5)))
-        AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||w.room_id) AND meta_value='1')",
+        AND {}
+        AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||w.room_id) AND meta_value='1')",claim_sql("w","?4","?5")),
         params![p.peer_id.as_str(),room.map(RoomId::canonical),p.tier as u8,a.coordinator_epoch,a.now_ms],|r|r.get(0))?)
 }
 
@@ -635,20 +677,25 @@ impl Store {
         let mut patch = None;
         if let Some((w, d, s, ready)) = tx
             .query_row(
-                "SELECT w.origin,w.recipient,w.state,w.owner,w.generation,w.until_ms,w.epoch,
+                &format!(
+                    "SELECT w.origin,w.recipient,w.state,w.owner,w.generation,w.until_ms,w.epoch,
             i.delivery_mode,i.effect_class,i.attempt_state,i.process_state,d.state,s.state,
-            coalesce(w.state='completed' AND w.generation=s.generation,0)
+            coalesce(w.state='completed' AND w.generation=s.generation,0),{}
             FROM work_items w LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
             LEFT JOIN approval_decisions d USING(workspace_id,room_id,seq)
             LEFT JOIN staged_patches s USING(workspace_id,room_id,seq)
             WHERE workspace_id=?1 AND room_id=?2 AND seq=?3 AND visibility>=?4
             AND (recipient IS NULL OR recipient=?5 OR w.origin=?5)",
+                    claim_sql("w", "?6", "?7")
+                ),
                 params![
                     self.workspace.as_str(),
                     name,
                     seq,
                     acl.tier as u8,
-                    p.peer_id.as_str()
+                    p.peer_id.as_str(),
+                    a.coordinator_epoch,
+                    a.now_ms
                 ],
                 |r| {
                     let decision = r.get::<_, Option<String>>(11)?;
@@ -663,9 +710,7 @@ impl Store {
                         epoch: r.get(6)?,
                         hash: None,
                         intent: [r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
-                        cleared: r.get::<_, Option<String>>(8)?.as_deref()
-                            != Some("external_approval")
-                            || decision.as_deref() == Some("approved"),
+                        eligible: r.get(14)?,
                     };
                     Ok((
                         item,
@@ -677,6 +722,14 @@ impl Store {
             )
             .optional()?
         {
+            if let (Some(mode), Some(effect)) = (&w.intent[0], &w.intent[1])
+                && !supported(mode, effect)
+            {
+                blockers.push("unsupported_execution_contract");
+            }
+            if w.state(a) == "reconciliation_required" {
+                blockers.push("reconciliation_required");
+            }
             approval = d;
             patch = s;
             if w.state == "cancellation_requested" {

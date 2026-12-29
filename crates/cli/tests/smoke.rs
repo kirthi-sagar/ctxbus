@@ -1490,7 +1490,11 @@ mod supervised {
             "--peer",
             "T2",
             "--mode",
-            "runner",
+            if effect == "external-approval" {
+                "work"
+            } else {
+                "runner"
+            },
             "--effect",
             effect,
             "review this",
@@ -2146,13 +2150,39 @@ mod supervised {
                 }
                 _ => {
                     let journal = h.root().join(format!("local/patch-apply-{seq}.txn"));
-                    fs::write(&journal, "interrupted").unwrap();
-                    let refused = h.raw(&apply);
-                    assert!(!refused.status.success());
-                    assert!(String::from_utf8_lossy(&refused.stderr).contains("hub decision"));
-                    assert_eq!(fs::read_to_string(&tracked).unwrap(), "original\n");
-                    fs::remove_file(&journal).unwrap();
-                    assert_eq!(h.ok(&apply)["state"], "applied");
+                    let intent = json!({"seq":item["seq"],"generation":item["generation"],"patch_sha256":sha,"base_commit_sha":item["base_commit_sha"],"repo_path":repo.canonicalize().unwrap(),"phase":"applying"});
+                    fs::write(&journal, intent.to_string()).unwrap();
+                    let reconcile = [
+                        "--operator",
+                        "patch",
+                        "reconcile",
+                        &seq,
+                        "--outcome",
+                        "applied",
+                    ];
+                    assert!(!h.raw(&apply).status.success());
+                    assert!(!h.raw(&reconcile).status.success());
+                    assert!(journal.exists());
+                    fs::write(&tracked, "changed\n").unwrap();
+                    assert!(
+                        !h.raw(&["--operator", "patch", "reject", &seq])
+                            .status
+                            .success()
+                    );
+                    assert!(
+                        !h.raw(&[
+                            "--operator",
+                            "patch",
+                            "reconcile",
+                            &seq,
+                            "--outcome",
+                            "rejected"
+                        ])
+                        .status
+                        .success()
+                    );
+                    assert!(journal.exists());
+                    assert_eq!(h.ok(&reconcile)["state"], "applied");
                     assert!(!journal.exists());
                     assert_eq!(fs::read_to_string(&tracked).unwrap(), "changed\n");
                     assert!(!h.raw(&apply).status.success());

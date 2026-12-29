@@ -503,7 +503,7 @@ fn direct_phase_is_authenticated_scoped_bounded_and_scrubbed() {
 
 #[test]
 fn runner_scope_and_activity() {
-    for effect in ["staged_patch", "external_approval", "read_only"] {
+    for effect in ["staged_patch", "read_only"] {
         let (_dir, mut db, a) = fixture();
         let b = join(&mut db, &a, "B", "A:a");
         let mut req = request(message());
@@ -545,21 +545,6 @@ fn runner_scope_and_activity() {
             )
             .unwrap();
         assert!(notice[0]["claimable_work_seq"].is_null() && notice[0]["latest"].is_null());
-        if effect == "external_approval" {
-            assert_eq!(item["claimable"], false);
-            assert!(
-                db.room_request(
-                    &b,
-                    R::ClaimOp {
-                        seq,
-                        claim_op_id: "op".into(),
-                        token_hash: canonical::digest("blocked")
-                    }
-                )
-                .is_err()
-            );
-            continue;
-        }
         let secret = "private-proof";
         db.room_request(
             &b,
@@ -1270,7 +1255,7 @@ fn runner_completion_and_uncertainty_are_enforced_by_store() {
     b.now_ms += 61000;
     a.now_ms = b.now_ms;
     let item = &db.room_request(&b, list()).unwrap()["items"][0];
-    assert_eq!(item["state"], "expired");
+    assert_eq!(item["state"], "reconciliation_required");
     assert_eq!(item["claimable"], false);
     assert_eq!(
         db.room_request(&b, R::Status { state: None }).unwrap()["claimable_work_count"],
@@ -1591,7 +1576,7 @@ fn approval_review_binds_payload_history_holds_and_pages() {
     let b = join(&mut db, &a, "member", "A:a");
     let mut ids = Vec::new();
     for i in 0..3 {
-        let mut req = intent("external_approval", "runner");
+        let mut req = intent("external_approval", "work");
         if let R::Submit { client_op_id, .. } = &mut req {
             *client_op_id = format!("id-{i}");
         }
@@ -1773,4 +1758,240 @@ fn checkpoint_detects_operational_changes_without_new_events() {
         );
         previous = current;
     }
+}
+
+#[test]
+fn execution_matrix_and_historical_diagnostics() {
+    for mode in ["runner", "work", "direct"] {
+        for effect in ["read_only", "staged_patch", "external_approval"] {
+            let (dir, mut db, a) = fixture();
+            let out = db.room_request_verified(&a, intent(effect, mode), |_, _, _| true);
+            let valid = effect == "read_only" || (effect == "staged_patch") == (mode == "runner");
+            assert_eq!(out.is_ok(), valid, "{mode}/{effect}");
+            if !valid {
+                assert_eq!(db.head().unwrap(), 0);
+                let seq = db
+                    .room_request_verified(&a, intent("read_only", mode), |_, _, _| true)
+                    .unwrap()["seq"]
+                    .as_u64()
+                    .unwrap();
+                raw(&dir)
+                    .execute("UPDATE execution_intents SET effect_class=?1", [effect])
+                    .unwrap();
+                assert_eq!(db.unsupported_intents().unwrap(), 1);
+                let info = db.room_request(&a, R::Explain { seq }).unwrap();
+                assert_eq!(info["work"]["claimable"], false);
+                assert!(
+                    info["blockers"]
+                        .to_string()
+                        .contains("unsupported_execution_contract")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn expired_runner_claims_require_proof_of_no_start() {
+    for process in ["none", "starting", "alive", "lost", "stopped", "exited"] {
+        let (dir, mut db, mut a) = fixture();
+        let mut b = join(&mut db, &a, "B", "A:a");
+        let seq = db
+            .room_request_verified(&a, intent("read_only", "runner"), |_, _, _| true)
+            .unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        let claim = || R::Work {
+            action: WorkAction::Claim,
+            seq: Some(seq),
+            token: None,
+        };
+        let lease = db.room_request(&b, claim()).unwrap();
+        if matches!(process, "starting" | "alive") {
+            db.room_request(
+                &b,
+                R::RunnerState {
+                    seq,
+                    token: lease["lease_token"].as_str().unwrap().into(),
+                    generation: 1,
+                    attempt_state: "running".into(),
+                    process_state: process.into(),
+                    detail: String::new(),
+                },
+            )
+            .unwrap();
+        } else {
+            raw(&dir)
+                .execute("UPDATE execution_intents SET process_state=?1", [process])
+                .unwrap();
+        }
+        b.now_ms += 61000;
+        a.now_ms = b.now_ms;
+        let safe = process == "none";
+        let info = db.room_request(&b, R::Explain { seq }).unwrap();
+        assert_eq!(
+            info["work"]["state"],
+            if safe {
+                "expired"
+            } else {
+                "reconciliation_required"
+            }
+        );
+        assert_eq!(info["work"]["claimable"], safe);
+        assert_eq!(
+            db.room_request(&b, R::Status { state: None }).unwrap()["claimable_work_count"],
+            u64::from(safe)
+        );
+        if safe {
+            assert_eq!(db.room_request(&b, claim()).unwrap()["generation"], 2);
+        } else {
+            assert!(matches!(db.room_request(&b, claim()), Err(Error::Conflict)));
+            db.reconcile_work(&a, seq).unwrap();
+        }
+    }
+}
+
+#[test]
+fn finish_requires_exact_committed_operation() {
+    for ordinary in [true, false] {
+        let (dir, mut db, a) = fixture();
+        let b = join(&mut db, &a, "B", "A:a");
+        let seq = db
+            .room_request_verified(&a, intent("read_only", "runner"), |_, _, _| true)
+            .unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        let token = "lease-proof";
+        db.room_request(
+            &b,
+            R::ClaimOp {
+                seq,
+                claim_op_id: "op".into(),
+                token_hash: canonical::digest(token),
+            },
+        )
+        .unwrap();
+        db.room_request(
+            &b,
+            R::RunnerState {
+                seq,
+                token: token.into(),
+                generation: 1,
+                attempt_state: "running".into(),
+                process_state: "alive".into(),
+                detail: String::new(),
+            },
+        )
+        .unwrap();
+        let mut e = message();
+        e.origin_peer_id = b.peer_id.clone();
+        e.access_tier = AccessTier::Member;
+        e.target_peer_id = Some(a.peer_id.clone());
+        e.set_reply_parent(seq).unwrap();
+        let finish = |success, generation, proof: &str| R::RunnerFinish {
+            seq,
+            token: proof.into(),
+            generation,
+            success,
+            process_state: Some("exited".into()),
+            envelope: Box::new(e.clone()),
+        };
+        if ordinary {
+            submit(&mut db, &b, &e).unwrap();
+            assert!(matches!(
+                db.room_request_verified(&b, finish(true, 1, token), |_, _, _| true),
+                Err(Error::DuplicateMismatch)
+            ));
+        } else {
+            let original = db
+                .room_request_verified(&b, finish(true, 1, token), |_, _, _| true)
+                .unwrap();
+            drop(db);
+            let mut db = reopen(&dir);
+            assert_eq!(
+                original,
+                db.room_request_verified(&b, finish(true, 1, token), |_, _, _| true)
+                    .unwrap()
+            );
+            let mut other = finish(true, 1, token);
+            if let R::RunnerFinish { envelope, .. } = &mut other {
+                envelope.message_id = message().message_id;
+                envelope.set_reply_parent(seq).unwrap();
+            }
+            assert!(matches!(
+                db.room_request_verified(&b, other, |_, _, _| true),
+                Err(Error::Conflict)
+            ));
+            for req in [
+                finish(false, 1, token),
+                finish(true, 2, token),
+                finish(true, 1, "other"),
+            ] {
+                assert!(matches!(
+                    db.room_request_verified(&b, req, |_, _, _| true),
+                    Err(Error::DuplicateMismatch)
+                ));
+            }
+            assert_eq!(db.head().unwrap(), seq + 1);
+        }
+    }
+}
+
+#[test]
+fn approval_requires_readable_history_but_denial_does_not() {
+    let (dir, mut db, root) = fixture();
+    let a = join(&mut db, &root, "A", "A:a");
+    let b = join(&mut db, &root, "B", "A:a");
+    let dm = db.ensure_dm(&a, &b.peer_id).unwrap();
+    let mut req = intent("external_approval", "work");
+    if let R::Submit { envelope, .. } = &mut req {
+        envelope.origin_peer_id = a.peer_id.clone();
+        envelope.to_room = dm.clone();
+        envelope.access_tier = AccessTier::Member;
+    }
+    let seq = db
+        .room_request_verified(
+            &a,
+            R::InChannel {
+                channel: Some(dm),
+                request: Box::new(req),
+            },
+            |_, _, _| true,
+        )
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let digest = db.reviews(&root, false, Some(seq)).unwrap()[0]["payload_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(matches!(
+        db.decide_approval(&root, seq, Some(&digest), ""),
+        Err(Error::Denied)
+    ));
+    db.decide_approval(&root, seq, None, "").unwrap();
+    let seq = db
+        .room_request_verified(&root, intent("external_approval", "work"), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let sql = raw(&dir);
+    sql.execute(
+        "UPDATE room_acl SET joined_seq=?1 WHERE peer_id='T0'",
+        [seq],
+    )
+    .unwrap();
+    assert!(matches!(
+        db.decide_approval(&root, seq, Some(&digest), ""),
+        Err(Error::Denied)
+    ));
+    sql.execute("UPDATE room_acl SET joined_seq=0 WHERE peer_id='T0'", [])
+        .unwrap();
+    db.decide_approval(&root, seq, Some(&digest), "").unwrap();
+    assert!(
+        sql.prepare("SELECT 1 FROM session_taint WHERE peer_id='T0' AND last_seq=?1")
+            .unwrap()
+            .exists([seq])
+            .unwrap()
+    );
 }

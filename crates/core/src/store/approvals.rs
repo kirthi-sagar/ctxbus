@@ -384,12 +384,17 @@ impl Store {
                 if operator::held(tx, &room)? {
                     return Err(Error::Held);
                 }
-                if digest != expected
-                    || (seq > counter(tx, "archive_anchor_seq")?
-                        && payload_digest(tx, seq)? != expected)
+                let target = RoomId::parse(&room)?;
+                let tier = AccessTier::try_from(tier)?;
+                if !policy(tx, p, &target)?.readable(&target, tier)
+                    || seq <= channels::joined(tx, &p.peer_id, &target)?
                 {
+                    return Err(Error::Denied);
+                }
+                if digest != expected || payload_digest(tx, seq)? != expected {
                     return Err(Error::Invalid("approval digest mismatch"));
                 }
+                session.record(tx, &p.peer_id, &target, seq, seq, tier)?;
                 "approved"
             } else {
                 tx.execute(FAIL_WORK, [seq])?;

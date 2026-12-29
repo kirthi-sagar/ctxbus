@@ -85,7 +85,7 @@ impl Store {
         let anchor = counter(&tx, "archive_anchor_seq")?;
         // Seek backwards in idx_events_ws_room_seq. Apply all permanent filters
         // before LIMIT so an unrelated or exhausted event cannot hide a wake.
-        let mut stmt = tx.prepare_cached(
+        let mut stmt = tx.prepare_cached(&format!(
             "SELECT a.room_id,r.head_seq,a.joined_seq,
              EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key IN ('hold:*','hold:'||a.room_id) AND meta_value='1'),
              e.seq,e.origin_peer_id,json_extract(e.payload_json,'$.data.target_peer_id'),
@@ -102,8 +102,8 @@ impl Store {
                  AND wi.seq>max(a.joined_seq,?3,CAST(coalesce(floor.meta_value,0) AS INTEGER))
                  AND wi.visibility>=max(a.access_tier,?4) AND wi.origin<>a.peer_id
                  AND (wi.recipient IS NULL OR wi.recipient=a.peer_id)
-                 AND (wi.state='accepted' OR (wi.state IN ('claimed','running') AND (wi.epoch IS NOT ?11 OR coalesce(wi.until_ms,0)<=?12)))
-                 AND NOT EXISTS(SELECT 1 FROM execution_intents i WHERE i.seq=m.seq AND (i.delivery_mode='runner' OR i.effect_class='external_approval' OR i.attempt_state='effect_uncertain'))
+                 AND {}
+                 AND NOT EXISTS(SELECT 1 FROM execution_intents i WHERE i.seq=m.seq AND (i.delivery_mode='runner' OR i.effect_class!='read_only' OR i.attempt_state='effect_uncertain'))
                  AND m.hop_count<min(m.max_hops,?5)
                  AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn:'||m.room_id||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=?10)
                  AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn_floor:'||m.room_id||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=m.seq)
@@ -116,7 +116,7 @@ impl Store {
                  AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn_floor:'||m.room_id||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=m.seq)
                  AND m.visibility_tier>=max(a.access_tier,?4)
                  AND m.event_kind='user_input' AND m.origin_peer_id<>a.peer_id
-                 AND NOT EXISTS(SELECT 1 FROM execution_intents i WHERE i.seq=m.seq AND (i.delivery_mode='runner' OR i.effect_class='external_approval' OR i.attempt_state='effect_uncertain'))
+                 AND NOT EXISTS(SELECT 1 FROM execution_intents i WHERE i.seq=m.seq AND (i.delivery_mode='runner' OR i.effect_class!='read_only' OR i.attempt_state='effect_uncertain'))
                  AND m.hop_count<min(m.max_hops,?5)
                  AND json_extract(m.payload_json,'$.data.delivery_mode')='auto'
                  AND coalesce(json_extract(m.payload_json,'$.data.target_peer_id'),a.peer_id)=a.peer_id
@@ -124,7 +124,7 @@ impl Store {
              WHERE a.workspace_id=?1 AND a.peer_id=?2 AND a.revoked_at_ms IS NULL
                AND json_extract(a.capabilities_json,'$.read') AND a.room_id>?6
                AND (?7 IS NULL OR a.room_id=?7)
-             ORDER BY a.room_id LIMIT ?8")?;
+             ORDER BY a.room_id LIMIT ?8",work::claim_sql("wi","?11","?12")))?;
         let mut rows = stmt.query(params![
             self.workspace.as_str(),
             p.peer_id.as_str(),
@@ -247,7 +247,7 @@ impl Store {
             .max(counter(&tx, "archive_anchor_seq")?);
         let mut page = Vec::new();
         if !operator::held(&tx, &name)? && !Budget::read(&tx, &name)?.room_capped {
-            let mut stmt=tx.prepare_cached(
+            let mut stmt=tx.prepare_cached(&format!(
             "SELECT m.seq,m.hop_count,m.max_hops,w.generation
              FROM context_events m
              LEFT JOIN work_items w USING(workspace_id,room_id,seq)
@@ -265,8 +265,8 @@ impl Store {
                AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='turn_floor:'||?2||'/'||m.correlation_id AND CAST(meta_value AS INTEGER)>=m.seq)
                AND ((w.seq IS NULL AND m.seq>coalesce(c.applied_seq,0))
                  OR (?8 AND w.visibility>=?5 AND w.origin<>?3 AND (w.recipient IS NULL OR w.recipient=?3)
-                 AND (w.state='accepted' OR (w.state IN ('claimed','running') AND (w.epoch IS NOT ?9 OR coalesce(w.until_ms,0)<=?10)))))
-             ORDER BY m.seq ASC LIMIT ?11")?;
+                 AND {}))
+             ORDER BY m.seq ASC LIMIT ?11",work::claim_sql("w","?9","?10")))?;
             let mut rows = stmt.query(params![
                 self.workspace.as_str(),
                 name,

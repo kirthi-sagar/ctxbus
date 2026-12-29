@@ -273,7 +273,7 @@ pub(super) fn append(
     p: &Principal,
     d: Draft<'_>,
 ) -> Result<CommitOutcome> {
-    Ok(append_event(tx, auth, p, d)?.0)
+    Ok(append_event(tx, auth, p, d, None)?.0)
 }
 
 fn append_event(
@@ -281,6 +281,7 @@ fn append_event(
     auth: &CommitAuthority,
     p: &Principal,
     mut d: Draft<'_>,
+    finish: Option<&execution::Runner<'_>>,
 ) -> Result<(CommitOutcome, ContextEvent)> {
     let seq = counter(tx, "head_seq")?
         .checked_add(1)
@@ -387,16 +388,18 @@ fn append_event(
         event_id: id,
         duplicate: false,
     };
+    let result = if let Some(r) = finish {
+        let receipt = FinishReceipt::new(tx, env.ok_or(Error::Schema)?, r, id)?;
+        let mut value = serde_json::to_value(&outcome)?;
+        value["runner_finish"] = serde_json::to_value(receipt)?;
+        json(&value)?
+    } else {
+        json(&outcome)?
+    };
     let hash = d.request.map_or_else(|| digest(&payload), |(_, hash)| hash);
     tx.execute(
         "INSERT INTO event_keys VALUES(?1,?2,?3,?4,?5)",
-        params![
-            id.to_string(),
-            ev.idempotency_key,
-            hash,
-            seq,
-            json(&outcome)?
-        ],
+        params![id.to_string(), ev.idempotency_key, hash, seq, result],
     )?;
     tx.execute(
         "UPDATE rooms SET head_seq=?1 WHERE workspace_id=?2 AND room_id=?3",
@@ -651,7 +654,7 @@ impl Store {
                 i.check(tx, p, e, &hash, access.tier)?;
             }
             // A scheduler retry may reserve a still-queued conversation, but never re-admit it.
-            if let Some(mut result) = retry(tx, e, &hash)? {
+            if let Some(mut result) = retry(tx, e, &hash, runner.as_ref())? {
                 if scheduled {
                     tx.execute("UPDATE inbox_messages SET priority=2 WHERE created_seq=?1 AND priority=3 AND state='queued'",[result.seq])?;
                 }
@@ -718,13 +721,13 @@ impl Store {
                 request: Some((e, hash)),
                 taint: e.taint_level,
             };
-            if let Some(r) = runner {
+            if let Some(r) = &runner {
                 if e.idempotency_key != format!("{REPLY}{}:{}", r.seq, e.message_id) {
                     return Err(Error::Denied);
                 }
                 r.apply(tx, p, auth, &e.to_room, session, Some(e))?;
             }
-            let (out, event) = append_event(tx, auth, p, draft)?;
+            let (out, event) = append_event(tx, auth, p, draft,runner.as_ref())?;
             allow_auto &= event.taint_level != TaintLevel::UntrustedExternal;
             enqueue(tx, auth, e, &event, allow_auto, scheduled)?;
             if let Some(i) = intent {
@@ -739,7 +742,52 @@ impl Store {
         Ok(outcome)
     }
 }
-fn retry(tx: &Transaction<'_>, e: &Envelope, hash: &str) -> Result<Option<CommitOutcome>> {
+// Extend the immutable event_keys result. Older readers ignore the extra field.
+// A plain event receipt is never evidence that a lease was completed.
+#[derive(Serialize, Deserialize, PartialEq)]
+struct FinishReceipt {
+    workspace: String,
+    room: String,
+    work_seq: Seq,
+    generation: u64,
+    actor: PeerId,
+    attempt: String,
+    process: String,
+    lease_hash: String,
+    reply_id: EventId,
+    reply_digest: String,
+    patch_sha256: Option<String>,
+}
+impl FinishReceipt {
+    fn new(
+        tx: &Transaction<'_>,
+        e: &Envelope,
+        r: &execution::Runner<'_>,
+        reply_id: EventId,
+    ) -> Result<Self> {
+        let patch_sha256=tx.query_row("SELECT patch_sha256 FROM staged_patches WHERE workspace_id=?1 AND room_id=?2 AND seq=?3 AND generation=?4",
+        params![e.workspace_id.as_str(),e.to_room.canonical(),r.seq,r.generation],|row|row.get(0)).optional()?;
+        Ok(Self {
+            workspace: e.workspace_id.as_str().into(),
+            room: e.to_room.canonical(),
+            work_seq: r.seq,
+            generation: r.generation,
+            actor: e.origin_peer_id.clone(),
+            attempt: r.attempt.into(),
+            process: r.process.into(),
+            lease_hash: digest(r.token),
+            reply_id,
+            reply_digest: digest(json(e)?),
+            patch_sha256,
+        })
+    }
+}
+fn retry(
+    tx: &Transaction<'_>,
+    e: &Envelope,
+    hash: &str,
+    runner: Option<&execution::Runner<'_>>,
+) -> Result<Option<CommitOutcome>> {
     let existing = tx
         .query_row(
             "SELECT request_hash,result_json FROM event_keys WHERE idempotency_key=?1",
@@ -752,6 +800,14 @@ fn retry(tx: &Transaction<'_>, e: &Envelope, hash: &str) -> Result<Option<Commit
             return Err(Error::DuplicateMismatch);
         }
         let mut out: CommitOutcome = serde_json::from_str(&result)?;
+        if let Some(r) = runner {
+            let mut value: Value = serde_json::from_str(&result)?;
+            let receipt: FinishReceipt = serde_json::from_value(value["runner_finish"].take())
+                .map_err(|_| Error::DuplicateMismatch)?;
+            if receipt != FinishReceipt::new(tx, e, r, out.event_id)? {
+                return Err(Error::DuplicateMismatch);
+            }
+        }
         out.duplicate = true;
         return Ok(Some(out));
     }

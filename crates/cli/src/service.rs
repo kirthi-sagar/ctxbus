@@ -538,6 +538,13 @@ pub async fn doctor(h: &Home) -> Result<()> {
         },
     )?;
     db.integrity_check()?;
+    let unsupported = db.unsupported_intents()?;
+    versions["unsupported_execution_contracts"] = json!(unsupported);
+    if unsupported > 0 {
+        eprintln!(
+            "Warning: {unsupported} historical unsupported execution contracts. Inspect affected work with explain before reconciliation."
+        );
+    }
     let mismatches = db.audit_visibility_mismatches()?;
     if mismatches
         .as_object()

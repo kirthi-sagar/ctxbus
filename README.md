@@ -41,7 +41,7 @@ ctxbus update --to v0.9.1   # Select an exact tag, including a rollback
 ctxbus --json update --check
 ```
 
-The updater reads the GitHub release manifest over HTTPS and verifies the archive against its SHA-256 checksum before using system tar to extract only the executable. Transient downloads get up to three attempts. The staged executable must run successfully and report the requested version before replacement. The updater needs write access to the executable directory. The manifest and archive come from the same GitHub release, so verification relies on the security of that release. A tag selection applies to this invocation only.
+The updater reads the GitHub release manifest over HTTPS and verifies the archive against its SHA-256 checksum before using system tar to extract only the executable. Transient downloads get up to three attempts. The staged executable must run successfully and report the requested version before replacement. The updater needs write access to the executable directory. Self-update verifies the manifest by default with the enrolled offline Ed25519 release public key and checks the signed archive size and digest. Bootstrap installers warn and fall back to SHA256SUMS alone when OpenSSL 3+ is unavailable. A tag selection applies to this invocation only.
 
 Updates leave your workspace, CLI settings and running hub alone. To load the new version in the hub, run `ctxbus stop && ctxbus start` with your usual workspace and startup flags. On Windows, close old CLI sessions promptly. The next update or doctor run retries cleanup. If a swap was interrupted, look beside the executable for a `.ctxbus-*.recover` file. If `ctxbus.exe` is missing, rename the matching `.old` file back to `ctxbus.exe`. Verify `ctxbus --version` before removing the recovery marker.
 
@@ -311,9 +311,9 @@ ctxbus --operator patch show SEQ
 ctxbus --operator patch apply SEQ --sha256 REVIEWED_DIGEST
 ```
 
-Use `ctxbus --operator patch reject SEQ --reason "needs revision"` to decline. Application changes the working tree without committing. Avoid concurrent repository edits. If interrupted during apply, inspect Git status and activity before retrying.
+Use `ctxbus --operator patch reject SEQ --reason "needs revision"` to decline. Application changes the working tree without committing. Avoid concurrent repository edits. If interrupted during apply, inspect Git status, HEAD, the diff and hub activity. A pending journal blocks both apply and reject. Use `ctxbus --operator patch reconcile SEQ --outcome applied` only after confirming the change. This requires the original HEAD and an exact tracked diff digest. Use `rejected` for a clean original checkout or `stale` for a clean checkout with a moved HEAD. Reconciliation records the decision without modifying Git and retains the journal if verification fails.
 
-Requests submitted with `--effect external-approval` never wake Direct or run automatically. Review the request and its canonical payload hash before using `ctxbus --operator approvals approve SEQ --digest REVIEWED_DIGEST` or `ctxbus --operator approvals deny SEQ`. Use `ctxbus --operator approvals list` to see the queue. Approval records permission for a manual claim. It does not execute the action.
+Requests submitted with `--effect external-approval` (work or direct mode only) never wake Direct or run automatically. Review the request and its canonical payload hash before using `ctxbus --operator approvals approve SEQ --digest REVIEWED_DIGEST` or `ctxbus --operator approvals deny SEQ`. Use `ctxbus --operator approvals list` to see the queue. Approval records permission for a manual claim. It does not execute the action.
 
 The runner clears the inherited environment. For programs that need PATH or HOME, explicitly add `--pass-env PATH --pass-env HOME`. Only forward trusted variables. HOME may expose your other application credentials. Missing variables remain unset.
 

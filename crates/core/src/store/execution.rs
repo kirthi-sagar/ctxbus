@@ -29,13 +29,10 @@ pub(super) struct Intent {
 impl Intent {
     pub fn new(id: String, mode: String, effect: String, slash: Option<String>) -> Result<Self> {
         valid_id(&id)?;
-        if !matches!(mode.as_str(), "work" | "runner" | "direct")
-            || !matches!(
-                effect.as_str(),
-                "read_only" | "staged_patch" | "external_approval"
-            )
-        {
-            return Err(Error::Invalid("execution mode or effect"));
+        if !super::work::supported(&mode, &effect) {
+            return Err(Error::Invalid(
+                "unsupported execution mode/effect: staged_patch requires runner and external_approval requires work or direct",
+            ));
         }
         if let Some(s) = &slash {
             valid_id(s.strip_prefix('/').unwrap_or(s))?
@@ -363,6 +360,26 @@ impl Runner<'_> {
         let ws = room.workspace().as_str();
         let name = room.canonical();
         let id = p.peer_id.as_str();
+        // Exact retries already returned from event_keys. A different reply
+        // cannot finish this generation again, even after its token was cleared.
+        if reply.is_some()
+            && tx
+                .prepare(
+                    "SELECT 1 FROM work_items WHERE workspace_id=?1 AND room_id=?2
+                 AND seq=?3 AND owner=?4 AND generation=?5 AND visibility>=?6
+                 AND (recipient IS NULL OR recipient=?4) AND state IN ('completed','failed')",
+                )?
+                .exists(params![
+                    ws,
+                    name,
+                    self.seq,
+                    id,
+                    self.generation,
+                    access.tier as u8
+                ])?
+        {
+            return Err(Error::Conflict);
+        }
         // A late stop report can only describe the same generation. Never
         // overwrite a replacement owner's intent using a historic claim.
         let (live, state, origin, mode, effect, prior, tier) = tx

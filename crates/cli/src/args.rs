@@ -570,6 +570,12 @@ pub struct ReviewPage {
 }
 #[derive(Subcommand)]
 pub enum Patch {
+    /// After inspecting the journal's repository, record its verified outcome without changing Git.
+    Reconcile {
+        seq: u64,
+        #[arg(long,value_parser=["applied","rejected","stale"])]
+        outcome: String,
+    },
     List(ReviewPage),
     /// Inspect verified bytes. With --json, diff is the exact UTF-8 string.
     Show {

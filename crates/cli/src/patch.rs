@@ -177,14 +177,7 @@ impl Stage {
     pub fn capture(&self, token: &str) -> Result<(store::RoomRequest, String)> {
         check(&self.path)?;
         check(&self.path.join(".git"))?;
-        let diff = read_git(git(&self.path).args([
-            "diff",
-            "--binary",
-            "--no-ext-diff",
-            "--no-textconv",
-            &self.base,
-            "--",
-        ]))?;
+        let diff = tracked_diff(&self.path, &self.base)?;
         let names = read_git(git(&self.path).args(["ls-files", "--others", "--exclude-standard"]))?;
         let names = scrub::SecretScrubber.scrub_text(&names);
         if !names.is_empty() {
@@ -280,24 +273,89 @@ fn list(
     }
 }
 
+fn tracked_diff(repo: &Path, base: &str) -> Result<String> {
+    read_git(git(repo).args([
+        "diff",
+        "--binary",
+        "--no-ext-diff",
+        "--no-textconv",
+        base,
+        "--",
+    ]))
+}
+
+// Only the private local apply journal supplies the target, including imported patches.
+fn verify_recovery(journal: &Path, row: &Value, outcome: &str) -> Result<()> {
+    let v = canonical::parse(&file(journal)?)?;
+    if v["phase"] != "applying"
+        || ["seq", "generation", "base_commit_sha", "patch_sha256"]
+            .iter()
+            .any(|k| v[*k] != row[*k])
+    {
+        return Err("Apply journal does not match hub decision".into());
+    }
+    let repo = Path::new(
+        v["repo_path"]
+            .as_str()
+            .ok_or("missing journal repository")?,
+    );
+    check(repo)?;
+    if !repo.is_dir()
+        || repo.canonicalize()? != repo
+        || !read_git(git(repo).args(["rev-parse", "--show-prefix"]))?
+            .trim()
+            .is_empty()
+    {
+        return Err("Cannot verify journal repository".into());
+    }
+    let expected = row["base_commit_sha"].as_str().ok_or("missing base")?;
+    let verified = match outcome {
+        "applied" => {
+            read_git(git(repo).args(["rev-parse", "--verify", "HEAD"]))?.trim() == expected
+                && canonical::digest(tracked_diff(repo, expected)?) == row["patch_sha256"]
+        }
+        "rejected" => base(repo)? == expected,
+        "stale" => base(repo)? != expected,
+        _ => false,
+    };
+    if !verified {
+        return Err("Repository does not confirm outcome. Inspect HEAD and tracked changes. Apply journal retained.".into());
+    }
+    Ok(())
+}
+
 pub fn review(h: &Home, cmd: Patch) -> Result<()> {
     check(&h.dir.join("patch-review.lock"))?;
     let _guard = h.lock("patch-review.lock")?;
     let (mut db, a) = channels::local_operator(h, h.key(root(), false)?.as_ref())?;
     let seq = match cmd {
         Patch::List(page) => return h.emit(output::review, list(&mut db, &a, true, page)?),
-        Patch::Show { seq, .. } | Patch::Apply { seq, .. } | Patch::Reject { seq, .. } => seq,
+        Patch::Reconcile { seq, .. }
+        | Patch::Show { seq, .. }
+        | Patch::Apply { seq, .. }
+        | Patch::Reject { seq, .. } => seq,
     };
     let journal = h.dir.join(format!("patch-apply-{seq}.txn"));
-    if matches!(cmd, Patch::Apply { .. }) {
+    if matches!(cmd, Patch::Apply { .. } | Patch::Reject { .. }) {
         check(&journal)?;
         if journal.try_exists()? {
-            return Err(format!("Unfinished patch apply. Inspect the repository and hub decision before clearing {}. Do not blindly retry.",journal.display()).into());
+            return Err(format!("Unfinished patch apply. Inspect the repository and hub decision in {}. Use patch reconcile {seq} --outcome applied|rejected|stale.",journal.display()).into());
         }
     }
     let rows = db.reviews(&a, true, Some(seq))?;
     let row = &rows[0];
     let sha = row["patch_sha256"].as_str().ok_or("unknown patch")?;
+    if let Patch::Reconcile { outcome, .. } = cmd {
+        verify_recovery(&journal, row, &outcome)?;
+        let result = if row["state"] == outcome {
+            row.clone()
+        } else {
+            db.decide_patch(&a, seq, sha, &outcome, "")?
+        };
+        journal_remove(&journal)?;
+        eprintln!("Verified journal repository and recorded {outcome}. No Git changes made.");
+        return h.emit(output::review, result);
+    }
     if let Patch::Reject { reason, .. } = cmd {
         return h.emit(
             output::review,
@@ -371,14 +429,19 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
         "base_commit_sha": expected, "patch_sha256": sha, "phase": "applying"
     });
     backup::publish(&journal, &serde_json::to_vec(&intent)?)?;
+    if repo.canonicalize()? != Path::new(intent["repo_path"].as_str().ok_or("invalid path")?)
+        || base(repo)? != expected
+    {
+        return Err("Repository changed before apply. Inspect and run patch reconcile".into());
+    }
     apply(repo, &diff, false).map_err(|e| {
         format!(
-            "{e}. Inspect repository and hub decision before clearing {}",
+            "{e}. Inspect repository and hub decision and reconcile {} with patch reconcile",
             journal.display()
         )
     })?;
     let result = db.decide_patch(&a, seq, sha, "applied", "").map_err(|e| {
-        format!("Patch applied but decision recording failed: {e}. Inspect repository and hub decision before clearing {}",journal.display())
+        format!("Patch applied but decision recording failed: {e}. Inspect repository and hub decision and reconcile {} with patch reconcile",journal.display())
     })?;
     journal_remove(&journal)?;
     h.emit(output::review, result)
