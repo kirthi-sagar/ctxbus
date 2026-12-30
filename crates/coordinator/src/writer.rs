@@ -7,6 +7,33 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, oneshot};
 type Job = Box<dyn FnOnce(&mut Store, &mut Backend) + Send>;
+// Keep the writer single-threaded. Give a waiting bulk job a turn after
+// at most eight consecutive controls, preserving FIFO within each lane.
+async fn next_job<T>(
+    control: &mut mpsc::Receiver<T>,
+    bulk: &mut mpsc::Receiver<T>,
+    streak: &mut u8,
+) -> Option<T> {
+    if *streak >= 8
+        && let Ok(job) = bulk.try_recv()
+    {
+        *streak = 0;
+        return Some(job);
+    }
+    tokio::select! {
+        biased;
+        Some(job) = control.recv() => {
+            *streak = streak.saturating_add(1);
+            Some(job)
+        },
+        Some(job) = bulk.recv() => {
+            *streak = 0;
+            Some(job)
+        },
+        else => None,
+    }
+}
+
 enum Backend {
     Single,
     Pair {
@@ -23,6 +50,7 @@ enum Backend {
 #[derive(Clone)]
 pub struct Writer {
     tx: mpsc::Sender<Job>,
+    control: mpsc::Sender<Job>,
     admin: PeerId,
     epoch: u64,
     fence: Arc<std::sync::RwLock<u64>>,
@@ -81,7 +109,7 @@ impl Pair {
         }
         let (tx, rx) = oneshot::channel();
         let writer = old.clone();
-        old.tx
+        old.control
             .send(Box::new(move |_, backend| {
                 let result = (|| {
                     writer.check(Priority::P0)?;
@@ -247,15 +275,20 @@ impl Writer {
         let fence = Arc::new(std::sync::RwLock::new(epoch));
         store.bind_fence(fence.clone());
         let (tx, mut rx) = mpsc::channel::<Job>(512);
+        let (control, mut urgent) = mpsc::channel::<Job>(32);
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         std::thread::Builder::new()
             .name("ctxbus-sqlite".into())
             .spawn(move || {
-                while let Some(job) = rx.blocking_recv() {
+                let mut streak = 0;
+                while let Some(job) = runtime.block_on(next_job(&mut urgent, &mut rx, &mut streak))
+                {
                     job(&mut store, &mut backend)
                 }
             })?;
         Ok(Self {
             tx,
+            control,
             admin,
             epoch,
             fence,
@@ -292,6 +325,13 @@ impl Writer {
         }
         self.pressure.store(state, SeqCst)
     }
+    fn lane(&self, priority: Priority) -> &mpsc::Sender<Job> {
+        if priority == Priority::P0 {
+            &self.control
+        } else {
+            &self.tx
+        }
+    }
     pub async fn execute<T: Send + 'static>(
         &self,
         p: Priority,
@@ -300,7 +340,7 @@ impl Writer {
         self.check(p)?;
         let (tx, rx) = oneshot::channel();
         let writer = self.clone();
-        self.tx
+        self.lane(p)
             .send(Box::new(move |db, backend| {
                 let result = writer.check(p).and_then(|_| {
                     let auth = writer.auth();
@@ -375,7 +415,7 @@ impl Writer {
     pub async fn heartbeat(&self) -> Result<(u64, Seq)> {
         let (tx, rx) = oneshot::channel();
         let w = self.clone();
-        self.tx
+        self.control
             .send(Box::new(move |db, backend| {
                 let result = (|| {
                     w.check(Priority::P0)?;
@@ -536,16 +576,29 @@ impl Writer {
 // executing an opaque transport operation directly on a replicated store.
 impl ctxbus_transport::StoreBackend for Writer {
     fn execute_store(&self, job: ctxbus_transport::StoreJob) -> ctxbus_transport::Result<()> {
+        self.enqueue_store(false, job)
+    }
+    fn execute_control(&self, job: ctxbus_transport::StoreJob) -> ctxbus_transport::Result<()> {
+        self.enqueue_store(true, job)
+    }
+}
+impl Writer {
+    fn enqueue_store(
+        &self,
+        control: bool,
+        job: ctxbus_transport::StoreJob,
+    ) -> ctxbus_transport::Result<()> {
         use ctxbus_transport::Failure;
         let writer = self.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        self.tx
+        let priority = if control { Priority::P0 } else { Priority::P2 };
+        self.lane(priority)
             .try_send(Box::new(move |db, backend| {
                 let result = (|| {
                     if !matches!(backend, Backend::Single) || db.epoch()? != writer.epoch {
                         return Err(Failure::StaleEpoch);
                     }
-                    writer.check(Priority::P2).map_err(|e| match e {
+                    writer.check(priority).map_err(|e| match e {
                         Fault::Pressure => Failure::Busy,
                         _ => Failure::StaleEpoch,
                     })?;
@@ -560,4 +613,28 @@ impl ctxbus_transport::StoreBackend for Writer {
             })?;
         rx.recv().map_err(|_| Failure::Offline)?
     }
+}
+
+#[tokio::test]
+async fn control_overtakes_bulk_but_cannot_starve_it() {
+    let (a, mut controls) = mpsc::channel(10);
+    let (b, mut bulk) = mpsc::channel(2);
+    b.try_send(100).unwrap();
+    b.try_send(101).unwrap();
+    for i in 0..10 {
+        a.try_send(i).unwrap();
+    }
+    drop((a, b));
+    let mut streak = 0;
+    for expected in [0, 1, 2, 3, 4, 5, 6, 7, 100, 8, 9, 101] {
+        assert_eq!(
+            next_job(&mut controls, &mut bulk, &mut streak).await,
+            Some(expected)
+        );
+    }
+    assert!(
+        next_job(&mut controls, &mut bulk, &mut streak)
+            .await
+            .is_none()
+    );
 }

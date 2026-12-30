@@ -11,16 +11,21 @@ unhex() {
             printf "%c", 16*(index(digits,substr($0,i,1))-1)+index(digits,substr($0,i+1,1))-1 }'
 }
 
-verify_release() {
-    if ! command -v openssl >/dev/null 2>&1; then
-        echo "WARNING: no OpenSSL. SHA256SUMS only, release signature unverified." >&2
-        return
-    fi
-    capability=$(openssl version) || fail "Cannot determine OpenSSL version"
+# Authenticate this script independently at a trusted commit before running.
+bootstrap_policy() {
+    capability=$(openssl version 2>/dev/null || :)
     case "$capability" in
-        OpenSSL\ [3-9].*) ;;
-        *) echo "WARNING: no OpenSSL 3+. SHA256SUMS only, release signature unverified." >&2; return ;;
+        OpenSSL\ [3-9].*|OpenSSL\ [1-9][0-9]*.*) verify_signed=yes ;;
+        *)
+            [ "${CTXBUS_ALLOW_UNVERIFIED_BOOTSTRAP:-}" = 1 ] ||
+                fail "OpenSSL 3+ required for Ed25519 verification. CTXBUS_ALLOW_UNVERIFIED_BOOTSTRAP=1 accepts unauthenticated checksums only."
+            echo "WARNING: UNVERIFIED BOOTSTRAP. SHA256SUMS only, release signature unverified." >&2
+            verify_signed=no ;;
     esac
+}
+
+verify_release() {
+    [ "$verify_signed" = yes ] || return 0
     key=6f788a95f9e44558c7f98ac12b6c36a3982e8d75717393b2d2a90e1cab4ef63a
     printf '%s\n' "302a300506032b6570032100$key" | unhex > "$tmp/key.der"
     download "$base/download/$version/RELEASE_MANIFEST.json" "$tmp/json"
@@ -43,6 +48,7 @@ check_version() {
 }
 
 main() {
+    bootstrap_policy
     os=$(uname -s)
     arch=$(uname -m)
     case "$os/$arch" in

@@ -89,6 +89,8 @@ From the lead login, target the worker. Anyone authorized to read this shared to
 ctxbus --as-peer "$LEAD" submit --to general --peer "$WORKER" --mode runner --effect read-only "Echo this test"
 ```
 
+Live read-only execution requires Linux bubblewrap at `/usr/bin/bwrap` with usable namespaces. On macOS or restricted Unix hosts, stay in preview unless you explicitly accept account-level writes via `--allow-unsandboxed-read-only`. The read-only mount still permits reading secrets and contacting accessible filesystem sockets.
+
 From the worker login, preview and then process one item. The trust list names the sender. Review the reply from the lead login.
 
 ```sh

@@ -46,7 +46,7 @@ The signed bytes are ASCII `ctxbus-release-manifest-v1`, one LF, then ctxbus can
 
 ## Enrollment and rotation
 
-The updater and bootstrap scripts pin offline key `cc251d9424529763`. Update both installer pins during rotation. Authenticate the installer itself independently. Both scripts check SHA256SUMS and use OpenSSL 3+ on PATH to verify the exact canonical builder output, tag, asset name, digest and byte size. Missing or invalid signed assets and verification failures then stop installation. Without a supported OpenSSL CLI (including LibreSSL-only hosts), both scripts warn and accept checksums alone. This fallback cannot authenticate a compromised release. Install OpenSSL 3 first if signatures are required.
+The updater and bootstrap scripts pin offline key `cc251d9424529763`. Update both installer pins during rotation. Authenticate the installer itself independently. Both scripts check SHA256SUMS and use OpenSSL 3+ on PATH to verify the exact canonical builder output, tag, asset name, digest and byte size. Missing or invalid signed assets and verification failures then stop installation. Without a supported OpenSSL CLI (including LibreSSL-only hosts), both scripts refuse installation unless the operator sets `CTXBUS_ALLOW_UNVERIFIED_BOOTSTRAP=1` or passes `-AllowUnverifiedBootstrap`. This fallback cannot authenticate a compromised release. Install OpenSSL 3 first if signatures are required.
 
 The updater accepts manifest format 1. It checks the selected workspace before installation. Explicit `--to` rollbacks warn and require a compatible local schema. Older unknown targets are refused for versioned databases. Check other workspaces separately and restore compatible backups before downgrading. `--check` does not require local data.
 

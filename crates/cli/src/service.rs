@@ -122,7 +122,7 @@ pub async fn serve(
     tokio::select! {
         biased;
         r=transport::local::serve(&socket,hub)=>r?,
-        r=lanes.supervise_https()=>r?,
+        r=lanes.supervise()=>r?,
         r=control=>r?,
         r=dashboard=>r?,
         r=maintenance=>r?,

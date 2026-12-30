@@ -6,19 +6,9 @@ Threads use ctxbus signed messages through the CLI or MCP over stdio. No separat
 
 ## Install
 
-Linux x86_64 (GNU) or macOS arm64, using curl and tar
+Verify the installer itself against an independently trusted commit or signed tag before executing it. Avoid running scripts directly from mutable `main` URLs. From a verified checkout, run `sh install.sh` on Linux x86_64 (GNU) or macOS arm64, or `.\install.ps1` in Windows x64 PowerShell.
 
-```sh
-( set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/kirthi-sagar/ctxbus/main/install.sh -o "$f"; sh "$f" )
-```
-
-Windows x64, using PowerShell
-
-```powershell
-$f = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).ps1"; try { Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/kirthi-sagar/ctxbus/main/install.ps1 -OutFile $f -ErrorAction Stop; & $f } finally { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue }
-```
-
-With OpenSSL 3+, installers also require the [signed release manifest](docs/release-signing.md). Minimal hosts warn and fall back to checksums alone. The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
+Installers require OpenSSL 3+ for the [signed release manifest](docs/release-signing.md). On hosts lacking a supported verifier, only an explicit `CTXBUS_ALLOW_UNVERIFIED_BOOTSTRAP=1 sh install.sh` or `.\install.ps1 -AllowUnverifiedBootstrap` permits checksum-only installation. This loses release authentication. Neither override bypasses a failed signature check. The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
 
 To pin a release, run `export CTXBUS_VERSION=v0.9.3` or `$env:CTXBUS_VERSION = 'v0.9.3'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
@@ -41,7 +31,7 @@ ctxbus update --to v0.9.3   # Select an exact tag, including a rollback
 ctxbus --json update --check
 ```
 
-The updater reads the GitHub release manifest over HTTPS and verifies the archive against its SHA-256 checksum before using system tar to extract only the executable. Transient downloads get up to three attempts. The staged executable must run successfully and report the requested version before replacement. The updater needs write access to the executable directory. Self-update verifies the manifest by default with the enrolled offline Ed25519 release public key and checks the signed archive size and digest. Bootstrap installers warn and fall back to SHA256SUMS alone when OpenSSL 3+ is unavailable. A tag selection applies to this invocation only.
+The updater reads the GitHub release manifest over HTTPS and verifies the archive against its SHA-256 checksum before using system tar to extract only the executable. Transient downloads get up to three attempts. The staged executable must run successfully and report the requested version before replacement. The updater needs write access to the executable directory. Self-update verifies the manifest by default with the enrolled offline Ed25519 release public key and checks the signed archive size and digest. Bootstrap installers require an explicit override to use SHA256SUMS alone when OpenSSL 3+ is unavailable. A tag selection applies to this invocation only.
 
 Updates leave your workspace, CLI settings and running hub alone. To load the new version in the hub, run `ctxbus stop && ctxbus start` with your usual workspace and startup flags. On Windows, close old CLI sessions promptly. The next update or doctor run retries cleanup. If a swap was interrupted, look beside the executable for a `.ctxbus-*.recover` file. If `ctxbus.exe` is missing, rename the matching `.old` file back to `ctxbus.exe`. Verify `ctxbus --version` before removing the recovery marker.
 
@@ -292,7 +282,7 @@ A successful send records admission. The bus does not run an arbitrary command f
 
 Use `ctxbus submit --to general --peer T2 --client-op-id review-42 "Review the patch"` or MCP `ctxbus_submit` to admit the message and reserve it as work atomically. Retry with the same operation ID and identical arguments. The receipt confirms submission only. Choose direct delivery for an interactive assistant or runner for a supervised program. When acknowledging an unfiltered `ctxbus_poll` page, pass its `page_receipt` and `through_seq` (as `seq`) to `ctxbus_ack` in the same channel and session.
 
-On Unix, try a read-only round trip with a trusted program. The runner receives sanitized text on stdin. The hub commits its reply and the terminal work state together.
+On Linux with bubblewrap and working user namespaces, try a read-only round trip with a trusted program. The runner receives sanitized text on stdin. The hub commits its reply and the terminal work state together.
 
 ```sh
 ctxbus --as-peer T1 submit --to general --peer T2 --mode runner "Review this request"
@@ -317,7 +307,7 @@ Requests submitted with `--effect external-approval` (work or direct mode only) 
 
 The runner clears the inherited environment. For programs that need PATH or HOME, explicitly add `--pass-env PATH --pass-env HOME`. Only forward trusted variables. HOME may expose your other application credentials. Missing variables remain unset.
 
-Use literal repeated `--arg` values and `--dry-run` for preview (including Windows). The default lease renewal interval is 15 seconds and the default timeout is 300 seconds. A HOLD, cancellation or failed renewal stops the Unix process group when observed. The program runs with your OS permissions. Read-only describes the requested effect and does not sandbox files, network access or processes that detach. Use a separate account for isolation. Keep the private runner lease file intact during claim recovery. If execution may have started, inspect activity and the local process before reconciling manually. The activity timeline shows historical phases alongside the current intent state.
+Use literal repeated `--arg` values and `--dry-run` for preview (including Windows). The default lease renewal interval is 15 seconds and the default timeout is 300 seconds. A HOLD, cancellation or failed renewal stops the Unix process group when observed. Live read-only jobs require Linux `/usr/bin/bwrap` with namespace support. The runner probes before claiming and mounts the host filesystem read-only inside private namespaces on every launch. This still exposes readable files and filesystem sockets. On Unix, `--allow-unsandboxed-read-only` explicitly permits full account write access, including on macOS. Staged-patch jobs use ordinary account permissions. Use a separate account for isolation. Keep the private runner lease file intact during claim recovery. If execution may have started, inspect activity and the local process before reconciling manually. The activity timeline shows historical phases alongside the current intent state.
 
 A normal broadcast stays a message. The sender can explicitly mark an accepted Auto message as work. Use its returned sequence, for example 42. Add `--channel <room>` to each work command for a DM or group.
 

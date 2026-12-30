@@ -555,3 +555,38 @@ async fn normalized_path_aliases_do_not_wait_on_self() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn queued_hold_runs_before_earlier_bulk_read() {
+    let (_dir, db, admin) = fixture();
+    let writer = Writer::start(db, admin.peer_id).unwrap();
+    // Occupy the writer while both requests enqueue, without relying on sleeps.
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let first = writer.clone();
+    let blocker = tokio::spawn(async move {
+        first
+            .execute(Priority::P2, move |_, _| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap()
+    });
+    ready.await.unwrap();
+    let bulk = writer.execute(Priority::P2, |db, _| db.head());
+    let hold = writer.execute(Priority::P0, |db, a| db.operator_hold(a, None, true));
+    tokio::pin!(bulk, hold);
+    tokio::select! {
+        biased;
+        _=&mut bulk=>panic!("writer was blocked"),
+        _=&mut hold=>panic!("writer was blocked"),
+        _=tokio::task::yield_now()=>{}
+    }
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    let seq = hold.await.unwrap();
+    assert!(seq > 0);
+    assert_eq!(bulk.await.unwrap(), seq);
+}

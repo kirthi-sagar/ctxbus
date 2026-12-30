@@ -53,6 +53,44 @@ async fn finish(server: &Server, path: &Path, record: &Value) -> Result<Value> {
     )?;
     Ok(result)
 }
+// Use the same mount and namespace policy for the pre-claim probe and every
+// launch. Never retry a failed sandbox launch directly on the host.
+#[cfg(unix)]
+fn sandbox(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/usr/bin/bwrap");
+    cmd.args([
+        "--die-with-parent",
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--remount-ro",
+        "/proc",
+        "--",
+    ]);
+    cmd.arg(program);
+    cmd
+}
+
+fn read_only_policy(opt_out: bool, probe: impl FnOnce() -> bool) -> Result<()> {
+    if opt_out {
+        eprintln!(
+            "WARNING: read-only filesystem isolation disabled. Child has the account's write access."
+        );
+    } else if !probe() {
+        return Err("Cannot enforce read-only execution. Linux requires /usr/bin/bwrap and usable namespaces. Use --dry-run or explicitly accept host writes with --allow-unsandboxed-read-only.".into());
+    }
+    Ok(())
+}
+
 pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()> {
     if (o.effect == "staged-patch") != o.repo.is_some() {
         return Err("--repo is required for staged-patch and forbidden for read-only".into());
@@ -110,6 +148,21 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
     }
     if let Some(repo) = &o.repo {
         patch::base(repo)?;
+    }
+    if !o.dry_run && o.effect == "read-only" {
+        read_only_policy(o.allow_unsandboxed_read_only, || {
+            #[cfg(target_os = "linux")]
+            {
+                sandbox("/bin/true")
+                    .env_clear()
+                    .status()
+                    .is_ok_and(|s| s.success())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        })?;
     }
     let mut oversized = std::collections::BTreeSet::new();
     loop {
@@ -660,7 +713,11 @@ async fn supervise(
     tokio::pin!(shutdown);
     let deadline = sleep(Duration::from_secs(o.timeout_secs));
     tokio::pin!(deadline);
-    let mut command = std::process::Command::new(&o.exec);
+    let mut command = if o.effect == "read-only" && !o.allow_unsandboxed_read_only {
+        sandbox(&o.exec)
+    } else {
+        std::process::Command::new(&o.exec)
+    };
     if let Some(stage) = stage {
         command.current_dir(stage);
     }
@@ -793,4 +850,34 @@ fn external_data_never_runs_even_with_blanket_trust() {
     };
     assert!(!eligible(&o, "T1", 1, TaintLevel::UntrustedExternal));
     assert!(eligible(&o, "T1", 1, TaintLevel::InternalAgent));
+}
+
+#[test]
+fn read_only_boundary_fails_closed_unless_explicitly_disabled() {
+    assert!(read_only_policy(false, || false).is_err());
+    read_only_policy(true, || panic!("unexpected probe")).unwrap();
+    read_only_policy(false, || true).unwrap();
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_cannot_write_host_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("probe");
+    if sandbox("/bin/true")
+        .env_clear()
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        assert!(
+            !sandbox("/usr/bin/touch")
+                .arg(&file)
+                .env_clear()
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!file.exists());
+    } else {
+        assert!(read_only_policy(false, || false).is_err());
+    }
 }

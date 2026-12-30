@@ -468,6 +468,9 @@ pub struct Relay {
 
 #[derive(Args)]
 pub struct Runner {
+    /// Allow read-only jobs to run with the account's full write permissions.
+    #[arg(long)]
+    pub allow_unsandboxed_read_only: bool,
     #[arg(long)]
     pub exec: String,
     /// Forward one named variable to the child. Repeat for additional names.

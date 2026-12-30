@@ -99,6 +99,7 @@ pub async fn serve(path: &Path, hub: Arc<Hub>) -> Result<()> {
         }
     }
     let _cleanup = Cleanup(path.to_owned());
+    let mut delay = Duration::from_millis(10);
     let slots = Arc::new(tokio::sync::Semaphore::new(IPC_LIMIT));
     loop {
         let permit = slots
@@ -106,7 +107,14 @@ pub async fn serve(path: &Path, hub: Arc<Hub>) -> Result<()> {
             .acquire_owned()
             .await
             .map_err(|_| Failure::Offline)?;
-        let (socket, _) = listener.accept().await?;
+        let (socket, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                server::accept_retry("IPC", &mut delay, e).await?;
+                continue;
+            }
+        };
+        delay = Duration::from_millis(10);
         if check(&socket).is_ok() {
             tokio::spawn(serve_one(socket, hub.clone(), permit));
         }

@@ -60,6 +60,9 @@ pub type StoreJob = Box<dyn FnOnce(&mut Store) + Send>;
 /// Synchronous bridge used only from the blocking dispatch path.
 pub trait StoreBackend: Send + Sync {
     fn execute_store(&self, job: StoreJob) -> Result<()>;
+    fn execute_control(&self, job: StoreJob) -> Result<()> {
+        self.execute_store(job)
+    }
 }
 impl StoreBackend for Mutex<Store> {
     fn execute_store(&self, job: StoreJob) -> Result<()> {
@@ -114,6 +117,28 @@ pub(crate) enum Remote {
     Local,
     Network(Option<Vec<u8>>),
 }
+fn control_request(op: &Op) -> bool {
+    fn cancel(r: &store::RoomRequest) -> bool {
+        match r {
+            store::RoomRequest::InChannel { request, .. } => cancel(request),
+            store::RoomRequest::Work {
+                action: store::WorkAction::Cancel,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+    match op {
+        Op::Revoke { .. } | Op::RotateDashboard { .. } | Op::Recover { .. } => true,
+        Op::Send(e) => matches!(
+            e.event_kind,
+            EventKind::HoldSet | EventKind::HoldClear | EventKind::CancelRequest
+        ),
+        Op::Execution { request, .. } => control_request(request),
+        Op::Room { request, .. } => cancel(request),
+        _ => false,
+    }
+}
 impl Hub {
     pub fn new(db: Store, ca: Authority, operator: PeerId) -> Arc<Self> {
         Self::with_backend(Arc::new(Mutex::new(db)), ca, operator)
@@ -122,10 +147,22 @@ impl Hub {
         &self,
         f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.access_lane(false, f)
+    }
+    fn access_lane<T: Send + 'static>(
+        &self,
+        control: bool,
+        f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.db.execute_store(Box::new(move |db| {
+        let job: StoreJob = Box::new(move |db| {
             let _ = tx.send(f(db));
-        }))?;
+        });
+        if control {
+            self.db.execute_control(job)?;
+        } else {
+            self.db.execute_store(job)?;
+        }
         rx.recv().map_err(|_| Failure::Offline)?
     }
     pub fn with_backend(
@@ -158,7 +195,7 @@ impl Hub {
     pub fn revoke(&self, cert: &[u8]) -> Result<()> {
         let ca = self.ca.clone();
         let cert = cert.to_vec();
-        self.access(move |_| ca.revoke(&cert))
+        self.access_lane(true, move |_| ca.revoke(&cert))
     }
     pub fn token(&self, address: SocketAddr, role: EnrollmentRole, ttl_ms: i64) -> Result<Token> {
         self.scoped_token(address, role, ttl_ms, None)
@@ -221,7 +258,9 @@ impl Hub {
             return Err(Failure::Auth);
         }
         let hub = self.clone();
-        self.access(move |db| {
+        let control =
+            matches!(remote, Remote::Local) && b.peer == self.operator && control_request(&b.op);
+        self.access_lane(control, move |db| {
             let mut b = b;
             if let Op::Execution { session, request } = b.op {
                 if !matches!(remote, Remote::Local)
@@ -241,8 +280,12 @@ impl Hub {
         })
     }
     /// Share revocation notifications with the hub without exposing its issuing authority.
-    pub async fn serve_dashboard(&self, listener: TcpListener, app: Router) -> Result<()> {
-        serve_dashboard(listener, app, self.ca.clone()).await
+    pub async fn serve_dashboard(
+        self: &Arc<Self>,
+        listener: TcpListener,
+        app: Router,
+    ) -> Result<()> {
+        serve_dashboard(listener, app, self.clone()).await
     }
     fn remember(&self, nonce: MessageId, peer: Option<&PeerId>, operator: bool) -> Result<()> {
         let mut seen = self.seen.lock().map_err(|_| Failure::Offline)?;
@@ -700,22 +743,39 @@ fn retry_accept(error: &std::io::Error) -> bool {
     !matches!(error.kind(), InvalidInput | NotConnected | Unsupported)
         && !matches!(error.raw_os_error(), Some(9 | 10038))
 }
+pub(crate) async fn accept_retry(
+    lane: &str,
+    delay: &mut Duration,
+    error: std::io::Error,
+) -> Result<()> {
+    if !retry_accept(&error) {
+        eprintln!("Fatal {lane} accept failure: {error}");
+        return Err(error.into());
+    }
+    eprintln!("{lane} accept failed: {error}. Retrying in {delay:?}");
+    tokio::time::sleep(*delay).await;
+    *delay = (*delay * 2).min(Duration::from_secs(2));
+    Ok(())
+}
 pub struct Listeners {
     pub address: SocketAddr,
     tls: ServerConfig,
     https: tokio::task::JoinHandle<()>,
+    quic: Option<tokio::task::JoinHandle<()>>,
     udp: Option<quinn::Endpoint>,
     accepting: tokio::sync::watch::Sender<bool>,
     hub: Arc<Hub>,
 }
 impl Listeners {
-    pub async fn supervise_https(&mut self) -> Result<()> {
-        if let Err(e) = (&mut self.https).await {
-            eprintln!("HTTPS listener task failed: {e}");
-        }
-        Err(Failure::Io(std::io::Error::other(
-            "HTTPS listener exited unexpectedly",
-        )))
+    pub async fn supervise(&mut self) -> Result<()> {
+        let quic = self.quic.as_mut().ok_or(Failure::Offline)?;
+        let (lane, result) = tokio::select! {
+            r=&mut self.https=>("HTTPS",r),
+            r=quic=>("QUIC",r),
+        };
+        let message = format!("{lane} listener exited unexpectedly: {result:?}");
+        eprintln!("{message}");
+        Err(Failure::Io(std::io::Error::other(message)))
     }
     pub async fn bind(hub: Arc<Hub>, addr: SocketAddr) -> Result<Self> {
         let tcp = TcpListener::bind(addr).await?;
@@ -738,15 +798,9 @@ impl Listeners {
                             delay = Duration::from_millis(10);
                             pair
                         }
-                        Err(e) if retry_accept(&e) => {
-                            eprintln!("HTTPS accept failed: {e}. Retrying in {delay:?}");
-                            tokio::time::sleep(delay).await;
-                            delay = (delay * 2).min(Duration::from_secs(2));
-                            continue;
-                        }
                         Err(e) => {
-                            eprintln!("Fatal HTTPS accept failure: {e}");
-                            break;
+                            if accept_retry("HTTPS",&mut delay,e).await.is_err(){break;}
+                            continue;
                         }
                     },
                     _ = refresh.tick() => {
@@ -808,6 +862,7 @@ impl Listeners {
             https,
             tls,
             udp: None,
+            quic: None,
             accepting: tokio::sync::watch::channel(true).0,
             hub,
         };
@@ -835,7 +890,9 @@ impl Listeners {
         let hub = self.hub.clone();
         let slots = hub.slots.clone();
         let connections = Arc::new(tokio::sync::Semaphore::new(ADMISSION_LIMIT * 2));
-        tokio::spawn(async move {
+        // Quinn handles transient socket errors internally. None means the
+        // endpoint is closed permanently, so notify supervision instead of spinning.
+        self.quic = Some(tokio::spawn(async move {
             while let Some(incoming) = listener.accept().await {
                 let mut enabled = accepting.subscribe();
                 if !*enabled.borrow_and_update() {
@@ -903,7 +960,7 @@ impl Listeners {
                     }
                 });
             }
-        });
+        }));
         self.udp = Some(ep);
         Ok(())
     }
@@ -913,21 +970,71 @@ impl Drop for Listeners {
         if let Some(ep) = self.udp.take() {
             ep.close(0u32.into(), b"shutdown");
         }
+        if let Some(task) = self.quic.take() {
+            task.abort();
+        }
         self.https.abort()
+    }
+}
+
+// Keep the durable operator check at the TLS boundary, outside the
+// console's independent bearer, origin and CSRF checks.
+#[derive(Clone)]
+struct DashboardPeer {
+    hub: Arc<Hub>,
+    cert: Vec<u8>,
+    key: [u8; 32],
+}
+impl DashboardPeer {
+    async fn authorized(&self) -> bool {
+        let Self { hub, cert, key } = self.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            let operator = hub.operator.clone();
+            let ca = hub.ca.clone();
+            hub.access(move |db| {
+                ca.check_leaf(&cert, &key)?;
+                let peer = db.registered_peer(&operator, &key)?;
+                if peer.tier != AccessTier::Admin {
+                    return Err(Failure::Auth);
+                }
+                Ok(())
+            })
+        });
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), check).await,
+            Ok(Ok(Ok(())))
+        )
+    }
+    async fn lost_access(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if !self.authorized().await {
+                return;
+            }
+        }
     }
 }
 
 /// Remote operator access requires a cluster-issued, non-revoked client leaf
 /// in addition to the dashboard session. Reject bare TCP on remote binds.
-pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authority>) -> Result<()> {
+async fn serve_dashboard(listener: TcpListener, app: Router, hub: Arc<Hub>) -> Result<()> {
     let local = listener.local_addr()?.ip().is_loopback();
     let slots = Arc::new(tokio::sync::Semaphore::new(ADMISSION_LIMIT));
+    let mut delay = Duration::from_millis(10);
     loop {
-        let (socket, _) = listener.accept().await?;
+        let (socket, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                accept_retry("dashboard", &mut delay, e).await?;
+                continue;
+            }
+        };
+        delay = Duration::from_millis(10);
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let ca = ca.clone();
+        let hub = hub.clone();
+        let ca = hub.ca.clone();
         let app = app.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -962,14 +1069,31 @@ pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authori
             let Ok(record) = std::fs::read(ca.dir.join(canonical::digest(cert))) else {
                 return;
             };
-            let Ok((_, until)) = decode::<([u8; 32], i64)>(&record) else {
+            let Ok((key, until)) = decode::<([u8; 32], i64)>(&record) else {
                 return;
             };
-            if until <= now() {
+            let peer = DashboardPeer {
+                hub,
+                cert: cert.to_vec(),
+                key,
+            };
+            if until <= now() || !peer.authorized().await {
                 return;
             }
+            let guard = peer.clone();
+            let app = app.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let guard = guard.clone();
+                    async move {
+                        if !guard.authorized().await {
+                            return axum::http::StatusCode::FORBIDDEN.into_response();
+                        }
+                        next.run(request).await
+                    }
+                },
+            ));
             let svc = hyper_util::service::TowerToHyperService::new(app);
-            until_revoked(
+            let connection = until_revoked(
                 revoked,
                 tokio::time::timeout(
                     Duration::from_millis((until - now()).max(0) as u64)
@@ -979,8 +1103,8 @@ pub async fn serve_dashboard(listener: TcpListener, app: Router, ca: Arc<Authori
                         .header_read_timeout(HEADER_TIMEOUT)
                         .serve_connection(hyper_util::rt::TokioIo::new(stream), svc),
                 ),
-            )
-            .await;
+            );
+            tokio::select! {biased; _=peer.lost_access()=>{},_=connection=>{}}
         });
     }
 }
@@ -1352,4 +1476,66 @@ async fn dashboard_revocation_interrupts_connection() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn dashboard_rechecks_durable_operator_during_stream() {
+    let (dir, db, admin) = fixtures::fixture();
+    let ca = Authority::initialize(&dir.path().join("ca")).unwrap();
+    let key = fixtures::peer("T0", "A:a", AccessTier::Admin).public_key;
+    let cert = ca.issue(key).unwrap();
+    let other = [17; 32];
+    let wrong = ca.issue(other).unwrap();
+    let hub = Hub::new(db, ca, admin.peer_id);
+    assert!(
+        !DashboardPeer {
+            hub: hub.clone(),
+            cert: wrong,
+            key: other
+        }
+        .authorized()
+        .await
+    );
+    let peer = DashboardPeer { hub, cert, key };
+    assert!(peer.authorized().await);
+    let active = peer.clone();
+    let task = tokio::spawn(async move { active.lost_access().await });
+    let raw = fixtures::raw(&dir);
+    raw.execute("UPDATE peers SET access_tier=2 WHERE peer_id='T0'", [])
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), task)
+        .await
+        .unwrap()
+        .unwrap();
+    raw.execute(
+        "UPDATE peers SET access_tier=0,revoked_at_ms=1 WHERE peer_id='T0'",
+        [],
+    )
+    .unwrap();
+    assert!(!peer.authorized().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn accept_backoff_is_bounded_and_fatal_errors_escape() {
+    use std::io::{Error, ErrorKind};
+    let mut delay = Duration::from_millis(10);
+    for _ in 0..10 {
+        let start = tokio::time::Instant::now();
+        let wait = delay;
+        accept_retry(
+            "test",
+            &mut delay,
+            Error::from(ErrorKind::ConnectionAborted),
+        )
+        .await
+        .unwrap();
+        assert!(start.elapsed() >= wait);
+        assert!(delay <= Duration::from_secs(2));
+    }
+    assert_eq!(delay, Duration::from_secs(2));
+    assert!(
+        accept_retry("test", &mut delay, Error::from(ErrorKind::InvalidInput))
+            .await
+            .is_err()
+    );
 }
