@@ -57,6 +57,7 @@ pub(super) fn scope(h: &Home, peer: &PeerId, installation: &str, instance: Optio
     json!({"workspace":h.ws,"installation":installation,"peer_id":peer,"instance":instance})
 }
 pub(super) struct Delivery {
+    incarnation: String,
     scope: Value,
     message_prefix: BTreeMap<RoomId, u64>,
     path: PathBuf,
@@ -83,11 +84,18 @@ fn persist(path: &Path, data: &[u8]) -> Result<()> {
 const INSPECT: &str = "Direct paste may be pending. Inspect the pane, remove any unsent text and verify delivery before retrying with --clear-pending-paste.";
 
 impl Delivery {
-    pub(super) fn open(h: &Home, peer: &PeerId, o: &Relay, scope: Value) -> Result<Self> {
+    pub(super) fn open(
+        h: &Home,
+        peer: &PeerId,
+        o: &Relay,
+        scope: Value,
+        incarnation: &str,
+    ) -> Result<Self> {
         let digest = canonical::digest(canonical::json(&scope)?);
         let path = h.dir.join(format!("relay-inject-{digest}.json"));
         let mut d = Self {
             path,
+            incarnation: incarnation.into(),
             scope,
             _lock: None,
             message_prefix: Default::default(),
@@ -127,6 +135,17 @@ impl Delivery {
                 eprintln!("Ignoring Direct journal from a different installation");
                 data = json!({});
             }
+            if data.get("scope").is_some() {
+                if data.get("recovery_incarnation").is_none() {
+                    eprintln!(
+                        "Legacy Direct journal lacks a recovery incarnation. Verify delivery history before continuing."
+                    );
+                    d.check_incarnation(&d.scope["installation"])?;
+                    migrated = true;
+                } else {
+                    d.check_incarnation(&data["recovery_incarnation"])?;
+                }
+            }
             if data.get("message_prefix").is_some() {
                 d.message_prefix = serde_json::from_value(data["message_prefix"].take())?;
                 data = data["entries"].take();
@@ -151,7 +170,7 @@ impl Delivery {
                 entry.1.push(("cleared".into(), now()));
             }
         }
-        if d.compact() || o.clear_pending_paste || migrated {
+        if d.compact() || o.clear_pending_paste || migrated || !d.path.try_exists()? {
             d.save()?;
         }
         Ok(d)
@@ -182,6 +201,12 @@ impl Delivery {
         eprintln!("Direct compacted {count} acknowledged records, retaining room message cursors");
         true
     }
+    pub(super) fn check_incarnation(&self, live: &Value) -> Result<()> {
+        if live.as_str() != Some(&self.incarnation) {
+            return Err(format!("Direct recovery incarnation mismatch. Inspect the pane and reconcile delivery history with {} using ctxbus --operator recovery inspect before restarting.",self.path.display()).into());
+        }
+        Ok(())
+    }
     fn check_head(&self, room: &RoomId, head: u64) -> Result<()> {
         if self.message_prefix.get(room).is_some_and(|s| *s > head)
             || self
@@ -198,7 +223,7 @@ impl Delivery {
             persist(
                 &self.path,
                 &serde_json::to_vec(
-                    &json!({"scope":self.scope,"entries":self.entries,"message_prefix":self.message_prefix}),
+                    &json!({"recovery_incarnation":self.incarnation,"scope":self.scope,"entries":self.entries,"message_prefix":self.message_prefix}),
                 )?,
             )?
         }

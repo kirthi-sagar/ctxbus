@@ -467,7 +467,7 @@ impl Store {
                     )
                 };
                 let metadata = self.status_metadata(a, false)?;
-                object!({"installation":canonical::digest(meta(&self.db,"cluster_id")?),"claimable_work_count":metadata["claimable_work_count"],"cancellation_requested":metadata["cancellation_requested"],"budgets":metadata["budgets"],"budget_exhausted":metadata["budget_exhausted"],"peer_id":id,"room_label":label,"workspace":room.workspace(),"room":room.canonical(),"epoch":a.coordinator_epoch,"seq":self.room_head(room)?,"held":operator::held(&self.db,&room.canonical())?,"archive_seq":self.archive_anchor()?.seq})
+                object!({"recovery_incarnation":self.recovery_incarnation()?,"installation":canonical::digest(meta(&self.db,"cluster_id")?),"claimable_work_count":metadata["claimable_work_count"],"cancellation_requested":metadata["cancellation_requested"],"budgets":metadata["budgets"],"budget_exhausted":metadata["budget_exhausted"],"peer_id":id,"room_label":label,"workspace":room.workspace(),"room":room.canonical(),"epoch":a.coordinator_epoch,"seq":self.room_head(room)?,"held":operator::held(&self.db,&room.canonical())?,"archive_seq":self.archive_anchor()?.seq})
             }
             SetDisplay(display) => {
                 self.set_display(a, display)?;

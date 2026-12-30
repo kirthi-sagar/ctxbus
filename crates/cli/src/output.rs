@@ -784,6 +784,9 @@ pub fn backup(v: &Value) {
             v["archive_count"]
         );
         println!("{}", text(&v["warning"]));
+        if let Some(inventory) = v.get("recovery") {
+            attestation(inventory);
+        }
     }
 }
 

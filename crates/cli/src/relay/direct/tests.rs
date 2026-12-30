@@ -600,6 +600,19 @@ fn compact_prefix_preserves_pauses_and_detects_restore() {
     ));
     assert!(d.check_head(&room, 99).is_err());
     d.check_head(&room, 100).unwrap();
+    d.check_head(&room, 150).unwrap();
+    assert!(d.check_incarnation(&json!("restored")).is_err());
+    drop(d);
+    assert!(
+        Delivery::open(
+            &h,
+            &root(),
+            &o,
+            scope(&h, &root(), "test", None),
+            "restored"
+        )
+        .is_err()
+    );
     let line = live_log(&o, 1, "T2", &room, 6, "secret");
     assert!(!line.contains("secret") && line.contains("bytes=6 phase=submitted"));
     assert_eq!(
@@ -609,7 +622,7 @@ fn compact_prefix_preserves_pauses_and_detects_restore() {
 }
 
 fn open(h: &Home, peer: &PeerId, o: &Relay) -> Result<Delivery> {
-    Delivery::open(h, peer, o, scope(h, peer, "test", None))
+    Delivery::open(h, peer, o, scope(h, peer, "test", None), "test")
 }
 
 #[test]
@@ -619,7 +632,7 @@ fn direct_scope_isolates_installations_and_instances() {
     let o = options(&[]);
     let room = fixtures::room();
     let load = |hub: &str, instance: Option<&str>| {
-        Delivery::open(&h, &root(), &o, scope(&h, &root(), hub, instance))
+        Delivery::open(&h, &root(), &o, scope(&h, &root(), hub, instance), hub)
     };
     let mut first = load("old", Some("one")).unwrap();
     first.message_prefix.insert(room.clone(), 9);
@@ -640,4 +653,43 @@ fn direct_scope_isolates_installations_and_instances() {
     fs::write(h.dir.join("relay-inject-T0.json"),serde_json::to_vec(&json!({"scope":scope(&h,&root(),"old",None),"message_prefix":{},"entries":{"9":[room,[["submitted",1]]]}})).unwrap()).unwrap();
     assert!(load("old", None).unwrap().seen(&room, Bell::message(9)));
     assert!(!load("new", None).unwrap().seen(&room, Bell::message(9)));
+}
+
+#[test]
+fn restored_history_past_old_head_cannot_reuse_direct_journal() {
+    let (dir, mut db, a) = fixtures::fixture();
+    let h = home(dir.path());
+    let o = options(&[]);
+    let status = |db: &mut Store| db.room_request(&a, R::Status { state: None }).unwrap();
+    let old = status(&mut db);
+    let sc = scope(&h, &a.peer_id, old["installation"].as_str().unwrap(), None);
+    let image = db.image().unwrap();
+    let mut d = Delivery::open(
+        &h,
+        &a.peer_id,
+        &o,
+        sc.clone(),
+        old["recovery_incarnation"].as_str().unwrap(),
+    )
+    .unwrap();
+    d.message_prefix.insert(fixtures::room(), 1);
+    d.save().unwrap();
+    drop(d);
+    db.install_image(&image).unwrap();
+    for _ in 0..2 {
+        fixtures::submit(&mut db, &a, &fixtures::message()).unwrap();
+    }
+    let live = status(&mut db);
+    assert!(live["seq"].as_u64().unwrap() > 1);
+    assert_eq!(old["installation"], live["installation"]);
+    assert!(
+        Delivery::open(
+            &h,
+            &a.peer_id,
+            &o,
+            sc,
+            live["recovery_incarnation"].as_str().unwrap()
+        )
+        .is_err()
+    );
 }

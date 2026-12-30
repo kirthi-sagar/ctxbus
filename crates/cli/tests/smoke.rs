@@ -2280,11 +2280,44 @@ fn operator_snapshot_includes_wal_and_archived_history() {
     drop(db);
     h.ok(&["--as-peer", "T2", "send", "--to", "general", "later"]);
     let restore = ["--operator", "restore", "--from", path];
+    let before = open().recovery_incarnation().unwrap();
+    let previous = h.ok(&["--operator", "recovery", "list"]);
+    let scope = json!({"workspace":"local","peer_id":"T1","instance":null,"installation":previous["installation"]});
+    let journal = format!(
+        "relay-inject-{}.json",
+        canonical::digest(canonical::json(&scope).unwrap())
+    );
+    fs::write(
+        dir.join(&journal),
+        json!({"scope":scope,"recovery_incarnation":before,"message_prefix":{},"entries":{}})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        h.ok(&["--operator", "recovery", "verify"])["verified"],
+        true
+    );
     fs::write(&segment.path, b"bad").unwrap();
     assert!(!h.raw(&restore).status.success());
     assert_eq!(fs::read(&segment.path).unwrap(), b"bad");
     fs::remove_file(segment.path).unwrap();
-    assert_eq!(h.ok(&restore)["restored"], true);
+    let result = h.ok(&restore);
+    assert_eq!(
+        result["recovery"]["journals"][0]["incarnation_match"],
+        false
+    );
+    assert!(
+        !h.raw(&["--operator", "recovery", "verify"])
+            .status
+            .success()
+    );
+    assert!(dir.join(journal).is_file());
+    assert_eq!(result["restored"], true);
+    assert_ne!(before, open().recovery_incarnation().unwrap());
+    assert_eq!(
+        result["recovery"]["recovery_incarnation"],
+        open().recovery_incarnation().unwrap()
+    );
     assert!(!dir.join("restore.txn").exists());
     assert_eq!(open().verify_chain().unwrap(), head);
     fs::remove_file(&file).unwrap();
@@ -2601,7 +2634,7 @@ fn checkpoint_detects_rollback_fork_and_epoch_regression() {
     let bad = h.root().join("bad.json");
     let mut copy: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(first["operational_state_covered"], true);
-    assert_eq!(copy["checkpoint"]["format_version"], 2);
+    assert_eq!(copy["checkpoint"]["format_version"], 3);
     copy["checkpoint"]["operational_sha256"] = json!("0".repeat(64));
     fs::write(&bad, copy.to_string()).unwrap();
     assert!(
@@ -2622,12 +2655,28 @@ fn checkpoint_detects_rollback_fork_and_epoch_regression() {
     let db = rusqlite::Connection::open(h.root().join("local/bus.db")).unwrap();
     db.execute("INSERT INTO cluster_meta VALUES('hold:test','1',1)", [])
         .unwrap();
-    assert!(!live(path));
+    let compare = || {
+        h.ok(&[
+            "checkpoint",
+            "verify",
+            path,
+            "--pubkey",
+            key,
+            "--against-live",
+        ])
+    };
+    let drift = compare();
+    assert_eq!(drift["history_verified"], true);
+    assert_eq!(drift["policy_match"], false);
+    assert_eq!(drift["operational_match"], true);
     db.execute("DELETE FROM cluster_meta WHERE meta_key='hold:test'", [])
         .unwrap();
     drop(db);
     send("next");
-    assert!(live(path));
+    let drift = compare();
+    assert_eq!(drift["history_verified"], true);
+    assert_eq!(drift["policy_match"], true);
+    assert_eq!(drift["operational_match"], false);
     let epoch = |n: &str| {
         rusqlite::Connection::open(h.root().join("local/bus.db"))
             .unwrap()
@@ -2766,4 +2815,62 @@ fn direct_named_instance_requires_its_own_endpoint() {
     drop(preview);
     mcp.kill().unwrap();
     mcp.wait().unwrap();
+}
+
+#[test]
+fn operator_recovery_and_archive_preview_are_read_only() {
+    let h = three_threads();
+    h.ok(&["--as-peer", "T1", "send", "--to", "general", "preview"]);
+    let dir = h.root().join("local");
+    let db = dir.join("bus.db");
+    let before = fs::read(&db).unwrap();
+    let plan = h.ok(&["--operator", "archive", "--through", "1", "--dry-run"]);
+    assert_eq!(plan["event_count"], 1);
+    assert_eq!(plan["dry_run"], true);
+    assert!(
+        !h.raw(&["--as-peer", "T1", "recovery", "list"])
+            .status
+            .success()
+    );
+    let name = "runner-leases-T1.json";
+    let lease = dir.join(name);
+    let data = r#"{"state":"starting","room":"general","seq":1,"lease_token":"secret-proof"}"#;
+    fs::write(&lease, data).unwrap();
+    let report = h.ok(&["--operator", "recovery", "list"]);
+    assert!(!report.to_string().contains("secret-proof"));
+    assert_eq!(report["journals"][0]["phase"], "starting");
+    assert_eq!(
+        h.ok(&["--operator", "recovery", "inspect", name])["journals"][0]["seq"],
+        1
+    );
+    assert_eq!(
+        h.ok(&["--operator", "recovery", "verify"])["verified"],
+        true
+    );
+    let patch = "patch-apply-1.txn";
+    fs::write(dir.join(patch),json!({"phase":"applying","seq":1,"generation":1,"repo_path":"repo","patch_sha256":"a".repeat(64),"base_commit_sha":"b".repeat(40)}).to_string()).unwrap();
+    let inspection = h.ok(&["--operator", "recovery", "inspect", patch]);
+    assert!(
+        inspection["journals"][0]["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("patch reconcile 1")
+    );
+    assert!(dir.join(patch).exists());
+    fs::write(
+        dir.join("restore.txn"),
+        r#"{"phase":"installing","workspace_id":"local","rollback_dir":"saved"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        h.ok(&["--operator", "recovery", "inspect", "restore.txn"])["database"],
+        "blocked by restore.txn"
+    );
+    assert!(
+        !h.raw(&["--operator", "recovery", "verify"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(lease).unwrap(), data);
+    assert_eq!(fs::read(db).unwrap(), before);
 }

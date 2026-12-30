@@ -1752,10 +1752,12 @@ fn checkpoint_detects_operational_changes_without_new_events() {
         assert_eq!(sql.execute(change, []).unwrap(), 1);
         let current = db.checkpoint().unwrap();
         assert_eq!(previous["head_hash"], current["head_hash"]);
-        assert_ne!(
-            previous["operational_sha256"], current["operational_sha256"],
-            "{change}"
-        );
+        let policy =
+            change.contains("peers") || change.contains("hold:") || change.contains("room_acl");
+        let result = db.compare_checkpoint(&previous).unwrap();
+        assert_eq!(result["history_verified"], true);
+        assert_eq!(result["policy_match"], !policy, "{change}");
+        assert_eq!(result["operational_match"], policy, "{change}");
         previous = current;
     }
 }

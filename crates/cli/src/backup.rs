@@ -138,9 +138,7 @@ fn inspect(h: &Home, dir: &Path, created: u64) -> Result<Value> {
         segment(&name)?;
         let file = dir.join(ARCH).join(&name);
         let len = regular(&file)?;
-        if Store::file_sha256(&file)? != hash {
-            return Err("archive checksum mismatch".into());
-        }
+        // verify_chain below checks each segment's SHA-256 while decoding it.
         parts.push(json!({"name":name,"sha256":hash,"size_bytes":len}));
     }
     let head = db.verify_chain()?.seq;
@@ -367,6 +365,8 @@ pub fn restore(h: &Home, path: &Path) -> Result<()> {
     replace_verified(h, stage, &v)?;
     let mut result = summary(path, &v);
     result["restored"] = json!(true);
+    result["recovery"] = (|| inventory(h, Some(&open(h,&h.dir)?), None))()
+        .unwrap_or_else(|_|json!({"warning":"Restore committed but inventory unavailable. Run ctxbus --operator recovery list before resuming."}));
     h.emit(output::backup, result)
 }
 
@@ -397,6 +397,15 @@ fn replace_verified(h: &Home, stage: Stage, v: &Value) -> Result<()> {
         {
             return Err("post-restore verification mismatch".into());
         }
+        // Keep the rollback set protected until the new identity commits.
+        Store::open(
+            &h.path(),
+            StoreConfig {
+                workspace: h.ws.clone(),
+                now_ms: now(),
+            },
+        )?
+        .rotate_recovery_incarnation(now())?;
         Ok(())
     };
     let result = install();
@@ -550,9 +559,10 @@ fn validate_checkpoint(doc: &Value, key: &[u8; 32]) -> Result<()> {
     if doc.as_object().is_none_or(|o| o.len() != 3)
         || !matches!(
             (integer("format_version")?, cp.as_object().map(|o| o.len())),
-            (1, Some(9)) | (2, Some(10))
+            (1, Some(9)) | (2, Some(10)) | (3, Some(11))
         )
-        || (cp["format_version"] == 2 && !digest(&cp["operational_sha256"]))
+        || (cp["format_version"] == 3 && !digest(&cp["policy_sha256"]))
+        || (cp["format_version"] != 1 && !digest(&cp["operational_sha256"]))
         || cp["schema_version"] != Store::SCHEMA_VERSION
         || integer("coordinator_epoch")? == 0
         || integer("exported_at_ms")? == 0
@@ -575,7 +585,7 @@ fn validate_checkpoint(doc: &Value, key: &[u8; 32]) -> Result<()> {
 }
 
 pub fn checkpoint(h: &Home, cmd: args::Checkpoint) -> Result<()> {
-    let summary = match cmd {
+    let mut summary = match cmd {
         args::Checkpoint::Export { out } => {
             let _guard = h.activity(false)?;
             check(&h.dir.join("T0.key"))?;
@@ -596,7 +606,7 @@ pub fn checkpoint(h: &Home, cmd: args::Checkpoint) -> Result<()> {
                 ))
             };
             publish(&path, canonical::json(&doc)?.as_bytes())?;
-            json!({"operational_state_covered":true,"path":path,"public_key":releases::hex(&id.public()),"key_id":doc["key_id"],"head_seq":cp["head_seq"]})
+            json!({"policy_state_covered":true,"operational_state_covered":true,"path":path,"public_key":releases::hex(&id.public()),"key_id":doc["key_id"],"head_seq":cp["head_seq"]})
         }
         args::Checkpoint::Verify {
             path,
@@ -606,6 +616,7 @@ pub fn checkpoint(h: &Home, cmd: args::Checkpoint) -> Result<()> {
             let doc = canonical::parse(&bounded(&path, 16 * 1024)?)?;
             validate_checkpoint(&doc, &public_key(&pubkey)?)?;
             let cp = &doc["checkpoint"];
+            let mut result = json!({"verified":true,"against_live":against_live,"head_seq":cp["head_seq"],"workspace_id":cp["workspace_id"],"format_version":cp["format_version"],"operational_state_covered":cp["format_version"]!=1,"policy_state_covered":cp["format_version"]==3,"history_verified":false,"policy_match":false,"operational_match":false});
             if against_live {
                 let _guard = h.activity(false)?;
                 regular(&h.path())?;
@@ -619,28 +630,36 @@ pub fn checkpoint(h: &Home, cmd: args::Checkpoint) -> Result<()> {
                         now_ms: now(),
                     },
                 )?;
-                let live = db.checkpoint()?;
-                if cp["format_version"] == 2
-                    && live["operational_sha256"] != cp["operational_sha256"]
-                {
-                    return Err("checkpoint operational state changed: investigate legitimate changes or tampering".into());
+                let comparison = match db.compare_checkpoint(cp) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        result["verified"] = json!(false);
+                        result["comparison_error"] =
+                            json!("Live history or state unavailable. No matches established.");
+                        h.emit(output::attestation, result)?;
+                        return Err(err.into());
+                    }
+                };
+                for field in [
+                    "history_verified",
+                    "policy_match",
+                    "operational_match",
+                    "epoch_valid",
+                ] {
+                    result[field] = comparison[field].clone();
                 }
-                let seq = cp["head_seq"].as_u64().ok_or("missing sequence")?;
-                if live["workspace_id"] != cp["workspace_id"]
-                    || live["coordinator_epoch"].as_u64() < cp["coordinator_epoch"].as_u64()
-                    || live["head_seq"].as_u64() < Some(seq)
-                    || db.hash_at(seq)?.as_deref() != cp["head_hash"].as_str()
-                    || db
-                        .hash_at(cp["archive_anchor_seq"].as_u64().ok_or("missing anchor")?)?
-                        .as_deref()
-                        != cp["archive_anchor_hash"].as_str()
-                {
+                if result["history_verified"] != true || result["epoch_valid"] != true {
+                    result["verified"] = json!(false);
+                    h.emit(output::attestation, result)?;
                     return Err("checkpoint mismatch: workspace, epoch regression, rollback or history fork".into());
                 }
             }
-            json!({"operational_state_covered":cp["format_version"]==2,"verified":true,"against_live":against_live,"head_seq":cp["head_seq"],"workspace_id":cp["workspace_id"]})
+            result
         }
     };
+    summary["coverage_note"] = json!(
+        "Live matches require --against-live and covered fields. Drift can be legitimate. External CA files and client journals are outside the database digest."
+    );
     h.emit(output::attestation, summary)
 }
 
@@ -653,4 +672,244 @@ fn legacy_checkpoint_is_history_only() {
     let bytes = format!("ctxbus-checkpoint-v1\n{}", canonical::json(&cp).unwrap());
     let doc = json!({"checkpoint":cp,"key_id":key_id(&id.public()),"signature":id.sign(bytes.as_bytes())});
     validate_checkpoint(&doc, &id.public()).unwrap();
+    let mut cp = doc["checkpoint"].clone();
+    cp["format_version"] = json!(2);
+    cp["operational_sha256"] = json!("a".repeat(64));
+    let bytes = checkpoint_bytes(&cp).unwrap();
+    let v2 = json!({"checkpoint":cp,"key_id":key_id(&id.public()),"signature":id.sign(&bytes)});
+    validate_checkpoint(&v2, &id.public()).unwrap();
+}
+
+pub fn archive_plan(h: &Home, through: u64, dry_run: bool) -> Result<()> {
+    if !dry_run {
+        return Err("only archive --dry-run is supported".into());
+    }
+    // Take the existing shared activity lock without creating a workspace or migrating it.
+    let lock = h
+        .dir
+        .parent()
+        .ok_or("missing workspace parent")?
+        .join(format!(".activity-{}", canonical::digest(h.ws.as_str())));
+    check(&lock)?;
+    let guard = File::open(lock)?;
+    guard
+        .try_lock_shared()
+        .map_err(|_| "workspace restore or migration in progress")?;
+    h.check_restore()?;
+    check(&h.dir.join("T0.key"))?;
+    h.emit(output::attestation, open(h, &h.dir)?.archive_plan(through)?)
+}
+
+// Never serialize raw recovery documents: runner records contain lease credentials.
+fn inventory(h: &Home, db: Option<&Store>, only: Option<&str>) -> Result<Value> {
+    let mut report = match db {
+        Some(db) => db.recovery_inventory()?,
+        None => json!({"workspace":h.ws,"database":"blocked by restore.txn"}),
+    };
+    let mut journals = Vec::new();
+    for entry in fs::read_dir(&h.dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        if only.is_some_and(|s| s != name) {
+            continue;
+        }
+        let (kind, action) = if name == "restore.txn" {
+            ("restore","Keep the hub stopped. Inspect rollback_dir and recover matching database and sidecars before ctxbus doctor.".to_owned())
+        } else if let Some(seq) = name
+            .strip_prefix("patch-apply-")
+            .and_then(|s| s.strip_suffix(".txn"))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            (
+                "patch",
+                format!(
+                    "Inspect git status and HEAD, then ctxbus --operator patch reconcile {seq} --outcome applied|rejected|stale"
+                ),
+            )
+        } else if name.starts_with("runner-leases-") && name.ends_with(".json") {
+            (
+                "runner",
+                "Inspect child process and artifacts before resuming the original runner".into(),
+            )
+        } else if name.starts_with("relay-inject-") && name.ends_with(".json") {
+            ("direct","Inspect pane and delivery history. Reconcile incarnation before resuming. Use --clear-pending-paste only after confirming delivery.".into())
+        } else {
+            continue;
+        };
+        let mut item = json!({"name":name,"kind":kind,"workspace":h.ws,"incarnation_match":null,"remediation":action});
+        match bounded(&path, 16 * 1024 * 1024)
+            .and_then(|bytes| Ok(serde_json::from_slice::<Value>(&bytes)?))
+        {
+            Ok(v) if v.is_object() => {
+                for field in [
+                    "seq",
+                    "room",
+                    "generation",
+                    "rollback_dir",
+                    "workspace_id",
+                    "recovery_incarnation",
+                ] {
+                    if v[field].is_string() || v[field].is_u64() {
+                        item[field] = v[field].clone();
+                    }
+                }
+                item["phase"] = v
+                    .get("phase")
+                    .or_else(|| v.get("state"))
+                    .and_then(Value::as_str)
+                    .into();
+                if kind == "runner" {
+                    item["peer_id"] = json!(
+                        name.trim_start_matches("runner-leases-")
+                            .trim_end_matches(".json")
+                    );
+                    if let Some(seq) = v["result"]["seq"].as_u64() {
+                        item["seq"] = json!(seq);
+                    }
+                }
+                if kind == "runner"
+                    && let Some(n) = item["seq"].as_u64()
+                {
+                    item["remediation"] = json!(format!(
+                        "ctxbus --operator explain {n}. Inspect child and effects before resuming the original runner."
+                    ));
+                }
+                if kind == "direct" {
+                    for field in ["installation", "peer_id", "instance", "workspace"] {
+                        if let Some(value) = v["scope"][field].as_str() {
+                            item["scope"][field] = json!(value);
+                        }
+                    }
+                    if let Some(id) = v["recovery_incarnation"].as_str()
+                        && db.is_some()
+                    {
+                        item["incarnation_match"] = json!(
+                            report["recovery_incarnation"] == id
+                                && report["installation"] == v["scope"]["installation"]
+                                && report["workspace"] == v["scope"]["workspace"]
+                        );
+                    } else {
+                        item["note"] =
+                            json!("Legacy or unavailable incarnation. Inspect manually.");
+                    }
+                    let mut phases = BTreeSet::new();
+                    for entry in v
+                        .get("entries")
+                        .unwrap_or(&v)
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|m| m.values())
+                    {
+                        if let Some(phase) = entry[1]
+                            .as_array()
+                            .and_then(|a| a.last())
+                            .and_then(|a| a[0].as_str())
+                        {
+                            phases.insert(phase);
+                        }
+                    }
+                    item["phase"] = json!(phases);
+                }
+                item["valid"] = json!(match kind {
+                    "direct" =>
+                        v["entries"].is_object()
+                            && v["scope"]["peer_id"].is_string()
+                            && v["message_prefix"].is_object()
+                            && name
+                                == format!(
+                                    "relay-inject-{}.json",
+                                    canonical::digest(canonical::json(&v["scope"])?)
+                                ),
+                    "patch" =>
+                        v["phase"] == "applying"
+                            && digest(&v["patch_sha256"])
+                            && v["repo_path"].is_string()
+                            && v["generation"].is_u64()
+                            && v["base_commit_sha"].as_str().is_some_and(
+                                |s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                            )
+                            && Some(name)
+                                == v["seq"]
+                                    .as_u64()
+                                    .map(|n| format!("patch-apply-{n}.txn"))
+                                    .as_deref(),
+                    "runner" =>
+                        item["seq"].is_u64()
+                            && v["room"].is_string()
+                            && (v["state"] != "finish_prepared"
+                                || matches!(serde_json::from_value::<store::RoomRequest>(v["request"].clone()),Ok(store::RoomRequest::RunnerFinish{seq,token,envelope,..}) if v["seq"]==seq && v["lease_token"]==token && v["room"]==envelope.to_room.canonical()))
+                            && matches!(
+                                v["state"].as_str(),
+                                Some(
+                                    "pending"
+                                        | "starting"
+                                        | "child_exited"
+                                        | "artifact_staged"
+                                        | "finish_prepared"
+                                        | "complete"
+                                )
+                            ),
+                    _ =>
+                        v["workspace_id"] == h.ws.as_str()
+                            && v["rollback_dir"].is_string()
+                            && v["phase"].is_string(),
+                });
+            }
+            _ => {
+                item["valid"] = json!(false);
+                item["phase"] = json!("invalid or unreadable");
+            }
+        }
+        journals.push(item);
+    }
+    if only.is_some() && journals.is_empty() {
+        return Err("unknown recovery journal".into());
+    }
+    journals.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    report["journals"] = json!(journals);
+    Ok(report)
+}
+
+pub fn recovery(h: &Home, cmd: args::Recovery) -> Result<()> {
+    check(&h.dir.join("T0.key"))?;
+    let marker = h.dir.join("restore.txn");
+    check(&marker)?;
+    // A half-installed database must never be opened, even for inspection.
+    let blocked = marker.try_exists()?;
+    let _guard = h.activity(blocked)?;
+    let db = if blocked {
+        h.key(root(), false)?;
+        None
+    } else {
+        Some(open(h, &h.dir)?)
+    };
+    let only = match &cmd {
+        args::Recovery::Inspect { journal } => journal.as_deref(),
+        _ => None,
+    };
+    let mut report = inventory(h, db.as_ref(), only)?;
+    if matches!(cmd, args::Recovery::Verify) {
+        if let Some(db) = db.as_ref() {
+            db.integrity_check()?;
+            db.verify_chain()?;
+        }
+        let ok = !blocked
+            && report["journals"].as_array().is_some_and(|items| {
+                items.iter().all(|v| {
+                    v["valid"] == true && (v["kind"] != "direct" || v["incarnation_match"] == true)
+                })
+            });
+        report["verified"] = json!(ok);
+        report["checks"] = json!(
+            "Database integrity, event chain, journal metadata and Direct identity only. Inspect external effects separately."
+        );
+        h.emit(output::attestation, report)?;
+        if !ok {
+            return Err("Recovery inventory requires manual inspection".into());
+        }
+        return Ok(());
+    }
+    h.emit(output::attestation, report)
 }

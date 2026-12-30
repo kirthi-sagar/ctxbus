@@ -28,6 +28,16 @@ pub struct Options {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// Preview archive impact only. Does not rotate history.
+    Archive {
+        #[arg(long)]
+        through: u64,
+        #[arg(long, required = true)]
+        dry_run: bool,
+    },
+    /// Operator inspection only. Never clears recovery journals.
+    #[command(subcommand)]
+    Recovery(Recovery),
     /// Offline release key generation and signing.
     #[command(subcommand)]
     Release(Release),
@@ -632,4 +642,15 @@ fn instance_name(name: &str) -> Result<String, String> {
         return Err("instance must start with a letter or digit and use 1-48 lowercase ASCII letters, digits, _ or -".into());
     }
     Ok(name.into())
+}
+
+#[derive(Subcommand)]
+pub enum Recovery {
+    List,
+    /// Inspect all recovery metadata or a single workspace journal filename.
+    Inspect {
+        journal: Option<String>,
+    },
+    /// Check database integrity, history and journal metadata without executing recovery.
+    Verify,
 }

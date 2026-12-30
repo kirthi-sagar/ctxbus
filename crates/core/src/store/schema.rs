@@ -125,6 +125,12 @@ impl Store {
                 }
             }
         }
+        if !readonly {
+            tx.execute(
+                "INSERT OR IGNORE INTO cluster_meta VALUES('recovery_incarnation',?1,?2)",
+                params![canonical::digest(meta(&tx, "cluster_id")?), config.now_ms],
+            )?;
+        }
         tx.commit()?;
         let mut archive = path.as_os_str().to_os_string();
         archive.push(".archives");

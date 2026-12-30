@@ -751,9 +751,11 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
         }
     };
     let mut proof = None;
+    let mut incarnation = None;
     let mut scope = None;
     if o.mode == "direct" {
         let status = retry(async || source.get(R::Status { state: None }).await).await?;
+        incarnation = status["recovery_incarnation"].as_str().map(str::to_owned);
         let installation = status["installation"]
             .as_str()
             .ok_or("Hub lacks installation identity. Upgrade or use --mode wake")?;
@@ -783,6 +785,9 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             source.peer(),
             &o,
             scope.ok_or("missing Direct scope")?,
+            incarnation
+                .as_deref()
+                .ok_or("Hub lacks recovery incarnation. Upgrade or use --mode wake")?,
         )?)
     } else {
         None
@@ -810,6 +815,10 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
         interval.tick().await;
         if let Some(p) = &proof {
             p.check()?;
+        }
+        if let Some(d) = &direct {
+            let status = retry(async || source.get(R::Status { state: None }).await).await?;
+            d.check_incarnation(&status["recovery_incarnation"])?;
         }
         let rows = retry(async || source.batch(only.as_ref(), o.max_hops).await).await?;
         if let Some(anchor) = rows

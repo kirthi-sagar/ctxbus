@@ -342,3 +342,35 @@ fn abandoned_dm_can_archive_without_stop_confirmation() {
     );
     db.archive(&root, seq).unwrap();
 }
+
+#[test]
+fn archive_preview_counts_blockers_without_writing() {
+    let (dir, mut db, root) = fixture();
+    let seq = submit(&mut db, &root, &message()).unwrap().seq;
+    db.room_request(
+        &root,
+        R::Work {
+            action: Mark,
+            seq: Some(seq),
+            token: None,
+        },
+    )
+    .unwrap();
+    let sql = raw(&dir);
+    sql.execute(
+        "INSERT OR REPLACE INTO sync_cursors SELECT workspace_id,peer_id,room_id,0,1,1 FROM peers",
+        [],
+    )
+    .unwrap();
+    let before = db.checkpoint().unwrap();
+    let plan = db.archive_plan(seq).unwrap();
+    assert_eq!(plan["open_work_items"], 1);
+    assert_eq!(plan["lagging_peer_cursors"], 1);
+    assert_eq!(plan["event_count"], seq);
+    assert!(plan["hot_bytes_estimate"].as_u64().unwrap() > 0);
+    assert_eq!(
+        db.compare_checkpoint(&before).unwrap()["operational_match"],
+        true
+    );
+    assert!(db.archive(&root, seq).is_err());
+}

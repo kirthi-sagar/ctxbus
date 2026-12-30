@@ -1,4 +1,11 @@
 use super::*;
+
+#[derive(Clone, Copy, PartialEq)]
+enum DigestScope {
+    Legacy,
+    Policy,
+    Operations,
+}
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -125,11 +132,31 @@ impl Store {
             hash: meta(&self.db, "archive_anchor_hash")?,
         })
     }
+    /// Legacy read-only images use the same initial identity as first writable open.
+    pub fn recovery_incarnation(&self) -> Result<String> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT meta_value FROM cluster_meta WHERE meta_key='recovery_incarnation'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(canonical::digest(meta(&self.db, "cluster_id")?)))
+    }
+    pub fn rotate_recovery_incarnation(&mut self, now: i64) -> Result<()> {
+        set_meta(&self.db, "recovery_incarnation", Uuid::now_v7(), now)
+    }
+
     // Hash ordered, table-tagged canonical records inside the checkpoint read transaction.
     // Exclude volatile peer telemetry and never serialize individual records into the export.
-    fn operational_digest(&self) -> Result<String> {
+    fn state_digest(&self, scope: DigestScope) -> Result<String> {
         let mut hash = Sha256::new();
-        hash.update(b"ctxbus-operational-state-v1\n");
+        hash.update(match scope {
+            DigestScope::Legacy => "ctxbus-operational-state-v1\n",
+            DigestScope::Policy => "ctxbus-policy-v3\n",
+            DigestScope::Operations => "ctxbus-operations-v3\n",
+        });
         for (table, columns, order) in [
             (
                 "peers",
@@ -166,12 +193,56 @@ impl Store {
                 "seq,workspace_id,room_id,generation,repo_path,base_commit_sha,patch_path,patch_sha256,patch_bytes,state,reviewer,decided_at_ms,created_at_ms",
                 "seq",
             ),
+            (
+                "session_taint",
+                "workspace_id,peer_id,session_id,source_channel_id,first_seq,last_seq",
+                "workspace_id,peer_id,session_id,source_channel_id",
+            ),
+            (
+                "sync_cursors",
+                "workspace_id,peer_id,room_id,applied_seq,applied_epoch,updated_at_ms",
+                "workspace_id,peer_id,room_id",
+            ),
+            (
+                "shared_blackboard",
+                "workspace_id,room_id,fact_key,value_json,conflict_set_json,version,visibility_tier,owner_tier,auto_lww,pinned,updated_by_peer,updated_by_seq,ttl_expires_ms,status,current_edit_id,causal_clock_json,coordinator_epoch,taint_level",
+                "workspace_id,room_id,fact_key",
+            ),
+            (
+                "event_keys",
+                "event_id,idempotency_key,request_hash,committed_seq,result_json",
+                "committed_seq",
+            ),
             ("cluster_meta", "meta_key,meta_value", "meta_key"),
         ] {
-            let filter = if table == "cluster_meta" {
-                "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','archive_anchor_seq','archive_anchor_hash','active_node_id','node_role')"
-            } else {
+            let policy = matches!(table, "peers" | "rooms" | "room_acl");
+            if table != "cluster_meta"
+                && match scope {
+                    DigestScope::Legacy => matches!(
+                        table,
+                        "session_taint" | "sync_cursors" | "event_keys" | "shared_blackboard"
+                    ),
+                    DigestScope::Policy => !policy,
+                    DigestScope::Operations => policy,
+                }
+            {
+                continue;
+            }
+            // Schema 7 stores execution sessions and actual exchange/turn budgets in metadata.
+            let filter = if table != "cluster_meta" {
                 ""
+            } else {
+                match scope {
+                    DigestScope::Legacy => {
+                        "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','archive_anchor_seq','archive_anchor_hash','active_node_id','node_role')"
+                    }
+                    DigestScope::Policy => {
+                        "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','active_node_id','node_role')"
+                    }
+                    DigestScope::Operations => {
+                        "WHERE meta_key GLOB 'budget:*' OR meta_key GLOB 'execution:*' OR meta_key GLOB 'taint_vis:*' OR meta_key GLOB 'exchange:*' OR meta_key GLOB 'turn:*' OR meta_key GLOB 'turn_floor:*' OR meta_key GLOB 'exchange_floor:*' OR meta_key GLOB 'paused:*'"
+                    }
+                }
             };
             let mut stmt = self.db.prepare(&format!(
                 "SELECT json_array({columns}) FROM {table} {filter} ORDER BY {order}"
@@ -182,6 +253,12 @@ impl Store {
                 hash.update(canonical::json(&(table, record))?);
                 hash.update(b"\n");
             }
+        }
+        if scope == DigestScope::Policy {
+            hash.update(canonical::json(&(
+                "recovery_incarnation",
+                self.recovery_incarnation()?,
+            ))?);
         }
         Ok(canonical::hex(&hash.finalize()))
     }
@@ -198,9 +275,40 @@ impl Store {
         )
         .map_err(|_| Error::Overflow)?;
         Ok(
-            object!({"format_version":2,"operational_sha256":self.operational_digest()?,"workspace_id":self.workspace,"schema_version":Self::SCHEMA_VERSION,
+            object!({"format_version":3,"policy_sha256":self.state_digest(DigestScope::Policy)?,"operational_sha256":self.state_digest(DigestScope::Operations)?,"workspace_id":self.workspace,"schema_version":Self::SCHEMA_VERSION,
           "coordinator_epoch":self.epoch()?,"head_seq":head.seq,"head_hash":head.hash,
           "archive_anchor_seq":anchor.seq,"archive_anchor_hash":anchor.hash,"exported_at_ms":exported_at_ms}),
+        )
+    }
+
+    /// One verified scan for both historical positions and the live digest snapshot.
+    pub fn compare_checkpoint(&self, cp: &Value) -> Result<Value> {
+        let _read = self.db.unchecked_transaction()?;
+        let seq = cp["head_seq"].as_u64().ok_or(Error::Schema)?;
+        let anchor = cp["archive_anchor_seq"].as_u64().ok_or(Error::Schema)?;
+        let mut history = seq == 0 && cp["head_hash"] == canonical::GENESIS;
+        let mut boundary = anchor == 0 && cp["archive_anchor_hash"] == canonical::GENESIS;
+        let head = self.walk_snapshot(|ev| {
+            if ev.seq == seq {
+                history = cp["head_hash"] == ev.event_hash;
+            }
+            if ev.seq == anchor {
+                boundary = cp["archive_anchor_hash"] == ev.event_hash;
+            }
+            Ok(())
+        })?;
+        let version = cp["format_version"].as_u64().ok_or(Error::Schema)?;
+        let operational = match version {
+            1 => false,
+            2 => cp["operational_sha256"] == self.state_digest(DigestScope::Legacy)?,
+            3 => cp["operational_sha256"] == self.state_digest(DigestScope::Operations)?,
+            _ => return Err(Error::Schema),
+        };
+        Ok(
+            object!({"history_verified":history && boundary && anchor<=seq && head.seq>=seq && cp["workspace_id"]==self.workspace.as_str(),
+            "epoch_valid":Some(self.epoch()?)>=cp["coordinator_epoch"].as_u64(),
+            "policy_match":version==3 && cp["policy_sha256"]==self.state_digest(DigestScope::Policy)?,
+            "operational_match":operational}),
         )
     }
 
@@ -231,8 +339,9 @@ impl Store {
 
     pub fn verify_chain(&self) -> Result<ArchiveAnchor> {
         self.verified_archive.replace(None);
+        let _read = self.db.unchecked_transaction()?;
         let boundary = (self.epoch()?, self.archive_anchor()?);
-        let head = self.walk_verified(|_| Ok(()))?;
+        let head = self.walk_snapshot(|_| Ok(()))?;
         self.verified_archive.replace(Some(boundary));
         Ok(head)
     }
@@ -263,6 +372,8 @@ impl Store {
         &self,
         mut visit: impl FnMut(&ContextEvent) -> Result<()>,
     ) -> Result<ArchiveAnchor> {
+        #[cfg(test)]
+        WALKS.with(|n| n.set(n.get() + 1));
         let anchor = self.archive_anchor()?;
         let mut seq = 1u64;
         let mut epoch = 1u64;
@@ -319,6 +430,71 @@ impl Store {
         }
         Ok(())
     }
+    pub fn archive_plan(&self, through: Seq) -> Result<Value> {
+        let tx = self.db.unchecked_transaction()?;
+        let anchor = self.archive_anchor()?.seq;
+        if through <= anchor || through > self.head()? {
+            return Err(Error::Invalid("archive range"));
+        }
+        let (count,bytes)=tx.query_row("SELECT count(*),coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM context_events WHERE seq>?1 AND seq<=?2",params![anchor,through],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?)))?;
+        let mut plan = object!({"dry_run":true,"through":through,"archive_anchor_seq":anchor,"event_count":count,"hot_bytes_estimate":bytes,"estimate_basis":"UTF-8 payload bytes only"});
+        for (field, sql) in [
+            (
+                "open_work_items",
+                "SELECT count(*) FROM work_items WHERE seq<=?1 AND state NOT IN ('completed','failed')",
+            ),
+            (
+                "lagging_peer_cursors",
+                "SELECT count(*) FROM sync_cursors WHERE applied_seq<?1",
+            ),
+            (
+                "unresolved_inbox_messages",
+                "SELECT count(*) FROM inbox_messages WHERE created_seq<=?1 AND state IN ('queued','running','claimed')",
+            ),
+        ] {
+            plan[field] = object!(tx.query_row(sql, [through], |r| r.get::<_, u64>(0))?);
+        }
+        plan["blocked_by_work"] = object!(plan["open_work_items"] != 0);
+        Ok(plan)
+    }
+
+    /// Operator metadata only. Never return lease proofs or response envelopes.
+    pub fn recovery_inventory(&self) -> Result<Value> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut inventory = object!({"workspace":self.workspace,"installation":canonical::digest(meta(&tx,"cluster_id")?),"recovery_incarnation":self.recovery_incarnation()?});
+        for (field, sql) in [
+            (
+                "leases_to_inspect",
+                "SELECT json_object('seq',seq,'room',room_id,'owner',owner,'generation',generation,'until_ms',until_ms,'state',state) FROM work_items WHERE state IN ('claimed','running','cancellation_requested') ORDER BY seq",
+            ),
+            (
+                "peer_cursors",
+                "SELECT json_object('room',room_id,'peer',peer_id,'applied_seq',applied_seq) FROM sync_cursors ORDER BY peer_id,room_id",
+            ),
+            (
+                "pending_approvals",
+                "SELECT CAST(seq AS TEXT) FROM approval_decisions WHERE state='pending' ORDER BY seq",
+            ),
+            (
+                "revoked_peers",
+                "SELECT json_quote(peer_id) FROM peers WHERE revoked_at_ms IS NOT NULL ORDER BY peer_id",
+            ),
+            (
+                "runner_anomalies",
+                "SELECT json_object('seq',seq,'room',room_id,'owner',owner,'generation',generation,'phase',attempt_state,'process',process_state,'state',state,'remediation','ctxbus --operator explain '||seq) FROM execution_intents JOIN work_items USING(workspace_id,room_id,seq) WHERE delivery_mode='runner' AND (attempt_state='effect_uncertain' OR state IN ('claimed','running','cancellation_requested') OR process_state='lost' OR (state='completed' AND attempt_state!='completed') OR (state='failed' AND attempt_state NOT IN ('failed','cancelled'))) ORDER BY seq",
+            ),
+        ] {
+            let mut stmt = tx.prepare(sql)?;
+            let mut rows = stmt.query([])?;
+            let mut list = Vec::<Value>::new();
+            while let Some(row) = rows.next()? {
+                list.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+            }
+            inventory[field] = Value::Array(list);
+        }
+        Ok(inventory)
+    }
+
     /// Rotate a contiguous, already committed prefix. Publish and fsync the
     /// segment before switching the anchor and removing hot copies atomically.
     pub fn archive(&mut self, auth: &CommitAuthority, through: Seq) -> Result<ArchiveManifest> {
@@ -332,7 +508,8 @@ impl Store {
             }
             Ok(())
         };
-        check_work(&self.db)?;
+        let read = self.db.unchecked_transaction()?;
+        check_work(&read)?;
         let old = self.archive_anchor()?;
         if through <= old.seq || through > self.head()? {
             return Err(Error::Invalid("archive range"));
@@ -340,47 +517,30 @@ impl Store {
         // Rotation can happen after promotion. Use the final archived event,
         // not the epoch of the operator that ran the previous rotation.
         let mut prior_epoch = (old.seq == 0).then_some(1);
-        self.walk_verified(|event| {
-            if event.seq == old.seq {
-                prior_epoch = Some(event.coordinator_epoch);
-            }
-            Ok(())
-        })?;
-        let prior_epoch = prior_epoch.ok_or(Error::Integrity(old.seq))?;
         let id = Uuid::now_v7().to_string();
         fs::create_dir_all(&self.archive_dir)?;
         let tmp = self.archive_dir.join(format!("{id}.tmp"));
         let filename = format!("{id}.jsonl");
         let path = self.archive_dir.join(&filename);
-        let mut file = File::create_new(&tmp)?;
+        let opened = File::create_new(&tmp)?;
+        let _cleanup = Scratch(tmp.clone());
+        let mut file = opened;
         let mut hash = Sha256::new();
         let mut prev = old.hash.clone();
-        let mut seq = old.seq + 1;
-        let mut epoch = prior_epoch;
-        {
-            let mut stmt = self.db.prepare(
-                "SELECT *
-                FROM context_events
-                WHERE workspace_id=?1
-                AND seq>?2
-                AND seq<=?3
-                ORDER BY seq",
-            )?;
-            let mut rows = stmt.query(params![self.workspace.as_str(), old.seq, through])?;
-            while let Some(r) = rows.next()? {
-                let ev = events::decode(r)?;
-                ev.verify(seq, &prev, epoch)?;
-                let line = json(&ev)? + "\n";
+        self.walk_snapshot(|event| {
+            if event.seq == old.seq {
+                prior_epoch = Some(event.coordinator_epoch);
+            }
+            if event.seq > old.seq && event.seq <= through {
+                let line = json(event)? + "\n";
                 file.write_all(line.as_bytes())?;
                 hash.update(line.as_bytes());
-                prev = ev.event_hash;
-                epoch = ev.coordinator_epoch;
-                seq += 1;
+                prev.clone_from(&event.event_hash);
             }
-        }
-        if seq != through + 1 {
-            return Err(Error::Integrity(seq));
-        }
+            Ok(())
+        })?;
+        let prior_epoch = prior_epoch.ok_or(Error::Integrity(old.seq))?;
+        read.commit()?;
         file.sync_all()?;
         drop(file);
         let mut manifest = ArchiveManifest {
@@ -444,7 +604,8 @@ impl Store {
             Ok(())
         })?;
         self.verified_archive.take();
-        self.walk_verified(|_| Ok(()))?;
+        // The entire snapshot and the staged segment were independently verified.
+        // The write transaction rechecked the anchor, boundary hash and work fence.
         Ok(manifest)
     }
     pub fn wal_stats(&self) -> Result<WalStats> {
@@ -621,12 +782,14 @@ impl Store {
         if check.verify_chain()?.seq != image.head || check.epoch()? != image.epoch {
             return Err(Error::Integrity(image.head));
         }
+        check.rotate_recovery_incarnation(0)?;
         drop(check);
         self.db.restore(
             rusqlite::MAIN_DB,
             &tmp.0,
             None::<fn(rusqlite::backup::Progress)>,
         )?;
+        self.verified_archive.replace(None);
         self.snapshots.clear();
         Ok(())
     }
@@ -778,4 +941,67 @@ impl Store {
             Ok(object!({"dry_run":dry_run,"archive_anchor_seq":anchor,"counts":counts}))
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {static WALKS: std::cell::Cell<u32>=const {std::cell::Cell::new(0)};}
+
+#[test]
+fn one_snapshot_walk_per_archive_checkpoint_and_live_comparison() {
+    use crate::hardware::{DiskProbeSource, DiskTier, HardwareProfile};
+    let d = tempfile::tempdir().unwrap();
+    let mut db = Store::open(
+        &d.path().join("bus.db"),
+        StoreConfig {
+            workspace: WorkspaceId::default(),
+            now_ms: 1,
+        },
+    )
+    .unwrap();
+    let a = CommitAuthority {
+        peer_id: PeerId::new("T0").unwrap(),
+        coordinator_epoch: 1,
+        now_ms: 1,
+    };
+    db.bootstrap_admin(&PeerRegistration {
+        id: a.peer_id.clone(),
+        device_id: DeviceId::fresh(),
+        room: RoomId::parse("A:a").unwrap(),
+        mode: DeliveryMode::Auto,
+        tier: AccessTier::Admin,
+        public_key: [1; 32],
+        hardware: HardwareProfile {
+            vcpus: 4,
+            cpu_model: "Example".into(),
+            cpu_arch: "x86_64".into(),
+            cpu_score: 4200,
+            cpu_bench_verified: false,
+            ram_total_mb: 8192,
+            disk_tier: DiskTier::Ssd,
+            disk_probe_source: DiskProbeSource::Platform,
+        },
+    })
+    .unwrap();
+    let seq = db.operator_hold(&a, None, true).unwrap();
+    WALKS.set(0);
+    let mut cp = db.checkpoint().unwrap();
+    assert_eq!(WALKS.replace(0), 1);
+    db.archive(&a, seq).unwrap();
+    assert_eq!(WALKS.replace(0), 1);
+    assert_eq!(
+        db.compare_checkpoint(&cp).unwrap()["history_verified"],
+        true
+    );
+    assert_eq!(WALKS.replace(0), 1);
+    cp["format_version"] = object!(2);
+    cp["operational_sha256"] = object!(db.state_digest(DigestScope::Legacy).unwrap());
+    assert_eq!(
+        db.compare_checkpoint(&cp).unwrap()["operational_match"],
+        true
+    );
+    cp["format_version"] = object!(1);
+    assert_eq!(
+        db.compare_checkpoint(&cp).unwrap()["history_verified"],
+        true
+    );
 }

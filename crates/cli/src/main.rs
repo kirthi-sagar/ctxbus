@@ -108,7 +108,9 @@ async fn run(mut o: Options) -> Result<()> {
     let administrative = matches!(&o.command,Command::Work{action,..} if matches!(action.as_str(),"reconcile"|"abandon"))
         || matches!(
             o.command,
-            Command::Patch(_)
+            Command::Recovery(_)
+                | Command::Archive { .. }
+                | Command::Patch(_)
                 | Command::Approvals(_)
                 | Command::Checkpoint(args::Checkpoint::Export { .. })
                 | Command::Prune { .. }
@@ -140,7 +142,7 @@ async fn run(mut o: Options) -> Result<()> {
             )
         {
             return Err(
-                "--operator applies to patch, approvals, checkpoint export, prune, backup, restore, explain, activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
+                "--operator applies to recovery, archive, patch, approvals, checkpoint export, prune, backup, restore, explain, activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());
@@ -175,7 +177,9 @@ async fn run(mut o: Options) -> Result<()> {
     let h = Home::paths(ws, o.json)?;
     let _activity = if matches!(
         o.command,
-        Command::Release(_)
+        Command::Recovery(_)
+            | Command::Archive { .. }
+            | Command::Release(_)
             | Command::Checkpoint(_)
             | Command::Restore { .. }
             | Command::Backup(_)
@@ -246,6 +250,8 @@ async fn run(mut o: Options) -> Result<()> {
     }
     let scope = |r: Option<String>| r.map(|s| h.room(&s)).transpose();
     match o.command {
+        Command::Recovery(cmd) => backup::recovery(&h, cmd),
+        Command::Archive { through, dry_run } => backup::archive_plan(&h, through, dry_run),
         Command::Patch(cmd) => patch::review(&h, cmd),
         Command::Approvals(cmd) => patch::approvals(&h, cmd),
         Command::Release(cmd) => backup::release(&h, cmd),

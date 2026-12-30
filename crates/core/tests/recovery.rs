@@ -472,3 +472,50 @@ fn checkpoint_hashes_span_archive_and_live_tail() {
     }
     assert_eq!(db.hash_at(4).unwrap(), None);
 }
+
+#[test]
+fn legacy_readonly_identity_and_checkpoint_tamper() {
+    use ctxbus_core::store::StoreConfig;
+    let (dir, mut db, a) = fixture();
+    submit(&mut db, &a, &message()).unwrap();
+    let cp = db.checkpoint().unwrap();
+    let id = db.recovery_incarnation().unwrap();
+    drop(db);
+    let sql = raw(&dir);
+    sql.execute(
+        "DELETE FROM cluster_meta WHERE meta_key='recovery_incarnation'",
+        [],
+    )
+    .unwrap();
+    let reader = Store::open_readonly(
+        &dir.path().join("bus.db"),
+        StoreConfig {
+            workspace: WorkspaceId::default(),
+            now_ms: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(reader.recovery_incarnation().unwrap(), id);
+    assert_eq!(
+        reader.compare_checkpoint(&cp).unwrap()["policy_match"],
+        true
+    );
+    assert!(
+        !sql.prepare("SELECT 1 FROM cluster_meta WHERE meta_key='recovery_incarnation'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    drop(reader);
+    let db = reopen(&dir);
+    assert_eq!(db.recovery_incarnation().unwrap(), id);
+    sql.execute(
+        "UPDATE cluster_meta SET meta_value='broken' WHERE meta_key='head_hash'",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        db.compare_checkpoint(&cp),
+        Err(Error::Integrity(_))
+    ));
+}

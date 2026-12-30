@@ -434,6 +434,10 @@ Creation uses SQLite's online backup API and copies the archive segments referen
 
 Restore replaces database state, including permissions, pending work and the coordinator epoch. Fence other copies first. Review revocations and outstanding effects before reconnecting clients or resuming automation. See the [72-hour operator checklist](docs/v0.7.0-soak.md).
 
+Use `ctxbus --operator archive --through SEQ --dry-run` to preview hot payload bytes, event count, work blockers, lagging cursors and unresolved inbox rows. This command never rotates history.
+
+After restore, run `ctxbus --operator recovery list`, `ctxbus --operator recovery inspect [JOURNAL_FILENAME]` and `ctxbus --operator recovery verify`. Verification checks database integrity, history and journal metadata. It cannot prove a process stopped, a patch was applied or a pane received a prompt. Inspect each client host separately. A restored incarnation stops Direct even after the head catches up. Keep the relay stopped, compare pane and delivery history with the hub, then preserve the old journal separately before starting a fresh one. Never discard an ambiguous attempt. See [checkpoint coverage](docs/release-signing.md#external-workspace-checkpoints).
+
 ## Release archives
 
 The [release workflow](.github/workflows/release.yml) creates a draft for [offline signing](docs/release-signing.md) and packages the native runner architecture on Linux, macOS and Windows. A v-prefixed version tag or a manual dispatch with an existing version tag triggers the build. Download the matching archive and SHA256SUMS from the same GitHub release. Compare the digest before extracting. On Linux use `sha256sum ARCHIVE`, on macOS use `shasum -a 256 ARCHIVE`, and on Windows use `Get-FileHash ARCHIVE -Algorithm SHA256`.
