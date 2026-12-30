@@ -256,6 +256,46 @@ fn apply(repo: &Path, diff: &[u8], preview: bool) -> Result<()> {
     run_git(cmd.arg("-"), Some(diff), GIT_TIMEOUT)?;
     Ok(())
 }
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_drive(path: &str) -> Result<&str> {
+    let Some(drive) = path.strip_prefix(r"\\?\") else {
+        return Ok(path);
+    };
+    match drive.as_bytes() {
+        [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic() => Ok(drive),
+        _ => Err("unsupported verbatim Git path; expected a local drive".into()),
+    }
+}
+
+fn git_path(path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let path = Path::new(strip_windows_verbatim_drive(
+        path.to_str().ok_or("Git path is not valid Unicode")?,
+    )?);
+    Ok(path.to_path_buf())
+}
+
+#[test]
+fn verbatim_git_paths_require_an_absolute_drive() {
+    assert_eq!(
+        strip_windows_verbatim_drive(r"\\?\C:\path").unwrap(),
+        r"C:\path"
+    );
+    for plain in [r"C:\path", "relative/path", "/tmp/repo"] {
+        assert_eq!(strip_windows_verbatim_drive(plain).unwrap(), plain);
+    }
+    for unusual in [
+        r"\\?\UNC\server\share",
+        r"\\?\Volume{abc}\",
+        r"\\?\C:path",
+        r"\\?\1:\path",
+        r"\\?\",
+    ] {
+        assert!(strip_windows_verbatim_drive(unusual).is_err());
+    }
+}
+
 // Exercise the exact verified bytes against the committed tree before creating
 // an apply intent. A linked checkout shares Git configuration and object storage.
 fn verify_isolated(home: &Path, repo: &Path, expected: &str, diff: &[u8]) -> Result<()> {
@@ -272,10 +312,14 @@ fn verify_isolated(home: &Path, repo: &Path, expected: &str, diff: &[u8]) -> Res
         return Err("verification worktree already exists".into());
     }
 
+    // Keep canonical paths for containment. Git for Windows needs drive paths.
+    let repo = git_path(repo)?;
+    let path = git_path(&path)?;
+
     // Even an interrupted checkout can register a worktree. Target only our
     // own entry, never prune unrelated worktrees belonging to the operator.
     let result = read_git(
-        git(repo)
+        git(&repo)
             .args(["worktree", "add", "--detach"])
             .arg(&path)
             .arg(expected),
@@ -286,9 +330,17 @@ fn verify_isolated(home: &Path, repo: &Path, expected: &str, diff: &[u8]) -> Res
         }
         apply(&path, diff, false)
     });
-    if read_git(git(repo).args(["worktree", "remove", "--force"]).arg(&path)).is_err() {
+    if let Err(cleanup) = read_git(
+        git(&repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&path),
+    ) {
+        let verification = match &result {
+            Ok(()) => "Verification succeeded".to_owned(),
+            Err(error) => format!("Verification failed: {error}"),
+        };
         return Err(format!(
-            "Verification cleanup failed. Inspect {} and git worktree list before retrying.",
+            "{verification}. Verification cleanup failed: {cleanup}. Inspect {} and git worktree list before retrying.",
             path.display()
         )
         .into());
@@ -300,7 +352,7 @@ fn verify_isolated(home: &Path, repo: &Path, expected: &str, diff: &[u8]) -> Res
 fn isolated_apply_cleans_up_success_and_conflict() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path().canonicalize()?;
-    let repo = home.join("repo");
+    let repo = git_path(&home.join("repo"))?;
     fs::create_dir(&repo)?;
     read_git(git(&repo).args(["init", "--object-format=sha1"]))?;
     let tracked = repo.join("tracked");
@@ -322,7 +374,7 @@ fn isolated_apply_cleans_up_success_and_conflict() -> Result<()> {
     let before = registrations()?;
     for old in ["base", "conflict"] {
         let diff = format!("--- a/tracked\n+++ b/tracked\n@@ -1 +1 @@\n-{old}\n+changed\n");
-        let result = verify_isolated(&home, &repo, &head, diff.as_bytes());
+        let result = verify_isolated(&home, &repo.canonicalize()?, &head, diff.as_bytes());
         assert_eq!(result.is_ok(), old == "base", "{result:?}");
         assert_eq!(base(&repo)?, head);
         assert_eq!(fs::read_to_string(&tracked)?, "base\n");
