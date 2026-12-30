@@ -10,7 +10,7 @@ Verify the installer itself against an independently trusted commit or signed ta
 
 Installers require OpenSSL 3+ for the [signed release manifest](docs/release-signing.md). On hosts lacking a supported verifier, only an explicit `CTXBUS_ALLOW_UNVERIFIED_BOOTSTRAP=1 sh install.sh` or `.\install.ps1 -AllowUnverifiedBootstrap` permits checksum-only installation. This loses release authentication. Neither override bypasses a failed signature check. The installers verify the latest release archive against `SHA256SUMS` before installing to `~/.local/bin` or `%LOCALAPPDATA%\ctxbus\bin`. Follow the printed PATH hint if needed. No administrator access is required.
 
-To pin a release, run `export CTXBUS_VERSION=v0.9.7` or `$env:CTXBUS_VERSION = 'v0.9.7'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
+To pin a release, run `export CTXBUS_VERSION=v0.9.8` or `$env:CTXBUS_VERSION = 'v0.9.8'` first. You can also [download raw archives](https://github.com/kirthi-sagar/ctxbus/releases) and [verify checksums manually](#release-archives). For other targets, including Linux arm64 and Intel Macs, use the source build below.
 
 Linux releases target x86_64 GNU/Linux. The build runner and linked libraries determine the minimum glibc for each archive. For a downloaded, verified binary, run `readelf --version-info ./ctxbus` and check the highest numeric `GLIBC_*` requirement against `ldd --version` on your host. The installer checks `--version` before and after replacement. Build from source if your runtime is too old.
 
@@ -27,7 +27,7 @@ Uninstall and update coordinate through a lock beside the executable. If removal
 ```sh
 ctxbus update --check       # Check the latest release without installing
 ctxbus update               # Install a newer release
-ctxbus update --to v0.9.7   # Select an exact tag, including a rollback
+ctxbus update --to v0.9.8   # Select an exact tag, including a rollback
 ctxbus --json update --check
 ```
 
