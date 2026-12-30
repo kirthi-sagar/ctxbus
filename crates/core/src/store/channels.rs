@@ -263,20 +263,34 @@ impl Store {
     pub fn list_channels(&self, id: &PeerId) -> Result<Vec<ChannelInfo>> {
         let tx = self.db.unchecked_transaction()?;
         let p = principal(&tx, id)?;
+        Self::channel_directory(&tx, &p, true)
+    }
+
+    pub(super) fn channel_directory(
+        tx: &Transaction<'_>,
+        p: &Principal,
+        unread: bool,
+    ) -> Result<Vec<ChannelInfo>> {
+        let id = &p.peer_id;
         let mut stmt = tx.prepare(
             "SELECT r.room_id,r.channel_kind,coalesce(r.room_label,r.context),
           (SELECT count(*) FROM room_acl m JOIN peers b USING(workspace_id,peer_id)
             WHERE m.workspace_id=a.workspace_id AND m.room_id=a.room_id AND m.revoked_at_ms IS NULL AND b.revoked_at_ms IS NULL AND json_extract(m.capabilities_json,'$.read')),
-          (SELECT count(*) FROM context_events e WHERE e.workspace_id=a.workspace_id AND e.room_id=a.room_id
+          CASE WHEN ?4 THEN (SELECT count(*) FROM context_events e WHERE e.workspace_id=a.workspace_id AND e.room_id=a.room_id
             AND e.seq>max(a.joined_seq,coalesce(c.applied_seq,0)) AND e.visibility_tier>=max(a.access_tier,?3)
-            AND e.origin_peer_id<>a.peer_id),
+            AND e.origin_peer_id<>a.peer_id) ELSE 0 END,
           CASE WHEN r.channel_kind='dm' THEN (SELECT coalesce(b.label,b.peer_id) FROM room_acl m JOIN peers b USING(workspace_id,peer_id)
             WHERE m.workspace_id=a.workspace_id AND m.room_id=a.room_id AND m.peer_id<>a.peer_id) END
           FROM room_acl a JOIN rooms r USING(workspace_id,room_id)
           LEFT JOIN sync_cursors c USING(workspace_id,room_id,peer_id)
           WHERE a.workspace_id=?1 AND a.peer_id=?2 AND a.revoked_at_ms IS NULL AND json_extract(a.capabilities_json,'$.read')
           ORDER BY a.room_id")?;
-        let mut rows = stmt.query(params![self.workspace.as_str(), id.as_str(), p.tier as u8])?;
+        let mut rows = stmt.query(params![
+            p.room.workspace().as_str(),
+            id.as_str(),
+            p.tier as u8,
+            unread
+        ])?;
         let mut out = vec![];
         while let Some(r) = rows.next()? {
             let name = r.get::<_, String>(0)?;
@@ -285,7 +299,7 @@ impl Store {
                 .map(str::to_owned)
                 .or(r.get::<_, Option<String>>(5)?)
                 .unwrap_or(r.get(2)?);
-            let budget = Budget::read(&tx, &name)?;
+            let budget = Budget::read(tx, &name)?;
             out.push(ChannelInfo {
                 room_id,
                 channel_kind: parse_kind(&r.get::<_, String>(1)?)?,

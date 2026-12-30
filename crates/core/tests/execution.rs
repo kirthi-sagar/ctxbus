@@ -2064,3 +2064,63 @@ fn oversized_barrier_allows_only_a_contiguous_prefix_receipt() {
     assert_eq!(db.room_request(&b, read(1)).unwrap()["ackable"], false);
     assert_eq!(db.room_request(&b, read(2)).unwrap()["ackable"], false);
 }
+
+#[test]
+fn operator_metadata_does_not_read_unselected_rooms() {
+    let (dir, mut db, a) = fixture();
+    let b = join(&mut db, &a, "B", "B:b");
+    let other = RoomId::parse("B:b").unwrap();
+    grant(&mut db, &a, &a, &other);
+    db.put_fact(&b, fact("private", "not selected", 0)).unwrap();
+    db.put_fact(&a, fact("chosen", "selected", 0)).unwrap();
+    let sql = raw(&dir);
+    let sources = || {
+        sql.query_row(
+            "SELECT group_concat(source_channel_id) FROM session_taint WHERE peer_id='T0'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .unwrap()
+    };
+    let view = db.operator_view(&a, 0).unwrap();
+    assert_eq!(view["rooms"].as_array().unwrap().len(), 2);
+    assert!(!view.to_string().contains("selected"));
+    assert_eq!(sources(), None);
+    let facts = db.operator_content(&a, &room(), None, None).unwrap();
+    assert_eq!(facts["facts"][0]["value_json"], "selected");
+    assert_eq!(sources().as_deref(), Some("local:A:a"));
+    let page = db.operator_content(&a, &room(), Some(0), None).unwrap();
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(sources().as_deref(), Some("local:A:a"));
+}
+#[test]
+fn execution_totals_distinguish_inbox_and_intent_states() {
+    let (dir, mut db, a) = fixture();
+    join(&mut db, &a, "B", "A:a");
+    db.commit_scheduled(&a, &message(), |_, _, _| true).unwrap();
+    for (effect, mode) in [("external_approval", "direct"), ("staged_patch", "runner")] {
+        let mut req = intent(effect, mode);
+        if let R::Submit { client_op_id, .. } = &mut req {
+            *client_op_id = effect.into()
+        }
+        db.room_request_verified(&a, req, |_, _, _| true).unwrap();
+    }
+    raw(&dir).execute_batch("INSERT INTO staged_patches(seq,workspace_id,room_id,generation,repo_path,base_commit_sha,patch_path,patch_sha256,patch_bytes,state,created_at_ms)
+    SELECT seq,workspace_id,room_id,1,'repo','base','patch','digest',42,'staged',1 FROM execution_intents WHERE effect_class='staged_patch';
+    UPDATE execution_intents SET attempt_state='effect_uncertain' WHERE effect_class='staged_patch'").unwrap();
+    let view = db.operator_overview(&a).unwrap();
+    assert_eq!(
+        view["execution_counts"],
+        view["rooms"][0]["execution_counts"]
+    );
+    let work = db.operator_work_page(&a, Some(&room()), None, 1).unwrap();
+    assert_eq!(work["summary"], view["execution_counts"]);
+    assert_eq!(work["items"][0]["attempt_state"], "effect_uncertain");
+    assert_eq!(work["next_before_seq"], work["items"][0]["seq"]);
+    // Submit transfers its two inbox slots to work, retaining superseded rows.
+    assert_eq!(view["task_summary"]["queued"], 1);
+    assert_eq!(
+        view["execution_counts"],
+        serde_json::json!({"inbox_messages":3,"work_items":2,"execution_intents":2,"pending_approvals":1,"staged_patches":1,"uncertain_effects":1})
+    );
+}

@@ -11,6 +11,7 @@ mod pages;
 pub use pages::PAGE_BYTES;
 mod approvals;
 mod execution;
+pub use execution::ActivityFilter;
 mod work;
 pub use work::WorkAction;
 mod room;

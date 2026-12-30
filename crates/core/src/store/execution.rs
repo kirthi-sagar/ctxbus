@@ -494,6 +494,33 @@ impl Store {
         seq: Option<Seq>,
         before_id: Option<u64>,
     ) -> Result<Value> {
+        self.activity_page(
+            a,
+            ActivityFilter {
+                room,
+                seq,
+                before_id,
+                ..Default::default()
+            },
+        )
+    }
+    pub fn activity_page(
+        &mut self,
+        a: &CommitAuthority,
+        filter: ActivityFilter<'_>,
+    ) -> Result<Value> {
+        let ActivityFilter {
+            room,
+            seq,
+            before_id,
+            before_seq,
+            kind,
+            limit,
+        } = filter;
+        let limit = limit.unwrap_or(128);
+        if !(1..=128).contains(&limit) {
+            return Err(Error::Invalid("activity limit"));
+        }
         let session = self.session;
         self.write(a, |tx, p| {
             admin(p)?;
@@ -510,11 +537,14 @@ impl Store {
                  LEFT JOIN work_items w USING(workspace_id,room_id,seq)
                  LEFT JOIN context_events e USING(workspace_id,room_id,seq)
                  WHERE j.workspace_id=?1 AND (?2 IS NULL OR j.room_id=?2)
-                   AND (?3 IS NULL OR j.seq=?3) AND j.id<?4 ORDER BY j.id DESC LIMIT 129"
+                   AND (?3 IS NULL OR j.seq=?3) AND j.id<?4
+                   AND (?6 IS NULL OR j.seq<?6)
+                   AND (?7 IS NULL OR j.mode=?7 OR j.phase=?7 OR e.event_kind=?7)
+                   ORDER BY j.id DESC LIMIT ?8"
             )?;
             let mut rows = stmt.query(params![
                 p.room.workspace().as_str(), room.map(RoomId::canonical), seq,
-                before_id.unwrap_or(i64::MAX as u64),p.peer_id.as_str()
+                before_id.unwrap_or(i64::MAX as u64),p.peer_id.as_str(),before_seq,kind,limit+1
             ])?;
             let mut used = 0;
             let mut out = vec![];
@@ -530,7 +560,7 @@ impl Store {
                     "taint_level":r.get::<_,Option<String>>(7)?, "created_at_ms":r.get::<_,i64>(8)?,
                     "attempt_state":r.get::<_,Option<String>>(9)?, "process_state":r.get::<_,Option<String>>(10)?
                 });
-                if out.len() == 128 || !pages::fits(&mut used, &row)? {
+                if out.len() == limit || !pages::fits(&mut used, &row)? {
                     let last: &mut Value = out.last_mut().ok_or(Error::Invalid("empty page"))?;
                     last["next_before_id"] = last["id"].clone();
                     break;
@@ -544,4 +574,14 @@ impl Store {
             Ok(Value::Array(out))
         })
     }
+}
+
+#[derive(Default)]
+pub struct ActivityFilter<'a> {
+    pub room: Option<&'a RoomId>,
+    pub seq: Option<Seq>,
+    pub before_id: Option<u64>,
+    pub before_seq: Option<Seq>,
+    pub kind: Option<&'a str>,
+    pub limit: Option<usize>,
 }

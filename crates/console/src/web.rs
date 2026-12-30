@@ -2,7 +2,7 @@ use super::*;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response, Sse,
@@ -21,10 +21,13 @@ const CSS: &str = include_str!("assets/style.css");
 const JS: &str = include_str!("assets/dashboard.js");
 const HTML: &str = include_str!("assets/index.html");
 
+type PollCache = tokio::sync::Mutex<Option<(Instant, Arc<Value>)>>;
 #[derive(Clone)]
 pub struct Session {
     board: Board,
     access: Arc<RwLock<Access>>,
+    // Coalesce concurrent SSE polls across tabs. Never cache room content.
+    polls: Arc<PollCache>,
 }
 struct Access {
     token: String,
@@ -44,8 +47,20 @@ impl Session {
     pub fn new(board: Board) -> ctxbus_transport::Result<Self> {
         Ok(Self {
             board,
+            polls: Default::default(),
             access: Arc::new(RwLock::new(Access::fresh()?)),
         })
+    }
+    async fn poll(&self) -> Result<Arc<Value>, Fault> {
+        let mut poll = self.polls.lock().await;
+        if let Some((at, v)) = &*poll
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return Ok(v.clone());
+        }
+        let view = Arc::new(self.board.view(0).await?);
+        *poll = Some((Instant::now(), view.clone()));
+        Ok(view)
     }
     pub fn token(&self) -> String {
         self.access.read().expect("dashboard lock").token.clone()
@@ -65,7 +80,11 @@ impl Session {
             .route("/session", post(session))
             .route("/api/activity", get(activity))
             .route("/events", get(events))
+            .route("/api/v1/stream", get(stream))
+            .route("/api/v1/{resource}", get(api))
+            .route("/api/v1/rooms/{room}/{resource}", get(room_api))
             .route("/action", post(action))
+            .layer(axum::middleware::map_response(protect))
             .with_state(self)
     }
     fn check(&self, h: &HeaderMap, mutation: bool) -> Result<String, StatusCode> {
@@ -145,51 +164,279 @@ async fn session(
         Json(json!({"csrf":csrf})),
     ))
 }
-async fn activity(State(s): State<Session>, h: HeaderMap) -> Result<Json<Value>, StatusCode> {
-    s.check(&h, false)?;
+type ApiError = (StatusCode, Json<Value>);
+
+fn error(status: StatusCode, code: &str, message: &str) -> ApiError {
+    (status, Json(json!({"code":code,"message":message})))
+}
+fn session_error(status: StatusCode) -> ApiError {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return error(status, "unavailable", "Service unavailable.");
+    }
+    error(
+        status,
+        "access_denied",
+        "Check the dashboard session, origin and CSRF token.",
+    )
+}
+async fn protect(mut res: Response) -> Response {
+    // Normalize extractor failures too, without reflecting request data.
+    let status = res.status();
+    if (status.is_client_error() || status.is_server_error())
+        && !res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v == "application/json")
+    {
+        res = match status {
+            StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::GONE
+            | StatusCode::SERVICE_UNAVAILABLE => session_error(status),
+            _ => error(status, "bad_request", "Check request parameters and body."),
+        }
+        .into_response();
+    }
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    res
+}
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Resource {
+    Overview,
+    Rooms,
+    Peers,
+    Facts,
+    Events,
+    Work,
+    Approvals,
+    Patches,
+    Activity,
+    Health,
+    Recovery,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Filters {
+    room: Option<RoomId>,
+    limit: Option<usize>,
+    before_seq: Option<u64>,
+    before_id: Option<u64>,
+    kind: Option<String>,
+    after_seq: Option<u64>,
+    after_key: Option<String>,
+}
+impl Filters {
+    fn activity(&self) -> ctxbus_core::store::ActivityFilter<'_> {
+        ctxbus_core::store::ActivityFilter {
+            room: self.room.as_ref(),
+            seq: None,
+            limit: self.limit,
+            before_seq: self.before_seq,
+            before_id: self.before_id,
+            kind: self.kind.as_deref(),
+        }
+    }
+}
+async fn activity(
+    State(s): State<Session>,
+    h: HeaderMap,
+    Query(q): Query<Filters>,
+) -> Result<Json<Value>, ApiError> {
+    s.check(&h, false).map_err(session_error)?;
     s.board
         .0
-        .execute(ctxbus_core::Priority::P1, |db, a| {
-            db.operator_activity(a, None, None, None)
-        })
+        .execute(Priority::P1, move |db, a| db.activity_page(a, q.activity()))
         .await
         .map(Json)
-        .map_err(|e| action_error(e).0)
+        .map_err(action_error)
 }
+#[derive(serde::Serialize)]
+struct OperatorPage {
+    recovery_incarnation: String,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+async fn room_api(
+    s: State<Session>,
+    h: HeaderMap,
+    Path((room, resource)): Path<(RoomId, Resource)>,
+    Query(mut q): Query<Filters>,
+) -> Result<Json<OperatorPage>, ApiError> {
+    if q.room.is_some() || !matches!(resource, Resource::Facts | Resource::Events) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Use one room for facts or events.",
+        ));
+    }
+    q.room = Some(room);
+    api(s, h, Path(resource), Query(q)).await
+}
+// Never rewrite keys inside arbitrary user JSON.
+fn wire_ids(v: &mut Value) {
+    match v {
+        Value::Array(rows) => rows.iter_mut().for_each(wire_ids),
+        Value::Object(map) => {
+            for (k, val) in map {
+                if matches!(k.as_str(), "data" | "value_json") {
+                    continue;
+                }
+                if val.is_number()
+                    && (k.ends_with("_seq")
+                        || matches!(
+                            k.as_str(),
+                            "id" | "seq"
+                                | "cursor"
+                                | "next_before_id"
+                                | "journal_id"
+                                | "epoch"
+                                | "coordinator_epoch"
+                                | "generation"
+                                | "version"
+                                | "policy_version"
+                                | "policy_revision"
+                        ))
+                {
+                    *val = Value::String(val.to_string())
+                } else {
+                    wire_ids(val)
+                }
+            }
+        }
+        _ => (),
+    }
+}
+async fn api(
+    State(s): State<Session>,
+    h: HeaderMap,
+    Path(resource): Path<Resource>,
+    Query(q): Query<Filters>,
+) -> Result<Json<OperatorPage>, ApiError> {
+    s.check(&h, false).map_err(session_error)?;
+    use Resource::*;
+    let mut result = match resource {
+        Overview | Rooms | Peers | Health | Recovery => {
+            let mut v = s.board.view(0).await.map_err(action_error)?;
+            let mut out = match resource {
+                Overview => {
+                    v["alerts"] = json!(Alerts::default().update(&v, 10));
+                    v.take()
+                }
+                Rooms => json!({"rooms":v["rooms"]}),
+                Peers => json!({"peers":v["peers"],"peer_summary":v["peer_summary"]}),
+                Health => {
+                    json!({"mode":v["mode"],"active":v["active"],"wal_bytes":v["wal_bytes"],"pending_frames":v["pending_frames"],"peer_summary":v["peer_summary"]})
+                }
+                Recovery => {
+                    json!({"archive_anchor_seq":v["archive_anchor_seq"],"archive_anchor_hash":v["archive_hash"],"uncertain_effects":v["execution_counts"]["uncertain_effects"]})
+                }
+                _ => unreachable!(),
+            };
+            if !matches!(resource, Overview) {
+                for k in [
+                    "workspace_id",
+                    "recovery_incarnation",
+                    "head_seq",
+                    "coordinator_epoch",
+                ] {
+                    out[k] = v[k].take();
+                }
+            }
+            out
+        }
+        _ => s
+            .board
+            .0
+            .execute(Priority::P1, move |db, a| {
+                let mut page = match resource {
+                    Facts | Events => db.operator_content(
+                        a,
+                        q.room
+                            .as_ref()
+                            .ok_or(ctxbus_core::Error::Invalid("room required"))?,
+                        matches!(resource, Events).then_some(q.after_seq.unwrap_or(0)),
+                        q.after_key.as_deref(),
+                    )?,
+                    Work => db.operator_work_page(
+                        a,
+                        q.room.as_ref(),
+                        q.before_seq,
+                        q.limit.unwrap_or(128),
+                    )?,
+                    Approvals | Patches => db.review_page(
+                        a,
+                        matches!(resource, Patches),
+                        q.before_seq,
+                        q.limit.unwrap_or(128),
+                    )?,
+                    Activity => {
+                        let items = db.activity_page(a, q.activity())?;
+                        json!({"next_before_id":items[0]["next_before_id"],"items":items})
+                    }
+                    _ => unreachable!(),
+                };
+                page["recovery_incarnation"] = json!(db.recovery_incarnation()?);
+                Ok(page)
+            })
+            .await
+            .map_err(action_error)?,
+    };
+    wire_ids(&mut result);
+    let Value::Object(mut fields) = result else {
+        return Err(session_error(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let Some(Value::String(recovery_incarnation)) = fields.remove("recovery_incarnation") else {
+        return Err(session_error(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    Ok(Json(OperatorPage {
+        recovery_incarnation,
+        fields,
+    }))
+}
+
 async fn action(
     State(s): State<Session>,
     h: HeaderMap,
     Json(input): Json<Action>,
-) -> Result<Json<Value>, (StatusCode, &'static str)> {
-    s.check(&h, true)
-        .map_err(|code| (code, "Check the dashboard session, origin and CSRF token."))?;
+) -> Result<Json<Value>, ApiError> {
+    s.check(&h, true).map_err(session_error)?;
     s.board.apply(input).await.map(Json).map_err(action_error)
 }
-fn action_error(e: Fault) -> (StatusCode, &'static str) {
+fn action_error(e: Fault) -> ApiError {
     use ctxbus_core::Error;
     match e {
-        Fault::Storage(Error::Conflict | Error::StaleVersion) => (
+        Fault::Storage(Error::Conflict | Error::StaleVersion) => error(
             StatusCode::CONFLICT,
+            "conflict_changed",
             "Conflict changed. Refresh and select again.",
         ),
-        Fault::Storage(Error::Held) => (
+        Fault::Storage(Error::Held) => error(
             StatusCode::CONFLICT,
+            "room_held",
             "Room held. Check HOLD before retrying.",
         ),
-        Fault::Storage(Error::FlowDenied { .. }) => (
+        Fault::Storage(Error::FlowDenied { .. }) => error(
             StatusCode::FORBIDDEN,
+            "flow_denied",
             "Restricted information flow. Request approval for a specific outcome.",
         ),
-        Fault::Storage(Error::Denied) => (
+        Fault::Storage(Error::Denied) => error(
             StatusCode::FORBIDDEN,
+            "access_denied",
             "Access denied. Check room permissions.",
         ),
-        Fault::Storage(Error::Missing | Error::Invalid(_)) => (
+        Fault::Storage(Error::Missing | Error::Invalid(_)) => error(
             StatusCode::BAD_REQUEST,
+            "bad_request",
             "Check the requested room and fact.",
         ),
-        _ => (
+        _ => error(
             StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
             "Service unavailable. Check hub status.",
         ),
     }
@@ -205,45 +452,112 @@ async fn events(
     Query(q): Query<Cursor>,
 ) -> Result<Response, StatusCode> {
     s.check(&h, false)?;
-    let mut cursor = h
+    subscribe(s, h, q, false)
+}
+async fn stream(
+    State(s): State<Session>,
+    h: HeaderMap,
+    Query(q): Query<Cursor>,
+) -> Result<Response, StatusCode> {
+    s.check(&h, false)?;
+    subscribe(s, h, q, true)
+}
+#[derive(serde::Serialize)]
+struct Invalidation<'a> {
+    recovery_incarnation: &'a str,
+    head_seq: String,
+    domains: Vec<&'static str>,
+    room_ids: Vec<&'a str>,
+}
+fn invalidation<'a>(old: &Value, v: &'a Value) -> Invalidation<'a> {
+    let reset = old["recovery_incarnation"] != v["recovery_incarnation"];
+    let mut domains = vec!["overview"];
+    let prior: BTreeMap<_, _> = list(old, "rooms")
+        .iter()
+        .map(|r| (txt(r, "id"), r))
+        .collect();
+    let mut room_ids = vec![];
+    let mut content = reset || old["archive_seq"] != v["archive_seq"];
+    for room in list(v, "rooms") {
+        let id = txt(room, "id");
+        let last = prior.get(id);
+        if reset || last.is_none_or(|last| *last != room) {
+            room_ids.push(id)
+        }
+        content |= last.is_none_or(|last| {
+            last["seq"] != room["seq"] || last["policy_version"] != room["policy_version"]
+        });
+    }
+    if reset || !room_ids.is_empty() || prior.len() != list(v, "rooms").len() {
+        domains.extend(["rooms", "work"])
+    }
+    if content {
+        domains.extend(["facts", "events"])
+    }
+    if reset || old["peers"] != v["peers"] {
+        domains.push("peers")
+    }
+    if reset || old["wal_bytes"] != v["wal_bytes"] || old["pending_frames"] != v["pending_frames"] {
+        domains.push("health")
+    }
+    if reset
+        || old["archive_seq"] != v["archive_seq"]
+        || old["epoch"] != v["epoch"]
+        || old["execution_counts"]["uncertain_effects"]
+            != v["execution_counts"]["uncertain_effects"]
+    {
+        domains.push("recovery")
+    }
+    if reset || old["journal_id"] != v["journal_id"] {
+        domains.extend(["activity", "approvals", "patches"]);
+        if !domains.contains(&"work") {
+            domains.push("work")
+        }
+    }
+    Invalidation {
+        recovery_incarnation: txt(v, "recovery_incarnation"),
+        head_seq: v["head_seq"].to_string(),
+        domains,
+        room_ids,
+    }
+}
+fn subscribe(s: Session, h: HeaderMap, q: Cursor, versioned: bool) -> Result<Response, StatusCode> {
+    let _resume = h
         .get("last-event-id")
         .map(|v| {
             v.to_str()
                 .ok()
-                .and_then(|v| v.parse().ok())
+                .and_then(|v| v.parse::<u64>().ok())
                 .ok_or(StatusCode::BAD_REQUEST)
         })
         .transpose()?
         .unwrap_or(q.after_seq);
+    // Always invalidate on reconnect. A head ID alone cannot capture ACL or lease changes.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(2);
     let guard = s.clone();
     let headers = h.clone();
     tokio::spawn(async move {
-        let mut alerts = Alerts::default();
-        let clock = Instant::now();
+        let mut previous = Arc::new(Value::Null);
         while !tx.is_closed() && s.check(&h, false).is_ok() {
-            let Ok(mut view) = s.board.view(cursor).await else {
+            let Ok(view) = s.poll().await else {
                 break;
             };
-            let head = view["seq"].as_u64().unwrap_or_default();
-            if cursor > head {
-                cursor = 0;
-                continue;
+            if view != previous {
+                let event = Event::default().id(view["head_seq"].to_string());
+                let frame = if versioned {
+                    event
+                        .event("invalidate")
+                        .json_data(invalidation(&previous, &view))
+                } else {
+                    event.json_data(view.as_ref())
+                };
+                let Ok(event) = frame else { break };
+                if tx.send(Ok(event)).await.is_err() {
+                    break;
+                }
+                previous = view;
             }
-            let next = view["cursor"].as_u64().unwrap_or(cursor);
-            let digest = alerts.update(&view, clock.elapsed().as_secs() + 10);
-            view["alerts"] = json!(digest);
-            let Ok(event) = Event::default().id(next.to_string()).json_data(&view) else {
-                break;
-            };
-            if tx.send(Ok(event)).await.is_err() {
-                break;
-            }
-            let wait = next == cursor || next >= head;
-            cursor = next;
-            if wait {
-                tokio::time::sleep(Duration::from_secs(2)).await
-            }
+            tokio::time::sleep(Duration::from_secs(2)).await
         }
     });
     Ok(

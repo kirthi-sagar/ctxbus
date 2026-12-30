@@ -252,7 +252,10 @@ async fn live_sse_resume_and_three_sibling_cas() {
         serde_json::from_str(text.lines().find_map(|s| s.strip_prefix("data:")).unwrap()).unwrap()
     };
     let v = frame(stream.next().await.unwrap().unwrap());
-    assert_eq!(v["feed"].as_array().unwrap().len(), 1);
+    assert!(v.get("feed").is_none());
+    let page = get_json(&s, "/api/v1/events?room=A:a&after_seq=2").await;
+    assert_eq!(list(&page, "events").len(), 1);
+    assert_eq!(page["events"][0]["seq"], "3");
     assert_eq!(v["cursor"], 3);
     assert_eq!(
         action(State(s.clone()), headers(&s), resolve(2))
@@ -323,7 +326,9 @@ async fn http(s: &Session, method: &str, route: &str, body: &str, auth: &str) ->
                 break;
             }
             response.extend_from_slice(&buf[..n]);
-            if route.starts_with("/events") && String::from_utf8_lossy(&response).contains("\n\n") {
+            if (route.starts_with("/events") || route == "/api/v1/stream")
+                && String::from_utf8_lossy(&response).contains("\n\n")
+            {
                 break;
             }
         }
@@ -426,7 +431,11 @@ async fn dashboard_rotation_expires_old_links_and_csrf() {
 async fn two_topics_allow_only_audited_existing_sibling_selection() {
     let (_d, s, ids) = setup_topics(true);
     let view = s.board.view(0).await.unwrap();
-    assert_eq!(view["feed"].as_array().unwrap().len(), 4);
+    assert!(view.get("feed").is_none());
+    for (topic, count) in [("A:a", 3), ("B:b", 1)] {
+        let page = get_json(&s, &format!("/api/v1/rooms/{topic}/events")).await;
+        assert_eq!(list(&page, "events").len(), count);
+    }
     let room = RoomId::parse("A:a").unwrap();
     let key = FactKey::new("x").unwrap();
     let expect = ids.iter().copied().collect();
@@ -568,4 +577,130 @@ async fn dashboard_workspace_and_room_tasks_are_separate() {
         assert!(r.get("changelog").is_none());
     }
     assert!(JS.contains("rows(\"changes\",s.changelog") && JS.contains("r.task_summary"));
+}
+
+async fn get_json(s: &Session, path: &str) -> Value {
+    let res = http(
+        s,
+        "GET",
+        path,
+        "",
+        &format!("Authorization: Bearer {}\r\n", s.token()),
+    )
+    .await;
+    assert!(
+        res.starts_with("HTTP/1.1 200") && res.contains("cache-control: no-store"),
+        "{res}"
+    );
+    serde_json::from_str(res.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[tokio::test]
+async fn versioned_metadata_room_pages_and_stream() {
+    let (_dir, s, _) = setup_topics(true);
+    let overview = get_json(&s, "/api/v1/overview").await;
+    assert_eq!(overview["head_seq"], "4");
+    assert!(overview["recovery_incarnation"].is_string());
+    assert!(!overview.to_string().contains("hello"));
+    assert!(overview["rooms"][0]["seq"].is_string());
+    for route in [
+        "rooms",
+        "peers",
+        "work",
+        "approvals",
+        "patches",
+        "health",
+        "activity",
+        "recovery",
+        "rooms/B:b/facts",
+        "events?room=A:a",
+    ] {
+        let path = format!("/api/v1/{route}");
+        assert!(
+            http(&s, "GET", &path, "", "")
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+        let v = get_json(&s, &path).await;
+        assert_eq!(v["recovery_incarnation"], overview["recovery_incarnation"]);
+        if route == "work" {
+            assert_eq!(v["summary"], overview["execution_counts"]);
+        }
+        if route.ends_with("facts") {
+            assert_eq!(v["facts"][0]["value_json"], "hello");
+        }
+    }
+    let raw = http(
+        &s,
+        "GET",
+        "/api/v1/stream",
+        "",
+        &format!(
+            "Authorization: Bearer {}\r\nLast-Event-ID: 4\r\n",
+            s.token()
+        ),
+    )
+    .await;
+    assert!(raw.contains("event: invalidate"));
+    let v: Value =
+        serde_json::from_str(raw.lines().find_map(|s| s.strip_prefix("data:")).unwrap()).unwrap();
+    assert_eq!(v["head_seq"], "4");
+    assert_eq!(v["recovery_incarnation"], overview["recovery_incarnation"]);
+    assert_eq!(list(&v, "room_ids").len(), 2);
+    assert_eq!(v.as_object().unwrap().len(), 4);
+    let mut next = overview.clone();
+    next["rooms"][0]["seq"] = json!("5");
+    assert_eq!(invalidation(&overview, &next).room_ids, vec!["local:A:a"]);
+}
+#[test]
+fn action_errors_and_wire_precision() {
+    for (e, code) in [
+        (Error::Held, "room_held"),
+        (Error::Conflict, "conflict_changed"),
+        (Error::Denied, "access_denied"),
+    ] {
+        let (_, Json(body)) = action_error(Fault::Storage(e));
+        assert_eq!(body["code"], code);
+        assert!(body["message"].is_string());
+    }
+    let mut v = json!({"seq":u64::MAX,"data":{"seq":1},"value_json":{"id":2}});
+    wire_ids(&mut v);
+    assert_eq!(
+        v,
+        json!({"seq":u64::MAX.to_string(),"data":{"seq":1},"value_json":{"id":2}})
+    );
+}
+#[tokio::test]
+async fn activity_filters_before_limiting() {
+    let (_dir, s, _) = setup();
+    s.board
+        .0
+        .execute(Priority::P1, |db, a| {
+            for seq in 1..=3 {
+                db.room_request(
+                    a,
+                    store::RoomRequest::RecordPhase {
+                        seq,
+                        mode: "direct".into(),
+                        phase: "prepared".into(),
+                        detail: String::new(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let filter = "room=A:a&kind=prepared&before_seq=3&limit=1";
+    let old = get_json(&s, &format!("/api/activity?{filter}")).await;
+    assert_eq!(old[0]["seq"], 2);
+    let v = get_json(&s, &format!("/api/v1/activity?{filter}")).await;
+    assert_eq!(list(&v, "items").len(), 1);
+    assert_eq!(v["items"][0]["seq"], "2");
+    let id = v["next_before_id"].as_str().unwrap();
+    let next = get_json(&s, &format!("/api/v1/activity?{filter}&before_id={id}")).await;
+    assert_eq!(next["items"][0]["seq"], "1");
+    for q in ["room=B:b", "kind=runner"] {
+        assert_eq!(get_json(&s, &format!("/api/activity?{q}")).await, json!([]));
+    }
 }

@@ -167,6 +167,10 @@ fn commands_and_holds() {
             .status
             .success()
     );
+    // Directory and HOLD status do not read room content. An explicit watch does.
+    h.ok(&["--operator", "peers"]);
+    h.ok(&telemetry);
+    h.ok(&["--as-peer", "T0", "watch", "--once", "--room", "A:a"]);
     let denied = h.raw(&telemetry);
     assert!(
         !denied.status.success()

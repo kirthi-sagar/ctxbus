@@ -85,17 +85,13 @@ pub async fn watch(
     let mut selected = 0usize;
     let mut scroll = 0u16;
     let mut cursor = 0;
+    let mut loaded = String::new();
     let mut history = std::collections::VecDeque::new();
     let mut alerts = Alerts::default();
     let clock = Instant::now();
     let mut notice = String::new();
     loop {
         let v = board.view(cursor).await?;
-        cursor = v["cursor"].as_u64().unwrap_or(cursor);
-        for e in list(&v, "feed") {
-            history.push_front(e.clone());
-            history.truncate(256)
-        }
         let mut rooms: Vec<_> = list(&v, "rooms").iter().collect();
         rooms.sort_by_key(|r| category(r).0);
         if rooms.is_empty() {
@@ -104,6 +100,25 @@ pub async fn watch(
         let index = rooms.iter().position(|r| txt(r, "id") == room).unwrap_or(0);
         let r = rooms[index];
         room = txt(r, "id").into();
+        if loaded != room {
+            history.clear();
+            cursor = 0;
+            loaded.clone_from(&room);
+        }
+        let channel = RoomId::parse(&room)?;
+        let (facts, page) = board
+            .0
+            .execute(Priority::P1, move |db, a| {
+                let facts = db.snapshot(&a.peer_id, &channel)?;
+                Ok((facts, db.operator_content(a, &channel, Some(cursor), None)?))
+            })
+            .await?;
+        cursor = page["through_seq"].as_u64().unwrap_or(cursor);
+        for e in list(&page, "events") {
+            history.push_front(e.clone());
+            history.truncate(256)
+        }
+        let notebook = json!({"facts":facts.facts.values().map(|f|f.as_ref()).collect::<Vec<_>>()});
         let mut lines = vec![
             Line::styled(
                 format!(
@@ -159,7 +174,7 @@ pub async fn watch(
         }
         let counts = &v["task_summary"];
         lines.push(Line::from(format!(
-            "All channels  {} queued  {} running{}",
+            "All channels inbox  {} queued  {} running{}",
             counts["queued"],
             counts["running"],
             if counts["has_more"] == true {
@@ -178,7 +193,7 @@ pub async fn watch(
             )));
         }
         let mut choices = vec![];
-        for f in list(r, "facts") {
+        for f in list(&notebook, "facts") {
             lines.push(Line::from(clean(format!(
                 "{} {} = {}",
                 if f["pinned"] == true { "◆" } else { "·" },
