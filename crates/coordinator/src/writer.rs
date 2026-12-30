@@ -454,7 +454,7 @@ impl Writer {
                         }
                         Backend::Single => unreachable!(),
                     }
-                    if let Err(e) = db.install_image(&image) {
+                    if let Err(e) = db.commit_staged(staged) {
                         writer.observe_authenticated_epoch(u64::MAX);
                         return Err(e.into());
                     }

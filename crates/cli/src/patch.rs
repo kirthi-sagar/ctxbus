@@ -412,6 +412,29 @@ fn tracked_diff(repo: &Path, base: &str) -> Result<String> {
     ]))
 }
 
+// Plain git apply leaves additions untracked. Include them without staging
+// anything in the operator's index or writing their contents to the object store.
+fn recovered_diff(repo: &Path, base: &str, home: &Path) -> Result<String> {
+    let scratch = backup::Stage::new(home)?;
+    let index = git_path(&scratch.0.canonicalize()?.join("index"))?;
+    let isolated = || {
+        let mut cmd = git(repo);
+        cmd.env("GIT_INDEX_FILE", &index);
+        cmd
+    };
+    read_git(isolated().args(["read-tree", base]))?;
+    read_git(isolated().args(["add", "--intent-to-add", "--", "."]))?;
+    read_git(isolated().args([
+        "diff",
+        "--binary",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ita-invisible-in-index",
+        base,
+        "--",
+    ]))
+}
+
 // Only the private local apply journal supplies the target, including imported patches.
 fn verify_recovery(journal: &Path, row: &Value, outcome: &str) -> Result<()> {
     let v = canonical::parse(&file(journal)?)?;
@@ -428,11 +451,14 @@ fn verify_recovery(journal: &Path, row: &Value, outcome: &str) -> Result<()> {
             .ok_or("missing journal repository")?,
     );
     check(repo)?;
-    if !repo.is_dir()
-        || repo.canonicalize()? != repo
-        || !read_git(git(repo).args(["rev-parse", "--show-prefix"]))?
-            .trim()
-            .is_empty()
+    if !repo.is_dir() || repo.canonicalize()? != repo {
+        return Err("Cannot verify journal repository".into());
+    }
+    let normalized = git_path(repo)?;
+    let repo = normalized.as_path();
+    if !read_git(git(repo).args(["rev-parse", "--show-prefix"]))?
+        .trim()
+        .is_empty()
     {
         return Err("Cannot verify journal repository".into());
     }
@@ -440,14 +466,18 @@ fn verify_recovery(journal: &Path, row: &Value, outcome: &str) -> Result<()> {
     let verified = match outcome {
         "applied" => {
             read_git(git(repo).args(["rev-parse", "--verify", "HEAD"]))?.trim() == expected
-                && canonical::digest(tracked_diff(repo, expected)?) == row["patch_sha256"]
+                && canonical::digest(recovered_diff(
+                    repo,
+                    expected,
+                    journal.parent().ok_or("missing workspace")?,
+                )?) == row["patch_sha256"]
         }
         "rejected" => base(repo)? == expected,
         "stale" => base(repo)? != expected,
         _ => false,
     };
     if !verified {
-        return Err("Repository does not confirm outcome. Inspect HEAD and tracked changes. Apply journal retained.".into());
+        return Err("Repository does not confirm outcome. Inspect HEAD and working tree changes. Apply journal retained.".into());
     }
     Ok(())
 }

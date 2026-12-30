@@ -538,6 +538,7 @@ pub async fn doctor(h: &Home) -> Result<()> {
         },
     )?;
     db.integrity_check()?;
+    let recovery = db.recovery_status()?;
     let unsupported = db.unsupported_intents()?;
     versions["unsupported_execution_contracts"] = json!(unsupported);
     if unsupported > 0 {
@@ -588,7 +589,7 @@ pub async fn doctor(h: &Home) -> Result<()> {
     let mut report = json!(hardware);
     report["cpu_description"] = json!(cpu::report(hardware.vcpus));
     h.emit(output::doctor,
-        json!({"versions":versions,"policy_mismatches":mismatches,"leaves":leaves,"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":report,"daemon_running":online,"lanes":lanes}),
+        json!({"recovery_interlock":recovery["recovery_interlock"],"recovery_cutoff_seq":recovery["recovery_cutoff_seq"],"fenced_counts":recovery["fenced_counts"],"versions":versions,"policy_mismatches":mismatches,"leaves":leaves,"healthy":reachable,"integrity_check":"ok","verify_chain":"ok","seq":verified.seq,"wal_bytes":wal.wal_bytes,"wal_busy":wal.busy,"pending_frames":wal.pending_frames,"ca_expires_utc":expires,"hardware":report,"daemon_running":online,"lanes":lanes}),
     )?;
     if !reachable {
         return Err("transport health check failed".into());

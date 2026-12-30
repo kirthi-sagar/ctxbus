@@ -35,7 +35,7 @@ pub enum Command {
         #[arg(long, required = true)]
         dry_run: bool,
     },
-    /// Operator inspection only. Never clears recovery journals.
+    /// Inspect recovery or explicitly release restored work. Never clears journals.
     #[command(subcommand)]
     Recovery(Recovery),
     /// Offline release key generation and signing.
@@ -660,6 +660,11 @@ pub enum Recovery {
     /// Inspect all recovery metadata or a single workspace journal filename.
     Inspect {
         journal: Option<String>,
+    },
+    /// Release the restored work fence only after reconciling external effects.
+    Release {
+        #[arg(long, required = true)]
+        confirm: bool,
     },
     /// Check database integrity, history and journal metadata without executing recovery.
     Verify,

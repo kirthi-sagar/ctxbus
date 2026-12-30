@@ -10,6 +10,42 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 
+// A missing interlock is the normal state on pre-recovery schema 7 databases.
+pub(super) const RECOVERY_FLOOR: &str = "SELECT CASE WHEN EXISTS(
+    SELECT 1 FROM cluster_meta WHERE meta_key='recovery_interlock' AND meta_value!='0')
+    THEN coalesce((SELECT CAST(meta_value AS INTEGER) FROM cluster_meta WHERE meta_key='recovery_cutoff_seq'),9223372036854775807)
+    ELSE 0 END";
+
+pub(super) fn recovery_floor(db: &Connection) -> Result<Seq> {
+    Ok(db.query_row(RECOVERY_FLOOR, [], |r| r.get(0))?)
+}
+
+pub(super) fn interlocked(db: &Connection) -> Result<bool> {
+    Ok(db
+        .prepare(
+            "SELECT 1 FROM cluster_meta WHERE meta_key='recovery_interlock' AND meta_value!='0'",
+        )?
+        .exists([])?)
+}
+
+pub(super) fn recovery_status(db: &Connection) -> Result<Value> {
+    let counts: Option<String> = db
+        .query_row(
+            "SELECT meta_value FROM cluster_meta WHERE meta_key='recovery_fenced_counts'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let counts = match counts {
+        Some(s) => serde_json::from_str(&s)?,
+        None => object!({"work_items":0,"work_leases":0,"resource_leases":0,"unused_invites":0}),
+    };
+    let cutoff: Seq = db.query_row("SELECT CAST(meta_value AS INTEGER) FROM cluster_meta WHERE meta_key='recovery_cutoff_seq'",[],|r|r.get(0)).optional()?.unwrap_or(0);
+    Ok(
+        object!({"recovery_interlock":interlocked(db)?,"recovery_cutoff_seq":cutoff,"fenced_counts":counts}),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveAnchor {
     pub seq: Seq,
@@ -155,7 +191,55 @@ impl Store {
             .unwrap_or(canonical::digest(meta(&self.db, "cluster_id")?)))
     }
     pub fn rotate_recovery_incarnation(&mut self, now: i64) -> Result<()> {
-        set_meta(&self.db, "recovery_incarnation", Uuid::now_v7(), now)
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cutoff = counter(&tx, "head_seq")?;
+        // Never revive snapshot credentials, even when the operator releases the gate.
+        // Retain owners and monotone generations/fences for inspection and reacquisition.
+        let work: u64 = tx.query_row(
+            "SELECT count(*) FROM work_items WHERE state NOT IN ('completed','failed')",
+            [],
+            |r| r.get(0),
+        )?;
+        let leases = tx.execute("UPDATE work_items SET token_hash=NULL,until_ms=NULL,epoch=NULL WHERE token_hash IS NOT NULL", [])?;
+        let resources = tx.execute(
+            "UPDATE resource_leases SET expires_at_ms=0 WHERE expires_at_ms>0",
+            [],
+        )?;
+        tx.execute("DELETE FROM cluster_meta WHERE meta_key IN (SELECT 'invite:'||token_hash FROM enrollment_tokens WHERE used_at_ms IS NULL)", [])?;
+        let invites = tx.execute("DELETE FROM enrollment_tokens WHERE used_at_ms IS NULL", [])?;
+        let counts = object!({"work_items":work,"work_leases":leases,"resource_leases":resources,"unused_invites":invites});
+        set_meta(&tx, "recovery_incarnation", Uuid::now_v7(), now)?;
+        set_meta(&tx, "recovery_cutoff_seq", cutoff, now)?;
+        set_meta(&tx, "recovery_interlock", 1, now)?;
+        set_meta(&tx, "recovery_fenced_counts", counts, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn recovery_status(&self) -> Result<Value> {
+        let tx = self.db.unchecked_transaction()?;
+        recovery_status(&tx)
+    }
+
+    pub fn release_recovery(&mut self, a: &CommitAuthority, confirm: bool) -> Result<Value> {
+        self.write(a, |tx, p| {
+            admin(p)?;
+            if p.peer_id.as_str() != "T0" {
+                return Err(Error::Denied);
+            }
+            if !confirm {
+                return Err(Error::Invalid(
+                    "reconcile external effects first, then release with --confirm",
+                ));
+            }
+            if !interlocked(tx)? {
+                return Err(Error::Conflict);
+            }
+            set_meta(tx, "recovery_interlock", 0, a.now_ms)?;
+            recovery_status(tx)
+        })
     }
 
     // Hash ordered, table-tagged canonical records inside the checkpoint read transaction.
@@ -247,10 +331,10 @@ impl Store {
                         "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','archive_anchor_seq','archive_anchor_hash','active_node_id','node_role')"
                     }
                     DigestScope::Policy => {
-                        "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','active_node_id','node_role')"
+                        "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','active_node_id','node_role','recovery_interlock','recovery_cutoff_seq')"
                     }
                     DigestScope::Operations => {
-                        "WHERE meta_key GLOB 'budget:*' OR meta_key GLOB 'execution:*' OR meta_key GLOB 'taint_vis:*' OR meta_key GLOB 'exchange:*' OR meta_key GLOB 'turn:*' OR meta_key GLOB 'turn_floor:*' OR meta_key GLOB 'exchange_floor:*' OR meta_key GLOB 'paused:*'"
+                        "WHERE meta_key GLOB 'uncertain_report:*' OR meta_key GLOB 'budget:*' OR meta_key GLOB 'execution:*' OR meta_key GLOB 'taint_vis:*' OR meta_key GLOB 'exchange:*' OR meta_key GLOB 'turn:*' OR meta_key GLOB 'turn_floor:*' OR meta_key GLOB 'exchange_floor:*' OR meta_key GLOB 'paused:*'"
                     }
                 }
             };
@@ -465,7 +549,10 @@ impl Store {
     /// Operator metadata only. Never return lease proofs or response envelopes.
     pub fn recovery_inventory(&self) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
-        let mut inventory = object!({"workspace":self.workspace,"installation":canonical::digest(meta(&tx,"cluster_id")?),"recovery_incarnation":self.recovery_incarnation()?});
+        let mut inventory = recovery_status(&tx)?;
+        inventory["workspace"] = object!(self.workspace);
+        inventory["installation"] = object!(canonical::digest(meta(&tx, "cluster_id")?));
+        inventory["recovery_incarnation"] = object!(self.recovery_incarnation()?);
         for (field, sql) in [
             (
                 "leases_to_inspect",
@@ -792,6 +879,27 @@ impl Store {
             rusqlite::MAIN_DB,
             &tmp.0,
             None::<fn(rusqlite::backup::Progress)>,
+        )?;
+        self.verified_archive.replace(None);
+        self.snapshots.clear();
+        Ok(())
+    }
+    /// Publish this writer's own quorum-committed stage. This is a normal write,
+    /// never a recovery from an external image. Keep the existing incarnation.
+    pub fn commit_staged(&mut self, staged: StagedStore) -> Result<()> {
+        if staged.db.workspace != self.workspace
+            || staged.db.recovery_incarnation()? != self.recovery_incarnation()?
+            || staged.db.epoch()? < self.epoch()?
+            || staged.db.head()? < self.head()?
+        {
+            return Err(Error::StaleEpoch);
+        }
+        staged.db.integrity_check()?;
+        staged.db.verify_chain()?;
+        rusqlite::backup::Backup::new(&staged.db.db, &mut self.db)?.run_to_completion(
+            256,
+            std::time::Duration::from_millis(1),
+            None,
         )?;
         self.verified_archive.replace(None);
         self.snapshots.clear();

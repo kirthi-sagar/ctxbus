@@ -28,11 +28,12 @@ pub(super) fn supported(mode: &str, effect: &str) -> bool {
 pub(super) fn claim_sql(w: &str, epoch: &str, now: &str) -> String {
     format!("({w}.state='accepted' OR ({w}.state IN ('claimed','running') AND
         ({w}.epoch IS NOT {epoch} OR coalesce({w}.until_ms,0)<={now})))
+        AND {w}.seq > ({})
         AND NOT EXISTS(SELECT 1 FROM execution_intents i LEFT JOIN approval_decisions d USING(seq)
           WHERE i.seq={w}.seq AND (i.attempt_state='effect_uncertain'
           OR (i.delivery_mode='runner' AND (i.process_state!='none' OR i.effect_class='external_approval'))
           OR (i.delivery_mode!='runner' AND i.effect_class='staged_patch')
-          OR (i.effect_class='external_approval' AND d.state IS NOT 'approved')))")
+          OR (i.effect_class='external_approval' AND ({w}.generation>0 OR d.state IS NOT 'approved'))))", maintenance::RECOVERY_FLOOR)
 }
 
 impl Store {
@@ -90,6 +91,7 @@ impl Item {
             "reconciliation_required"
         } else if matches!(self.state.as_str(), "claimed" | "running") && !self.active(a) {
             if self.intent[2].as_deref() == Some("effect_uncertain")
+                || (self.intent[1].as_deref() == Some("external_approval") && self.generation > 0)
                 || (self.intent[0].as_deref() == Some("runner")
                     && self.intent[3].as_deref() != Some("none"))
             {
@@ -237,8 +239,7 @@ fn transition(
         return Ok(object!({"items":rows,"held":held,"next_after_seq":next}));
     }
     let mut w = items.pop().ok_or(Error::Denied)?;
-    let uncertain = w.intent[2].as_deref() == Some("effect_uncertain");
-    if action == Claim && uncertain {
+    if w.intent[2].as_deref() == Some("effect_uncertain") {
         return Err(Error::Conflict);
     }
 
@@ -318,9 +319,7 @@ fn transition(
                 return Err(Error::Denied);
             }
             // RunnerFinish verifies the causal reply and any required staged artifact.
-            if w.intent[0].as_deref() == Some("runner")
-                && (action == Complete || (action == Renew && uncertain))
-            {
+            if w.intent[0].as_deref() == Some("runner") && action == Complete {
                 return Err(Error::Conflict);
             }
             if action == Renew {
@@ -386,7 +385,7 @@ impl Store {
             let changed = tx.execute(
                 "UPDATE work_items SET state='failed',token_hash=NULL,until_ms=NULL
                  WHERE workspace_id=?1 AND seq=?2 AND (state='cancellation_requested' OR ?5 OR EXISTS(
-                    SELECT 1 FROM execution_intents WHERE seq=?2 AND work_items.state IN ('claimed','running') AND (attempt_state='effect_uncertain' OR (delivery_mode='runner' AND process_state!='none'))))
+                    SELECT 1 FROM execution_intents WHERE seq=?2 AND work_items.state IN ('claimed','running') AND (attempt_state='effect_uncertain' OR (delivery_mode='runner' AND process_state!='none') OR (effect_class='external_approval' AND work_items.generation>0))))
                  AND (owner IS NULL OR epoch IS NOT ?3 OR until_ms IS NULL OR until_ms<=?4)",
                 params![
                     p.room.workspace().as_str(),
@@ -399,6 +398,7 @@ impl Store {
                 return Err(Error::Conflict);
             }
             tx.execute("UPDATE execution_intents SET attempt_state='failed',updated_at_ms=?1 WHERE seq=?2", params![a.now_ms,seq])?;
+            tx.execute("DELETE FROM cluster_meta WHERE meta_key=?1", [format!("uncertain_report:{seq}")])?;
             let reason = "cancelled before operator decision";
             let denied: Option<String> = tx.query_row(
                 "UPDATE approval_decisions SET state='denied',approver=?1,reason=?2,decided_at_ms=?3
@@ -726,6 +726,11 @@ impl Store {
                 && !supported(mode, effect)
             {
                 blockers.push("unsupported_execution_contract");
+            }
+            if seq <= maintenance::recovery_floor(&tx)?
+                && !matches!(w.state.as_str(), "failed" | "completed")
+            {
+                blockers.push("recovery_interlock");
             }
             if w.state(a) == "reconciliation_required" {
                 blockers.push("reconciliation_required");

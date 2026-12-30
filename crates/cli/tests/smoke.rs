@@ -1512,6 +1512,68 @@ mod supervised {
             "review this",
         ])
     }
+    fn bound(h: &Home, mut record: Value) -> Value {
+        let scope = h.ok(&["--operator", "recovery", "list"]);
+        for k in ["installation", "recovery_incarnation"] {
+            record[k] = scope[k].clone();
+        }
+        record
+    }
+
+    #[test]
+    fn restored_runner_requires_reconciliation_and_confirmed_release() {
+        let h = three_threads();
+        let sent = submit(&h, "read-only");
+        let record = bound(
+            &h,
+            json!({"state":"pending","room":"local:shared:general","seq":sent["seq"],"claim_op_id":"old","lease_token":"test"}),
+        );
+        let backup = h.ok(&["--operator", "backup", "create"]);
+        h.ok(&[
+            "--operator",
+            "restore",
+            "--from",
+            backup["path"].as_str().unwrap(),
+        ]);
+        assert_eq!(h.ok(&["doctor"])["recovery_interlock"], true);
+        assert_eq!(
+            h.ok(&["--operator", "recovery", "verify"])["recovery_interlock"],
+            true
+        );
+        assert_eq!(run(&h, "/missing", "1")["decision"], "no eligible work");
+        let path = h.root().join("local/runner-leases-T2.json");
+        fs::write(&path, record.to_string()).unwrap();
+        assert!(
+            !h.raw(&["--operator", "recovery", "release"])
+                .status
+                .success()
+        );
+        assert!(
+            !h.raw(&["--as-peer", "T1", "recovery", "release", "--confirm"])
+                .status
+                .success()
+        );
+        assert_eq!(
+            h.ok(&["--operator", "recovery", "release", "--confirm"])["recovery_interlock"],
+            false
+        );
+        let out = h.raw(&[
+            "--as-peer",
+            "T2",
+            "runner",
+            "--trust-peer",
+            "T1",
+            "--once",
+            "--exec",
+            "/missing",
+        ]);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("recovery_incarnation mismatch"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), record.to_string());
+    }
+
     fn run(h: &Home, exe: &str, secs: &str) -> Value {
         h.ok(&[
             "--as-peer",
@@ -1640,6 +1702,7 @@ mod supervised {
         e.coordinator_epoch = a.coordinator_epoch;
         e.set_reply_parent(seq).unwrap();
         key.sign_envelope(&mut e).unwrap();
+        record = bound(&h, record);
         record["state"] = json!("finish_prepared");
         record["renewals"] = json!(0);
         record["request"] = json!(RoomRequest::RunnerFinish {
@@ -1677,7 +1740,7 @@ mod supervised {
         .unwrap();
         drop(db);
         let path = h.root().join("local/runner-leases-T2.json");
-        fs::write(&path,json!({"seq":seq,"room":"local:shared:general","claim_op_id":"lost","lease_token":"test-token","state":"pending"}).to_string()).unwrap();
+        fs::write(&path,bound(&h,json!({"seq":seq,"room":"local:shared:general","claim_op_id":"lost","lease_token":"test-token","state":"pending"})).to_string()).unwrap();
         let next = submit(&h, "read-only");
         let result = run(&h, &program(&h, "cat"), "10");
         assert_eq!(result["seq"], next["seq"]);
@@ -1761,7 +1824,7 @@ mod supervised {
             )
             .unwrap();
         }
-        fs::write(&path,json!({"seq":seq,"room":"local:shared:general","claim_op_id":op,"lease_token":token,"state":"pending"}).to_string()).unwrap();
+        fs::write(&path,bound(&h,json!({"seq":seq,"room":"local:shared:general","claim_op_id":op,"lease_token":token,"state":"pending"})).to_string()).unwrap();
         let exe = program(
             &h,
             "echo \"$@\"; env; cat; sleep 3; echo ' password=hushme'",
@@ -1939,6 +2002,85 @@ mod supervised {
             }
             assert!(!h.raw(&args).status.success());
             assert_eq!(run(&h, "/missing", "1")["decision"], "no eligible work");
+        }
+    }
+
+    #[test]
+    fn reconcile_unindexed_patch_changes() {
+        for edit in [
+            "echo added >new && git add new",
+            "rm tracked",
+            "git mv tracked renamed",
+        ] {
+            let h = three_threads();
+            let repo = h.root().join("repo");
+            fs::create_dir(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let out = Command::new("git")
+                    .current_dir(&repo)
+                    .args([
+                        "-c",
+                        "user.name=Tester",
+                        "-c",
+                        "user.email=test@example.org",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            };
+            git(&["init"]);
+            fs::write(repo.join("tracked"), "original").unwrap();
+            git(&["add", "tracked"]);
+            git(&["commit", "-m", "base"]);
+            let seq = submit(&h, "staged-patch")["seq"].to_string();
+            let exe = program(&h, &format!("cat >/dev/null; {edit}"));
+            assert_eq!(
+                h.ok(&[
+                    "--as-peer",
+                    "T2",
+                    "runner",
+                    "--trust-peer",
+                    "T1",
+                    "--once",
+                    "--exec",
+                    &exe,
+                    "--effect",
+                    "staged-patch",
+                    "--repo",
+                    repo.to_str().unwrap()
+                ])["state"],
+                "completed"
+            );
+            let mut item = h.ok(&["--operator", "patch", "list"])[0].clone();
+            item["repo_path"] = json!(repo.canonicalize().unwrap());
+            item["phase"] = json!("applying");
+            let journal = h.root().join(format!("local/patch-apply-{seq}.txn"));
+            fs::write(&journal, item.to_string()).unwrap();
+            let index = repo.join(".git/index");
+            let before = fs::read(&index).unwrap();
+            git(&[
+                "apply",
+                h.root()
+                    .join(format!("local/patches/{seq}-1.patch"))
+                    .to_str()
+                    .unwrap(),
+            ]);
+            assert_eq!(
+                h.ok(&[
+                    "--operator",
+                    "patch",
+                    "reconcile",
+                    &seq,
+                    "--outcome",
+                    "applied"
+                ])["state"],
+                "applied"
+            );
+            assert_eq!(fs::read(index).unwrap(), before);
+            assert!(!journal.exists());
         }
     }
 
@@ -2866,9 +3008,10 @@ fn operator_recovery_and_archive_preview_are_read_only() {
         h.ok(&["--operator", "recovery", "inspect", name])["journals"][0]["seq"],
         1
     );
-    assert_eq!(
-        h.ok(&["--operator", "recovery", "verify"])["verified"],
-        true
+    assert!(
+        !h.raw(&["--operator", "recovery", "verify"])
+            .status
+            .success()
     );
     let patch = "patch-apply-1.txn";
     fs::write(dir.join(patch),json!({"phase":"applying","seq":1,"generation":1,"repo_path":"repo","patch_sha256":"a".repeat(64),"base_commit_sha":"b".repeat(40)}).to_string()).unwrap();

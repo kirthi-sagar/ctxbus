@@ -428,6 +428,10 @@ Restore replaces database state, including permissions, pending work and the coo
 
 Use `ctxbus --operator archive --through SEQ --dry-run` to preview hot payload bytes, event count, work blockers, lagging cursors and unresolved inbox rows. This command never rotates history.
 
+Restore fences outstanding leases, invalidates unused invites and pauses enrollment and automatic claims through the restored head. New work above that cutoff remains eligible. Inspect the fenced counts, verify external effects and reconcile outstanding work before running `ctxbus --operator recovery release --confirm` as T0. Release does not revive credentials, clear HOLD or resolve uncertain effects. An approved external action gets one claim generation. Reconcile an expired claim before submitting a fresh request for approval.
+
+Runner journals are bound to the installation and recovery incarnation. A legacy or mismatched journal requires manual inspection of the original worker and hub before resuming.
+
 After restore, run `ctxbus --operator recovery list`, `ctxbus --operator recovery inspect [JOURNAL_FILENAME]` and `ctxbus --operator recovery verify`. Verification checks database integrity, history and journal metadata. It cannot prove a process stopped, a patch was applied or a pane received a prompt. Inspect each client host separately. A restored incarnation stops Direct even after the head catches up. Keep the relay stopped, compare pane and delivery history with the hub, then preserve the old journal separately before starting a fresh one. Never discard an ambiguous attempt. Checkpoint v3 separates history verification from policy and operational digest comparisons. See [checkpoint coverage](docs/release-signing.md#external-workspace-checkpoints).
 
 ## Release archives

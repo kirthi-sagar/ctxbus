@@ -421,6 +421,35 @@ impl Runner<'_> {
                 "runner supports read_only or staged_patch runner intents",
             ));
         }
+        // A stop report can arrive late, but only T0 may resolve uncertainty.
+        // Match the exact original detail even when scrubbing/truncation was lossy.
+        if prior == "effect_uncertain" || self.attempt == "effect_uncertain" {
+            let key = format!("uncertain_report:{}", self.seq);
+            let digest = canonical::digest(json(&(
+                ws,
+                &name,
+                id,
+                self.seq,
+                self.generation,
+                self.attempt,
+                self.process,
+                self.detail,
+            ))?);
+            if prior == "effect_uncertain" {
+                if self.attempt != "effect_uncertain"
+                    || reply.is_some()
+                    || !tx
+                        .prepare("SELECT 1 FROM cluster_meta WHERE meta_key=?1 AND meta_value=?2")?
+                        .exists(params![key, digest])?
+                {
+                    return Err(Error::Conflict);
+                }
+                return Ok(
+                    object!({"seq":self.seq,"attempt_state":self.attempt,"process_state":self.process}),
+                );
+            }
+            set_meta(tx, &key, digest, a.now_ms)?;
+        }
         if self.attempt=="completed" && effect=="staged_patch" && !tx.prepare("SELECT 1 FROM staged_patches WHERE seq=?1 AND generation=?2 AND state='staged'")?.exists(params![self.seq,self.generation])? {return Err(Error::Conflict);}
         let stopping = matches!(self.attempt, "failed" | "effect_uncertain");
         if !matches!(
@@ -434,10 +463,7 @@ impl Runner<'_> {
             return Err(Error::Invalid("runner transition"));
         }
         if !stopping || reply.is_some() {
-            if !live
-                || !matches!(state.as_str(), "claimed" | "running")
-                || prior == "effect_uncertain"
-            {
+            if !live || !matches!(state.as_str(), "claimed" | "running") {
                 return Err(Error::Denied);
             }
             if operator::held(tx, &name)? {

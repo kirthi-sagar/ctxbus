@@ -339,6 +339,7 @@ impl Store {
         }
         drop(rows);
         drop(q);
+        let recovery = maintenance::recovery_status(&tx)?;
         let incarnation = self.recovery_incarnation()?;
         let global_hold = held(&tx, "*")?;
         let healthy = peers.iter().filter(|v| v["healthy"] == true).count();
@@ -353,6 +354,7 @@ impl Store {
         let wal = self.wal_stats()?;
         Ok(object!({
             "workspace":self.workspace,"workspace_id":self.workspace,"recovery_incarnation":incarnation,
+            "recovery_interlock":recovery["recovery_interlock"],"recovery_cutoff_seq":recovery["recovery_cutoff_seq"],"fenced_counts":recovery["fenced_counts"],
             "seq":head,"cursor":head,"head_seq":head,"archive_anchor_seq":anchor.seq,
             "coordinator_epoch":a.coordinator_epoch,"epoch":a.coordinator_epoch,"policy_revision":revision,
             "execution_counts":totals,"peer_summary":{"active":peers.len(),"healthy":healthy},

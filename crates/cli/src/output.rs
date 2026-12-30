@@ -369,6 +369,22 @@ pub fn status(v: &Value) {
     }
 }
 pub fn doctor(v: &Value) {
+    if let Some(locked) = v["recovery_interlock"].as_bool() {
+        let counts = &v["fenced_counts"];
+        println!(
+            "Recovery interlock: {locked} (cutoff {}). At restore: {} work items, {} work leases, {} resource leases, {} unused invites.",
+            v["recovery_cutoff_seq"],
+            counts["work_items"],
+            counts["work_leases"],
+            counts["resource_leases"],
+            counts["unused_invites"]
+        );
+        if locked {
+            println!(
+                "Inspect ctxbus --operator recovery list and reconcile external effects before recovery release --confirm."
+            );
+        }
+    }
     let versions = v.get("versions").unwrap_or(v);
     if versions["mismatch"] == true {
         println!(

@@ -11,9 +11,9 @@ const MANIFEST: &str = "manifest.json";
 const SIDECARS: [&str; 3] = ["bus.db-wal", "bus.db-shm", "bus.db-journal"];
 const WARNING: &str = "Keep this bundle owner-only. It contains database secrets including page_receipt_key. Back up ca/ and signing keys separately for identity recovery.";
 
-struct Stage(PathBuf);
+pub(super) struct Stage(pub(super) PathBuf);
 impl Stage {
-    fn new(parent: &Path) -> Result<Self> {
+    pub(super) fn new(parent: &Path) -> Result<Self> {
         let path = parent.join(format!(".ctxbus-{}", MessageId::fresh()));
         check(&path)?;
         if path.try_exists()? {
@@ -775,6 +775,18 @@ fn inventory(h: &Home, db: Option<&Store>, only: Option<&str>) -> Result<Value> 
                     .and_then(Value::as_str)
                     .into();
                 if kind == "runner" {
+                    if v["installation"].is_string()
+                        && v["recovery_incarnation"].is_string()
+                        && db.is_some()
+                    {
+                        item["incarnation_match"] = json!(
+                            v["installation"] == report["installation"]
+                                && v["recovery_incarnation"] == report["recovery_incarnation"]
+                        );
+                    } else {
+                        item["note"] =
+                            json!("Legacy or unavailable runner identity. Reconcile manually.");
+                    }
                     item["peer_id"] = json!(
                         name.trim_start_matches("runner-leases-")
                             .trim_end_matches(".json")
@@ -893,6 +905,12 @@ pub fn recovery(h: &Home, cmd: args::Recovery) -> Result<()> {
     // A half-installed database must never be opened, even for inspection.
     let blocked = marker.try_exists()?;
     let _guard = h.activity(blocked)?;
+    if let args::Recovery::Release { confirm } = cmd {
+        h.check_restore()?;
+        regular(&h.path())?;
+        let (mut db, a) = channels::local_operator(h, h.key(root(), false)?.as_ref())?;
+        return h.emit(output::attestation, db.release_recovery(&a, confirm)?);
+    }
     let db = if blocked {
         h.key(root(), false)?;
         None
@@ -912,12 +930,14 @@ pub fn recovery(h: &Home, cmd: args::Recovery) -> Result<()> {
         let ok = !blocked
             && report["journals"].as_array().is_some_and(|items| {
                 items.iter().all(|v| {
-                    v["valid"] == true && (v["kind"] != "direct" || v["incarnation_match"] == true)
+                    v["valid"] == true
+                        && (!matches!(v["kind"].as_str(), Some("direct" | "runner"))
+                            || v["incarnation_match"] == true)
                 })
             });
         report["verified"] = json!(ok);
         report["checks"] = json!(
-            "Database integrity, event chain, journal metadata and Direct identity only. Inspect external effects separately."
+            "Database integrity, event chain, journal metadata and Direct/runner identity only. Inspect external effects separately."
         );
         h.emit(output::attestation, report)?;
         if !ok {

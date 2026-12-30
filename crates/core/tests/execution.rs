@@ -2124,3 +2124,253 @@ fn execution_totals_distinguish_inbox_and_intent_states() {
         serde_json::json!({"inbox_messages":3,"work_items":2,"execution_intents":2,"pending_approvals":1,"staged_patches":1,"uncertain_effects":1})
     );
 }
+
+#[test]
+fn approved_external_action_has_only_one_claim_generation() {
+    for mode in ["work", "direct"] {
+        let (_dir, mut db, mut a) = fixture();
+        let mut b = join(&mut db, &a, "B", "A:a");
+        let seq = db
+            .room_request_verified(&a, intent("external_approval", mode), |_, _, _| true)
+            .unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        let review = db.approval_review(&a, seq).unwrap();
+        db.decide_approval(
+            &a,
+            seq,
+            Some(review["payload_digest"].as_str().unwrap()),
+            "",
+        )
+        .unwrap();
+        let claim = |op: &str| R::ClaimOp {
+            seq,
+            claim_op_id: op.into(),
+            token_hash: canonical::digest("lease"),
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                db.room_request(&b, claim("first")).unwrap()["generation"],
+                1
+            );
+        }
+        b.now_ms += 61000;
+        a.now_ms = b.now_ms;
+        let info = db.room_request(&b, R::Explain { seq }).unwrap();
+        assert_eq!(info["work"]["claimable"], false);
+        assert_eq!(info["work"]["state"], "reconciliation_required");
+        for attempt in [
+            claim("next"),
+            R::Work {
+                action: WorkAction::Claim,
+                seq: Some(seq),
+                token: None,
+            },
+        ] {
+            assert!(matches!(db.room_request(&b, attempt), Err(Error::Conflict)));
+        }
+        db.reconcile_work(&a, seq).unwrap();
+        assert!(db.room_request(&b, claim("again")).is_err());
+    }
+}
+
+#[test]
+fn uncertain_is_absorbing_for_worker_reports() {
+    let (dir, mut db, mut a) = fixture();
+    let mut b = join(&mut db, &a, "B", "A:a");
+    let seq = db
+        .room_request_verified(&a, intent("read_only", "runner"), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let token = "lease";
+    let claim = || R::ClaimOp {
+        seq,
+        claim_op_id: "initial".into(),
+        token_hash: canonical::digest(token),
+    };
+    db.room_request(&b, claim()).unwrap();
+    let report = |attempt: &str, process: &str, detail: &str| R::RunnerState {
+        seq,
+        generation: 1,
+        token: token.into(),
+        attempt_state: attempt.into(),
+        process_state: process.into(),
+        detail: detail.into(),
+    };
+    db.room_request(&b, report("running", "alive", "")).unwrap();
+    let uncertain = || report("effect_uncertain", "lost", "inspect");
+    let first = db.room_request(&b, uncertain()).unwrap();
+    for time in [b.now_ms, b.now_ms + 61000] {
+        b.now_ms = time;
+        assert_eq!(db.room_request(&b, uncertain()).unwrap(), first);
+        for req in [
+            claim(),
+            report("failed", "none", ""),
+            report("failed", "lost", ""),
+            report("running", "alive", ""),
+            report("running", "starting", ""),
+            report("effect_uncertain", "stopped", "inspect"),
+            report("effect_uncertain", "lost", "other"),
+            report("completed", "exited", ""),
+        ] {
+            assert!(db.room_request(&b, req).is_err());
+        }
+        for action in [
+            WorkAction::Renew,
+            WorkAction::Complete,
+            WorkAction::Fail,
+            WorkAction::Claim,
+            WorkAction::Cancel,
+        ] {
+            assert!(
+                db.room_request(
+                    &b,
+                    R::Work {
+                        action,
+                        seq: Some(seq),
+                        token: Some(token.into())
+                    }
+                )
+                .is_err()
+            );
+        }
+        for success in [true, false] {
+            let mut e = message();
+            e.origin_peer_id = b.peer_id.clone();
+            e.access_tier = AccessTier::Member;
+            e.target_peer_id = Some(a.peer_id.clone());
+            e.set_reply_parent(seq).unwrap();
+            assert!(
+                db.room_request_verified(
+                    &b,
+                    R::RunnerFinish {
+                        seq,
+                        token: token.into(),
+                        generation: 1,
+                        success,
+                        process_state: Some("exited".into()),
+                        envelope: Box::new(e)
+                    },
+                    |_, _, _| true
+                )
+                .is_err()
+            );
+        }
+        let info = db.room_request(&b, R::Explain { seq }).unwrap();
+        assert_eq!(info["work"]["attempt_state"], "effect_uncertain");
+        assert_eq!(info["work"]["process_state"], "lost");
+        assert_eq!(
+            raw(&dir)
+                .query_row(
+                    "SELECT count(*) FROM delivery_journal WHERE phase='effect_uncertain'",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )
+                .unwrap(),
+            1
+        );
+    }
+    a.now_ms = b.now_ms;
+    db.reconcile_work(&a, seq).unwrap();
+}
+
+#[test]
+fn installed_image_fences_leases_work_and_unused_invites() {
+    let (dir, mut db, a) = fixture();
+    let b = join(&mut db, &a, "B", "A:a");
+    let ca = [7; 32];
+    let invite = db
+        .issue_scoped_token(&a, EnrollmentRole::Peer, &ca, 500, Some(&room()))
+        .unwrap();
+    let mut reg = peer("T5", "A:a", AccessTier::Member);
+    reg.hardware.cpu_bench_verified = false;
+    let msg = MessageId::fresh();
+    let fences = db.acquire_leases(&a, msg, &["file".into()], 60000).unwrap();
+    let active = db
+        .room_request_verified(&a, intent("read_only", "runner"), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let work = |action, seq, token| R::Work {
+        action,
+        seq: Some(seq),
+        token,
+    };
+    let claim = db
+        .room_request(&b, work(WorkAction::Claim, active, None))
+        .unwrap();
+    let token = claim["lease_token"].as_str().unwrap();
+    let accepted = submit(&mut db, &a, &message()).unwrap().seq;
+    db.room_request(&a, work(WorkAction::Mark, accepted, None))
+        .unwrap();
+    let scheduled = message();
+    db.commit_scheduled(&a, &scheduled, |_, _, _| true).unwrap();
+    let before = db.recovery_incarnation().unwrap();
+    let image = db.image().unwrap();
+    db.install_image(&image).unwrap();
+    drop(db);
+    let mut db = reopen(&dir);
+    assert_ne!(before, db.recovery_incarnation().unwrap());
+    for report in [
+        db.recovery_inventory().unwrap(),
+        db.operator_overview(&a).unwrap(),
+    ] {
+        assert_eq!(report["recovery_interlock"], true);
+        assert_eq!(report["recovery_cutoff_seq"], db.head().unwrap());
+        assert_eq!(report["fenced_counts"]["work_items"], 2);
+        assert_eq!(report["fenced_counts"]["work_leases"], 1);
+        assert_eq!(report["fenced_counts"]["unused_invites"], 1);
+    }
+    assert!(db.claim_message(&a, scheduled.message_id).is_err());
+    assert_eq!(
+        db.room_request(&b, R::Status { state: None }).unwrap()["claimable_work_count"],
+        0
+    );
+    assert!(
+        db.room_request(&b, work(WorkAction::Claim, accepted, None))
+            .is_err()
+    );
+    assert!(db.release_recovery(&b, true).is_err());
+    assert!(db.release_recovery(&a, false).is_err());
+    // New work is outside the restored snapshot.
+    let fresh = submit(&mut db, &a, &message()).unwrap().seq;
+    db.room_request(&a, work(WorkAction::Mark, fresh, None))
+        .unwrap();
+    db.room_request(&b, work(WorkAction::Claim, fresh, None))
+        .unwrap();
+    for released in [false, true] {
+        if released {
+            db.release_recovery(&a, true).unwrap();
+            assert_eq!(
+                db.recovery_inventory().unwrap()["recovery_interlock"],
+                false
+            );
+            db.room_request(&b, work(WorkAction::Claim, accepted, None))
+                .unwrap();
+        }
+        assert!(db.renew_leases(&a, msg, &fences, 1000).is_err());
+        assert!(db.consume_enrollment_token(&a, &invite, &ca, &reg).is_err());
+        for action in [WorkAction::Renew, WorkAction::Complete, WorkAction::Fail] {
+            assert!(
+                db.room_request(&b, work(action, active, Some(token.into())))
+                    .is_err()
+            );
+        }
+        assert!(
+            db.room_request(
+                &b,
+                R::RunnerState {
+                    seq: active,
+                    token: token.into(),
+                    generation: 1,
+                    attempt_state: "failed".into(),
+                    process_state: "none".into(),
+                    detail: String::new()
+                }
+            )
+            .is_err()
+        );
+    }
+    db.verify_chain().unwrap();
+}

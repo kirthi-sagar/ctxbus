@@ -21,6 +21,26 @@ fn eligible(o: &Runner, origin: &str, seq: u64, taint: TaintLevel) -> bool {
     }
     true
 }
+fn check_identity(record: &Value, live: &Value) -> Result<()> {
+    for field in ["installation", "recovery_incarnation"] {
+        if live[field].as_str().is_none_or(str::is_empty) {
+            return Err(format!("Hub missing {field}. Cannot safely bind runner.").into());
+        }
+        if !record[field].is_string() {
+            return Err(format!("WARNING: legacy runner journal lacks {field}. Automatic re-execution refused. Inspect activity and reconcile manually.").into());
+        }
+        if record[field] != live[field] {
+            return Err(format!("Runner {field} mismatch. Automatic resume refused. Inspect the original hub and reconcile external effects manually.").into());
+        }
+    }
+    Ok(())
+}
+
+async fn check_live(server: &Server, record: &Value) -> Result<()> {
+    let live = server.scoped(None, R::Status { state: None }).await?;
+    check_identity(record, &live)
+}
+
 async fn finish(server: &Server, path: &Path, record: &Value) -> Result<Value> {
     let request: R = serde_json::from_value(record["request"].clone())?;
     let R::RunnerFinish {
@@ -38,6 +58,7 @@ async fn finish(server: &Server, path: &Path, record: &Value) -> Result<Value> {
     if record["seq"] != seq || record["room"] != room || record["lease_token"] != *token {
         return Err("Prepared finish does not match the saved lease".into());
     }
+    check_live(server, record).await?;
     let reply = server.scoped(Some(room), request).await.map_err(|err| {
         format!("ALERT seq={seq} finish unconfirmed: {err}. Saved for exact replay. Inspect activity if the lease expired.")
     })?;
@@ -49,7 +70,7 @@ async fn finish(server: &Server, path: &Path, record: &Value) -> Result<Value> {
     });
     journal_write(
         path,
-        &json!({"state":"complete","room":record["room"],"result":result}),
+        &json!({"state":"complete","installation":record["installation"],"recovery_incarnation":record["recovery_incarnation"],"room":record["room"],"result":result}),
     )?;
     Ok(result)
 }
@@ -111,18 +132,18 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
         Some(h.lock(&format!("runner-{}.lock", id.peer))?)
     };
     let server = channels::server(h, id.clone()).await?;
+    let live = server.scoped(None, R::Status { state: None }).await?;
     let room = match &o.channel {
         Some(name) => h.room(name)?.canonical(),
-        None => server.scoped(None, R::Status { state: None }).await?["room"]
-            .as_str()
-            .ok_or("missing home room")?
-            .to_owned(),
+        None => live["room"].as_str().ok_or("missing home room")?.to_owned(),
     };
     let mut pending = None;
     if !o.dry_run {
+        check_identity(&live, &live)?;
         uninstall::check(&path)?;
         if let Some(data) = onboarding::read(&path)? {
             let v = canonical::parse(data.as_bytes())?;
+            check_identity(&v, &live)?;
             if v["room"] != room {
                 return Err("Unfinished runner lease belongs to another room. Inspect activity before retrying.".into());
             }
@@ -264,7 +285,7 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
                 let record = match pending.take() {
                     Some(v) => v,
                     None => {
-                        json!({"state":"pending","room":room,"seq":seq,"claim_op_id":MessageId::fresh().to_string(),"lease_token":transport::random_token()?})
+                        json!({"state":"pending","installation":live["installation"],"recovery_incarnation":live["recovery_incarnation"],"room":room,"seq":seq,"claim_op_id":MessageId::fresh().to_string(),"lease_token":transport::random_token()?})
                     }
                 };
                 journal_write(&path, &record)?;
@@ -425,10 +446,15 @@ async fn execute(
         token_hash: canonical::digest(&token),
     };
     let claim = async || server.scoped(Some(room.clone()), request.clone()).await;
+    check_live(server, &record).await?;
     let response = match claim().await {
-        Err(err) if !refused(&err) => claim().await,
+        Err(err) if !refused(&err) => {
+            check_live(server, &record).await?;
+            claim().await
+        }
         result => result,
     };
+    check_live(server, &record).await?;
     let result = match response {
         Err(err) if refused(&err) && retired(server, &room, seq, peer).await? => return Ok(None),
         result => result?,

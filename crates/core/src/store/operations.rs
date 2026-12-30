@@ -178,6 +178,9 @@ impl Store {
         let fp = canonical::hex(ca);
         self.write(auth, |tx, p| {
             admin(p)?;
+            if maintenance::interlocked(tx)? {
+                return Err(Error::Held);
+            }
             let previous = meta(tx, "cluster_ca_fp")?;
             if !previous.is_empty() && previous != fp {
                 return Err(Error::Denied);
@@ -239,6 +242,9 @@ impl Store {
     ) -> Result<EnrollmentRole> {
         self.write(auth, |tx, p| {
             admin(p)?;
+            if maintenance::interlocked(tx)? {
+                return Err(Error::Held);
+            }
             if reg.tier < AccessTier::Member || reg.hardware.cpu_bench_verified {
                 return Err(Error::Denied);
             }
@@ -709,7 +715,8 @@ impl Store {
                 return Ok(());
             }
             if next==Dispatched {
-                let target:String=tx.query_row("SELECT target_room_id FROM outbound_deliveries WHERE delivery_id=?1",[id.to_string()],|r|r.get(0))?;
+                let (target, intent): (String,Seq)=tx.query_row("SELECT target_room_id,intent_seq FROM outbound_deliveries WHERE delivery_id=?1",[id.to_string()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                if intent<=maintenance::recovery_floor(tx)? {return Err(Error::Held)}
                 if operator::held(tx,&room)?||operator::held(tx,&target)? {return Err(Error::Held)}
                 // A lease can expire or be taken over after intent logging.
                 let current:bool=tx.query_row(
@@ -804,12 +811,12 @@ impl Store {
     pub fn claim_message(&mut self, auth: &CommitAuthority, id: MessageId) -> Result<Seq> {
         self.write(auth, |tx, p| {
             admin(p)?;
-            let (room, priority): (String, u8) = tx.query_row(
-                "SELECT target_room_id,priority FROM inbox_messages WHERE message_id=?1",
+            let (room, priority, seq): (String, u8, Seq) = tx.query_row(
+                "SELECT target_room_id,priority,created_seq FROM inbox_messages WHERE message_id=?1",
                 [id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            if priority > 0 && operator::held(tx, &room)? {
+            if seq <= maintenance::recovery_floor(tx)? || (priority > 0 && operator::held(tx, &room)?) {
                 return Err(Error::Held);
             }
             if tx.execute(

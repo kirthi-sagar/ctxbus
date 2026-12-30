@@ -128,7 +128,7 @@ impl Store {
         let mut rows = stmt.query(params![
             self.workspace.as_str(),
             p.peer_id.as_str(),
-            anchor,
+            anchor.max(maintenance::recovery_floor(&tx)?),
             p.tier as u8,
             max_hops,
             after.map(|r| r.canonical()).unwrap_or_default(),
@@ -244,7 +244,8 @@ impl Store {
         let name = room.canonical();
         let floor = after
             .max(channels::joined(&tx, &p.peer_id, room)?)
-            .max(counter(&tx, "archive_anchor_seq")?);
+            .max(counter(&tx, "archive_anchor_seq")?)
+            .max(maintenance::recovery_floor(&tx)?);
         let mut page = Vec::new();
         if !operator::held(&tx, &name)? && !Budget::read(&tx, &name)?.room_capped {
             let mut stmt=tx.prepare_cached(&format!(
