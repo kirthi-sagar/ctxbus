@@ -56,6 +56,8 @@ pub fn generate_release_key() -> Checked<(String, String)> {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     format_version: u64,
+    min_schema_version: Option<u32>,
+    max_schema_version: Option<u32>,
     tag: String,
     commit_sha: String,
     key_id: String,
@@ -130,9 +132,15 @@ fn parse(bytes: &[u8]) -> Checked<(Manifest, Vec<u8>)> {
         return Err("expected manifest and asset objects");
     }
     let json = canonical::json(&value).map_err(|_| "invalid canonical manifest")?;
+    let has_range =
+        value.get("min_schema_version").is_some() || value.get("max_schema_version").is_some();
     let m: Manifest = serde_json::from_value(value).map_err(|_| "invalid release schema")?;
-    if m.format_version != 1
-        || !m.tag.starts_with('v')
+    match (m.format_version, m.min_schema_version, m.max_schema_version) {
+        (1, None, None) if !has_range => {}
+        (2, Some(min), Some(max)) if min > 0 && min <= max && max <= i32::MAX as u32 => {}
+        _ => return Err("invalid manifest version or schema range"),
+    }
+    if !m.tag.starts_with('v')
         || !m.tag.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
         || !safe_name(&m.tag)
         || m.assets.is_empty()
@@ -196,6 +204,18 @@ pub fn verify_signed_manifest(
     archive: &[u8],
     keys: &[(&str, &str)],
 ) -> Checked<()> {
+    verify_manifest_range(bytes, sig, expected_tag, asset_name, archive, keys).map(|_| ())
+}
+
+/// Only expose compatibility bounds after validating the signature and asset.
+pub fn verify_manifest_range(
+    bytes: &[u8],
+    sig: &[u8],
+    expected_tag: &str,
+    asset_name: &str,
+    archive: &[u8],
+    keys: &[(&str, &str)],
+) -> Checked<Option<(u32, u32)>> {
     let (m, data) = parse(bytes)?;
     if m.tag != expected_tag {
         return Err("unexpected release tag");
@@ -223,7 +243,7 @@ pub fn verify_signed_manifest(
     if asset.size_bytes != archive.len() as u64 || asset.sha256 != canonical::digest(archive) {
         return Err("signed asset size or SHA-256 mismatch");
     }
-    Ok(())
+    Ok(m.min_schema_version.zip(m.max_schema_version))
 }
 
 // Use the existing updater's platform selector. Never install from this index

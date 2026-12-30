@@ -1485,15 +1485,15 @@ fn periodic_prune_bounds_writes_and_retains_active_journal() {
     db.room_request_verified(&a, request(message()), |_, _, _| true)
         .unwrap();
     let sql = raw(&dir);
-    sql.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<520)
+    sql.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3600)
         INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,created_at_ms)
         SELECT 'local','local:A:a',NULL,'T0','hub','submitted','',0 FROM n;").unwrap();
     a.now_ms = 31 * 86400000;
-    for expected in [512, 8, 0] {
-        assert_eq!(
-            db.prune_batch(&a).unwrap()["counts"]["delivery_journal"],
-            expected
-        );
+    for (expected, left) in [(2048, 1552), (1024, 528), (512, 16), (16, 0), (0, 0)] {
+        let report = db.prune_batch(&a).unwrap();
+        assert_eq!(report["counts"]["delivery_journal"], expected);
+        assert_eq!(report["remaining_at_least"]["delivery_journal"], left);
+        assert_eq!(report["backlog"], left > 0);
     }
     assert_eq!(
         sql.query_row("SELECT seq FROM delivery_journal", [], |r| r

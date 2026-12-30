@@ -481,6 +481,8 @@ pub fn release(h: &Home, cmd: args::Release) -> Result<()> {
             tag,
             commit,
             key_id,
+            min_schema_version,
+            max_schema_version,
             dir,
             out,
         } => {
@@ -497,7 +499,13 @@ pub fn release(h: &Home, cmd: args::Release) -> Result<()> {
                     json!({"name":name,"size_bytes":size,"sha256":Store::file_sha256(&path)?}),
                 );
             }
-            let bytes = releases::manifest_bytes(&tag, &commit, &key_id, assets)?;
+            let bytes = releases::manifest_with_schema(
+                &tag,
+                &commit,
+                &key_id,
+                assets,
+                min_schema_version.zip(max_schema_version),
+            )?;
             publish(&out, &bytes)?;
             json!({"path":out,"tag":tag})
         }

@@ -8,10 +8,18 @@ physical deletion. Never delete rows or SQLite sidecars by hand.
 
 The coordinator samples disk space and requests a passive WAL checkpoint every
 30 seconds, attempting truncation when no frames remain pending and the
-checkpoint was not busy. Readers can delay reclamation. Approximately hourly
-the writer attempts one low-priority retention transaction, deleting up to
-512 eligible rows **per table**. Failures are logged. This bounds writes, not
-scan time, backlog, total disk use or SQLite file size. Missed ticks are skipped.
+checkpoint was not busy. Readers can delay reclamation. The hourly retention pass samples up to 4,096 eligible row IDs per table.
+It deletes up to 512 rows for a sample of at most 1,024, up to 1,024 for
+a sample of at most 2,048, and up to 2,048 otherwise. When candidates remain,
+the writer logs per-table deletion counts and lower bounds on the remaining
+backlog and schedules another transaction on the next 30-second tick.
+This bounds writes per transaction. Scans, total disk use and backlog can
+still grow. Missed ticks are skipped.
+
+Archive and replication staging estimate temporary space for the segment
+and deletion WAL or two database copies, respectively. They reserve 8 MiB
+for control writes and recheck actual free space after reclaiming an idle
+WAL. Estimates cannot guarantee space against concurrent filesystem users.
 
 Run `ctxbus --operator prune --dry-run` before `ctxbus --operator prune` for
 a full sweep including the local spool. Counts can change between calls.

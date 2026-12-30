@@ -3,6 +3,30 @@ pub use crate::signing::*;
 use std::{error::Error, time::Duration};
 type Download = Result<Vec<u8>, Box<dyn Error>>;
 
+/// Keep the v1 builder and wire format unchanged unless both bounds are supplied.
+pub fn manifest_with_schema(
+    tag: &str,
+    commit: &str,
+    id: &str,
+    assets: Vec<serde_json::Value>,
+    range: Option<(u32, u32)>,
+) -> Result<Vec<u8>, &'static str> {
+    use ctxbus_core::canonical;
+    let bytes = manifest_bytes(tag, commit, id, assets)?;
+    let Some((min, max)) = range else {
+        return Ok(bytes);
+    };
+    let mut doc = canonical::parse(&bytes).map_err(|_| "invalid manifest")?;
+    doc["format_version"] = 2.into();
+    doc["min_schema_version"] = min.into();
+    doc["max_schema_version"] = max.into();
+    let bytes = canonical::json(&doc)
+        .map_err(|_| "invalid manifest")?
+        .into_bytes();
+    manifest_index(&bytes)?;
+    Ok(bytes)
+}
+
 fn describe(err: &dyn Error) -> String {
     let mut message = err.to_string();
     let mut source = err.source();

@@ -66,6 +66,10 @@ jobs:
           printf '#!/bin/sh\necho LibreSSL\n' > "$fixture/openssl"
           chmod +x "$fixture/curl" "$fixture/openssl"
           export PATH="$fixture:$PATH"
+          unset CTXBUS_ALLOW_UNVERIFIED_BOOTSTRAP
+          if sh install.sh 2>"$fixture/error"; then exit 1; fi
+          grep -F 'OpenSSL 3+ required' "$fixture/error"
+          export CTXBUS_ALLOW_UNVERIFIED_BOOTSTRAP=1
           sh install.sh
           installed="$HOME/.local/bin/ctxbus"
           test -x "$installed"
@@ -95,6 +99,7 @@ jobs:
           $null = [scriptblock]::Create((Get-Content -Raw ./install.ps1))
           $fixture = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
           New-Item -ItemType Directory -Path $fixture | Out-Null
+          $savedPath = $env:PATH
           try {
               $env:LOCALAPPDATA = Join-Path $fixture 'local'
               $env:TEMP = $env:TMP = Join-Path $fixture 'tmp'
@@ -112,17 +117,25 @@ jobs:
               $hash = (Get-FileHash $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
               Set-Content "$fixture/SHA256SUMS" "$hash  $package.zip" -Encoding ascii
               # Synthetic unsigned fixtures exercise the minimal-host fallback.
-              function openssl { 'LibreSSL' }
+              # Application lookup ignores PowerShell functions. Hide all verifier binaries.
+              $env:PATH = $fixture
+              if (Get-Command openssl -CommandType Application -ErrorAction SilentlyContinue) { throw 'Unexpected OpenSSL application' }
               function Invoke-WebRequest {
                   param([string]$Uri, [switch]$UseBasicParsing, [string]$OutFile)
                   Copy-Item -LiteralPath (Join-Path $fixture ([IO.Path]::GetFileName($Uri))) -Destination $OutFile
               }
-              & ./install.ps1
+              try {
+                  & ./install.ps1
+                  throw 'Accepted unsigned archive without opt-in'
+              } catch {
+                  if ($_.Exception.Message -notlike 'OpenSSL 3+ required*') { throw }
+              }
+              & ./install.ps1 -AllowUnverifiedBootstrap
               $installed = Join-Path $env:LOCALAPPDATA 'ctxbus/bin/ctxbus.exe'
               if ((Get-FileHash $installed).Hash -cne $expected) { throw 'Incorrect installation' }
               Add-Content $bundle 'tamper'
               try {
-                  & ./install.ps1
+                  & ./install.ps1 -AllowUnverifiedBootstrap
                   throw 'Accepted corrupt archive'
               } catch {
                   if ($_.Exception.Message -notlike 'SHA-256 mismatch*') { throw }
@@ -135,7 +148,7 @@ jobs:
               $hash = (Get-FileHash "$wrong.zip").Hash
               Set-Content "$fixture/SHA256SUMS" "$hash  $([IO.Path]::GetFileName($wrong)).zip" -Encoding ascii
               try {
-                  & ./install.ps1
+                  & ./install.ps1 -AllowUnverifiedBootstrap
                   throw 'Accepted wrong version'
               } catch {
                   if ($_.Exception.Message -notlike 'Staged executable failed --version*') { throw }
@@ -143,5 +156,6 @@ jobs:
               if ((Get-FileHash $installed).Hash -cne $expected) { throw 'Replaced existing installation' }
               if (Get-ChildItem -Force $env:TEMP) { throw 'Temporary files left behind' }
           } finally {
+              $env:PATH = $savedPath
               Remove-Item -LiteralPath $fixture -Recurse -Force
           }

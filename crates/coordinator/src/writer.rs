@@ -6,6 +6,48 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering::SeqCst},
 };
 use tokio::sync::{mpsc, oneshot};
+// Reserve room for small control writes while staging large operations.
+// A checkpointed WAL is only a candidate until TRUNCATE actually frees space.
+const CONTROL_RESERVE: u64 = 8 << 20;
+#[derive(Debug, PartialEq, Eq)]
+enum Space {
+    Ready,
+    Reclaim,
+    Refuse,
+}
+fn space_for(free: u64, temp: u64, reclaimable: u64) -> Space {
+    let Some(required) = temp.checked_add(CONTROL_RESERVE) else {
+        return Space::Refuse;
+    };
+    if free >= required {
+        Space::Ready
+    } else if free.saturating_add(reclaimable) >= required {
+        Space::Reclaim
+    } else {
+        Space::Refuse
+    }
+}
+fn preflight(db: &mut Store, auth: &CommitAuthority, temp: u64, stats: &WalStats) -> Result<()> {
+    let free = db.free_space()?;
+    let reclaimable = if !stats.busy && stats.pending_frames == 0 {
+        stats.wal_bytes
+    } else {
+        0
+    };
+    match space_for(free, temp, reclaimable) {
+        Space::Ready => return Ok(()),
+        Space::Reclaim => {
+            let after = db.wal_checkpoint(auth, CheckpointMode::Truncate)?;
+            if !after.busy && space_for(db.free_space()?, temp, 0) == Space::Ready {
+                return Ok(());
+            }
+        }
+        Space::Refuse => {}
+    }
+    tracing::warn!(free, temp, reclaimable, "insufficient staging space");
+    Err(Fault::Pressure)
+}
+
 type Job = Box<dyn FnOnce(&mut Store, &mut Backend) + Send>;
 // Keep the writer single-threaded. Give a waiting bulk job a turn after
 // at most eight consecutive controls, preserving FIFO within each lane.
@@ -337,6 +379,13 @@ impl Writer {
         p: Priority,
         f: impl FnOnce(&mut Store, &CommitAuthority) -> core::Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.execute_inner(p, move |db, a| Ok(f(db, a)?)).await
+    }
+    async fn execute_inner<T: Send + 'static>(
+        &self,
+        p: Priority,
+        f: impl FnOnce(&mut Store, &CommitAuthority) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         self.check(p)?;
         let (tx, rx) = oneshot::channel();
         let writer = self.clone();
@@ -348,7 +397,7 @@ impl Writer {
                         return Err(Fault::Fenced);
                     }
                     match backend {
-                        Backend::Single => return Ok(f(db, &auth)?),
+                        Backend::Single => return f(db, &auth),
                         Backend::Pair { connected, .. } if !connected.load(SeqCst) => {
                             return Err(Fault::Fenced);
                         }
@@ -369,6 +418,13 @@ impl Writer {
                         _ => {}
                     }
                     // Stage privately. No transaction or SQLite lock crosses a quorum wait.
+                    // The private database and serialized image can coexist.
+                    let stats = db.wal_stats()?;
+                    let temp = stats
+                        .db_bytes
+                        .saturating_add(stats.pending_frames.saturating_mul(stats.page_size))
+                        .saturating_mul(2);
+                    preflight(db, &auth, temp, &stats)?;
                     let mut staged = db.staged_copy()?;
                     let value = f(&mut staged.db, &auth)?;
                     let image = staged.db.image()?;
@@ -453,8 +509,21 @@ impl Writer {
     }
     pub async fn maintain(&self, through: Option<Seq>) -> Result<WalStats> {
         if let Some(seq) = through {
-            self.execute(Priority::P0, move |db, a| db.archive(a, seq))
-                .await?;
+            self.execute_inner(Priority::P0, move |db, a| {
+                let plan = db.archive_plan(seq)?;
+                let payload = plan["hot_bytes_estimate"]
+                    .as_u64()
+                    .ok_or(core::Error::Schema)?;
+                let rows = plan["event_count"].as_u64().ok_or(core::Error::Schema)?;
+                // JSONL envelope overhead plus space for the deletion WAL.
+                let temp = payload
+                    .saturating_add(rows.saturating_mul(2048))
+                    .saturating_mul(2);
+                let stats = db.wal_stats()?;
+                preflight(db, a, temp, &stats)?;
+                Ok(db.archive(a, seq)?)
+            })
+            .await?;
         }
         let (tx, rx) = oneshot::channel();
         let w = self.clone();
@@ -480,13 +549,20 @@ impl Writer {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(30));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticks = 0;
+        let mut draining = false;
         loop {
             tokio::select! {_=stop.cancelled()=>return Ok(()),_=timer.tick()=>{}}
             ticks += 1;
-            if ticks == 121 {
+            if ticks == 121 || draining {
                 ticks = 1;
-                if let Err(e) = self.execute(Priority::P2, |db, a| db.prune_batch(a)).await {
-                    tracing::warn!(%e,"retention pruning failed; retrying next hour");
+                draining = false;
+                match self.execute(Priority::P2, |db, a| db.prune_batch(a)).await {
+                    Ok(report) if report["backlog"] == true => {
+                        draining = true;
+                        tracing::warn!(removed=%report["counts"],remaining_at_least=%report["remaining_at_least"],"retention backlog remains; retrying in 30 seconds");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(%e,"retention pruning failed; retrying next hour"),
                 }
             }
             let (tx, rx) = oneshot::channel();
@@ -504,6 +580,12 @@ impl Writer {
                 Err(Fault::Fenced) => return Err(Fault::Fenced),
                 Err(e) => tracing::warn!(%e,"retrying WAL maintenance next interval"),
                 Ok(stats) if stats.busy => tracing::debug!("WAL readers still active"),
+                Ok(stats) if stats.wal_bytes == 0 && self.pressure.load(SeqCst) > 0 => {
+                    // Re-sample after successful reclamation, never add WAL bytes to free space.
+                    if let Ok(free) = self.execute(Priority::P0, |db, _| db.free_space()).await {
+                        self.disk_sample(free);
+                    }
+                }
                 _ => {}
             }
         }
@@ -637,4 +719,14 @@ async fn control_overtakes_bulk_but_cannot_starve_it() {
             .await
             .is_none()
     );
+}
+
+#[test]
+fn disk_preflight_reserves_controls_and_requires_real_reclamation() {
+    let free = CONTROL_RESERVE + 1024;
+    assert_eq!(space_for(free, 1024, 0), Space::Ready);
+    assert_eq!(space_for(free, 4096, 0), Space::Refuse);
+    assert_eq!(space_for(free, 4096, 3072), Space::Reclaim);
+    assert_eq!(space_for(free + 3072, 4096, 0), Space::Ready);
+    assert_eq!(space_for(u64::MAX, u64::MAX, 0), Space::Refuse);
 }

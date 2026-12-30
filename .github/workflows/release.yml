@@ -72,6 +72,22 @@ jobs:
         shell: bash
         run: |
           triple=$(rustc -vV | sed -n 's/^host: //p')
+          case "$RUNNER_OS/$triple" in
+            Linux/x86_64-unknown-linux-gnu)
+              file target/release/ctxbus | grep -E 'ELF 64-bit .*x86-64.*ld-linux-x86-64' ;;
+            macOS/aarch64-apple-darwin)
+              file target/release/ctxbus | grep -F 'Mach-O 64-bit executable arm64' ;;
+            Windows/x86_64-pc-windows-msvc)
+              python - <<'PY'
+          import pathlib, struct
+          data = pathlib.Path("target/release/ctxbus.exe").read_bytes()
+          offset, = struct.unpack_from("<I", data, 60)
+          if data[:2] != b"MZ" or data[offset:offset+6] != b"PE\0\0\x64\x86":
+              raise SystemExit("Expected an AMD64 PE executable")
+          PY
+              ;;
+            *) echo "Unexpected release host: $RUNNER_OS/$triple" >&2; exit 1 ;;
+          esac
           name="ctxbus-$TAG-$triple"
           mkdir "$name" dist
           cp LICENSE README.md "$name/"
@@ -113,7 +129,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum *.tar.gz *.zip > SHA256SUMS
+          set -euo pipefail
+          archives=("ctxbus-$TAG-x86_64-unknown-linux-gnu.tar.gz"
+                    "ctxbus-$TAG-aarch64-apple-darwin.tar.gz"
+                    "ctxbus-$TAG-x86_64-pc-windows-msvc.zip")
+          for archive in "${archives[@]}"; do test -s "$archive"; done
+          sha256sum "${archives[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           if gh release view "$TAG" >/dev/null 2>&1; then
             if [[ "$RECOVERY" != true ]]; then
@@ -121,7 +142,14 @@ jobs:
               exit 1
             fi
             test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true || { echo "Recovery requires a draft" >&2; exit 1; }
-            gh release upload "$TAG" *.tar.gz *.zip SHA256SUMS --clobber
+            gh release upload "$TAG" "${archives[@]}" SHA256SUMS --clobber
           else
-            gh release create "$TAG" --draft --verify-tag --title "ctxbus $TAG" --generate-notes *.tar.gz *.zip SHA256SUMS
+            gh release create "$TAG" --draft --verify-tag --title "ctxbus $TAG" --generate-notes "${archives[@]}" SHA256SUMS
           fi
+          # Check the bytes GitHub serves, including after a recovery upload.
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release download "$TAG" --dir verified --pattern '*.tar.gz' --pattern '*.zip' --pattern SHA256SUMS
+          cmp SHA256SUMS verified/SHA256SUMS
+          (cd verified && test "$(find . -type f | wc -l)" -eq 4 && sha256sum --strict -c SHA256SUMS)
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          echo "Verified draft $TAG. Offline signing and operator review required before publication."

@@ -538,6 +538,11 @@ pub enum Release {
         commit: String,
         #[arg(long)]
         key_id: String,
+        /// Emit manifest v2 with inclusive schema bounds. Omit both for v1.
+        #[arg(long, requires = "max_schema_version")]
+        min_schema_version: Option<u32>,
+        #[arg(long, requires = "min_schema_version")]
+        max_schema_version: Option<u32>,
         #[arg(long)]
         dir: std::path::PathBuf,
         #[arg(long)]

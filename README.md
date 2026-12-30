@@ -176,7 +176,7 @@ v0.8.4 writes durable journals before database replacement (`restore.txn`), patc
 
 The hub isolates unauthenticated traffic from the nonce cache and reserves capacity for local operators. It supervises the HTTPS listener and retries transient accept failures. Managed clients can reload certificates rotated by another process. Revocation interrupts active remote dashboard connections.
 
-Direct compacts acknowledged journal entries and logs metadata by default. Use `--log-prompts` to include prompt text. Hourly pruning removes up to 512 eligible rows per table.
+Direct compacts acknowledged journal entries and logs metadata by default. Use `--log-prompts` to include prompt text. Hourly pruning adapts to backlog, removing up to 2,048 eligible rows per table per transaction and retrying every 30 seconds while backlog remains.
 
 `ctxbus update` continues to verify release signatures by default using the enrolled offline Ed25519 key.
 

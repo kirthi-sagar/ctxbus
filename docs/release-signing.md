@@ -30,15 +30,21 @@ cat RELEASE_MANIFEST.json
 ctxbus release sign --key release.key --manifest RELEASE_MANIFEST.json --out RELEASE_MANIFEST.sig
 ```
 
+Public releases still use manifest v1 by default. For a controlled rollout to v2-aware updaters only, append both `--min-schema-version 6 --max-schema-version 7` (example inclusive bounds) to the manifest command. Use only a tested range. The existing signature covers both fields. Both update modes check every local workspace under the configured home before installation. Older clients and bootstrap installers require v1.
+
 The builder hashes the archives. The signer validates the manifest and key ID without rereading the archives. Neither command overwrites existing output.
 
-3. Transfer only the manifest and signature back to the connected host. Confirm that the draft archives still match the signed inventory, then attach both files. Verify the uploaded files before making the draft public. Recovery uploads also require a draft.
+3. Transfer only the manifest and signature back to the connected host. Confirm that the draft archives still match the signed inventory, then attach both files. Use a fresh check directory and run the following under `set -e`. Publish only if the draft contains exactly the three reviewed archives, SHA256SUMS and the two matching signed manifest files, and every comparison passes. Recovery uploads also require a draft.
 
 ```sh
 gh release upload v0.9.1 RELEASE_MANIFEST.json RELEASE_MANIFEST.sig
 gh release download v0.9.1 --pattern 'RELEASE_MANIFEST.*' --dir check
 cmp RELEASE_MANIFEST.json check/RELEASE_MANIFEST.json
 cmp RELEASE_MANIFEST.sig check/RELEASE_MANIFEST.sig
+test "$(gh release view v0.9.1 --json isDraft --jq .isDraft)" = true
+gh release download v0.9.1 --pattern '*.zip' --pattern '*.tar.gz' --pattern SHA256SUMS --dir check
+cmp SHA256SUMS check/SHA256SUMS
+(cd check && sha256sum --strict -c SHA256SUMS)
 gh release edit v0.9.1 --draft=false
 ```
 

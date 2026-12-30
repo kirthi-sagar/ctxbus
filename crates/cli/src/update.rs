@@ -85,6 +85,44 @@ fn version(s: &str) -> Option<[u64; 3]> {
     numbers.next().is_none().then_some(parts)
 }
 
+fn check_workspaces(base: &Path, (min, max): (u32, u32)) -> Result<()> {
+    uninstall::check(base)?;
+    if !base.try_exists()? {
+        return Ok(());
+    }
+    let mut incompatible = Vec::new();
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        let dir = entry.path();
+        if WorkspaceId::new(&entry.file_name().to_string_lossy()).is_err() {
+            continue;
+        }
+        uninstall::check(&dir)?;
+        if !dir.is_dir() {
+            continue;
+        }
+        let path = dir.join("bus.db");
+        uninstall::check(&path)?;
+        if !path.try_exists()? {
+            continue;
+        }
+        let version = Store::file_version(&path)
+            .map_err(|e| format!("cannot verify {}: {e}", path.display()))?;
+        if !(i64::from(min)..=i64::from(max)).contains(&version) {
+            incompatible.push(format!("{} (schema {version})", dir.display()));
+        }
+    }
+    if !incompatible.is_empty() {
+        incompatible.sort();
+        return Err(format!(
+            "release requires workspace schema {min}..={max}. Incompatible workspaces: {}",
+            incompatible.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
 // Manifest v1 has no schema field. Use known release boundaries for explicit
 // rollbacks and refuse to guess compatibility with databases newer than us.
 fn schema_guard(path: &Path, to: Option<&str>, check: bool) -> Result<Option<&'static str>> {
@@ -408,15 +446,6 @@ pub async fn run(
 ) -> Result<()> {
     let target = platform(std::env::consts::OS, std::env::consts::ARCH)?;
     let dest = std::env::current_exe()?.canonicalize()?;
-    let _guard = if check {
-        None
-    } else {
-        Some(install_lock(&dest)?)
-    };
-    #[cfg(windows)]
-    if !check {
-        sweep(&dest)?;
-    }
     let id;
     let pinned;
     let keys = if let Some(pin) = pin {
@@ -427,10 +456,7 @@ pub async fn run(
         releases::TRUSTED_RELEASE_KEYS
     };
     let signed = (require_signed || !keys.is_empty()).then_some(keys);
-    if let Some(warning) = schema_guard(&h.path(), to, check)? {
-        eprintln!("{warning}");
-    }
-    let result = apply(&dest, target, check, to, signed, releases::download).await?;
+    let result = apply(&dest, &h.dir, target, check, to, signed, releases::download).await?;
     report(h, check, result);
     Ok(())
 }
@@ -443,6 +469,7 @@ struct Outcome {
 
 async fn apply(
     dest: &Path,
+    workspace: &Path,
     target: &str,
     check: bool,
     to: Option<&str>,
@@ -450,7 +477,7 @@ async fn apply(
     mut download: impl AsyncFnMut(&str, usize) -> Result<Vec<u8>>,
 ) -> Result<Outcome> {
     let base = to.map_or_else(|| "latest/download".to_owned(), |v| format!("download/{v}"));
-    let (release, verified) = if let Some(keys) = signed {
+    let (release, verified, range) = if let Some(keys) = signed {
         let manifest = download(&format!("{base}/RELEASE_MANIFEST.json"), 1 << 20).await?;
         let (version, index) = releases::manifest_index(&manifest)?;
         if to.is_some_and(|want| want != version) {
@@ -466,7 +493,7 @@ async fn apply(
             ARCHIVE_LIMIT,
         )
         .await?;
-        releases::verify_signed_manifest(
+        let range = releases::verify_manifest_range(
             &manifest,
             &sig,
             &version,
@@ -474,14 +501,25 @@ async fn apply(
             &bytes,
             keys,
         )?;
-        (release, Some(bytes))
+        (release, Some(bytes), range)
     } else {
         eprintln!(
             "Note: unsigned SHA256SUMS release verification (no release signing public key enrolled yet)."
         );
         let sums = download(&format!("{base}/SHA256SUMS"), 64 << 10).await?;
-        (select(std::str::from_utf8(&sums)?, target, to)?, None)
+        (select(std::str::from_utf8(&sums)?, target, to)?, None, None)
     };
+    if let Some(bounds) = range {
+        check_workspaces(
+            workspace.parent().ok_or("missing workspace parent")?,
+            bounds,
+        )?;
+        if !check && to.is_some_and(|tag| version(tag) < version(CURRENT)) {
+            eprintln!("Warning: a binary rollback does not roll back workspace data.");
+        }
+    } else if let Some(warning) = schema_guard(&workspace.join("bus.db"), to, check)? {
+        eprintln!("{warning}");
+    }
     let change = available(CURRENT, &release.tag, to.is_some())?;
     let updated = change && !check;
     if updated {
@@ -494,6 +532,9 @@ async fn apply(
             )
             .await?
         };
+        let _guard = install_lock(dest)?;
+        #[cfg(windows)]
+        sweep(dest)?;
         install(dest, &release, &bytes)?;
     }
     Ok(Outcome {
@@ -683,6 +724,7 @@ mod tests {
         for check in [true, false] {
             let result = apply(
                 &dest,
+                &d.path().join("local"),
                 LINUX,
                 check,
                 None,
@@ -707,6 +749,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_schema_range_checks_all_workspaces_before_install_or_check() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap().join("workspaces");
+        let local = base.join("local");
+        let dest = d.path().join("ctxbus");
+        let (seed, pin) = releases::generate_release_key().unwrap();
+        let id = releases::key_id(&releases::public_key(&pin).unwrap());
+        let keys = [(id.as_str(), pin.as_str())];
+        let name = format!("ctxbus-v99.0.0-{LINUX}.tar.gz");
+        let build = |range| {
+            releases::manifest_with_schema(
+                "v99.0.0",
+                &"a".repeat(40),
+                &id,
+                vec![json!({"name":name,"size_bytes":3,"sha256":canonical::digest("abc")})],
+                range,
+            )
+        };
+        let default = build(None).unwrap();
+        let sig = releases::sign_manifest(&seed, &default).unwrap();
+        assert_eq!(
+            releases::verify_manifest_range(
+                &default,
+                sig.as_bytes(),
+                "v99.0.0",
+                &name,
+                b"abc",
+                &keys
+            )
+            .unwrap(),
+            None
+        );
+        assert!(build(Some((8, 7))).is_err());
+        let manifest = build(Some((6, 7))).unwrap();
+        let sig = releases::sign_manifest(&seed, &manifest).unwrap();
+        let mut tampered: Value = serde_json::from_slice(&manifest).unwrap();
+        tampered["max_schema_version"] = json!(8);
+        assert!(
+            releases::verify_signed_manifest(
+                tampered.to_string().as_bytes(),
+                sig.as_bytes(),
+                "v99.0.0",
+                &name,
+                b"abc",
+                &keys
+            )
+            .is_err()
+        );
+        let fetch = async |path: &str, _: usize| -> Result<Vec<u8>> {
+            Ok(if path.ends_with(".json") {
+                manifest.clone()
+            } else if path.ends_with(".sig") {
+                sig.as_bytes().to_vec()
+            } else {
+                b"abc".to_vec()
+            })
+        };
+        assert!(
+            apply(&dest, &local, LINUX, true, None, Some(&keys), fetch)
+                .await
+                .unwrap()
+                .change
+        );
+        assert!(!base.exists());
+        for (ws, version) in [("local", 7), ("older", 5), ("newer", 8)] {
+            let dir = base.join(ws);
+            fs::create_dir_all(&dir).unwrap();
+            rusqlite::Connection::open(dir.join("bus.db"))
+                .unwrap()
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+        }
+        check_workspaces(&base, (5, 8)).unwrap();
+        for check in [true, false] {
+            let error = apply(&dest, &local, LINUX, check, None, Some(&keys), fetch)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("older") && error.contains("newer"),
+                "{error}"
+            );
+            assert!(!dest.exists() && !d.path().join(".ctxbus-install.lock").exists());
+        }
+    }
+
+    #[tokio::test]
     async fn required_manifest_missing_never_falls_back() {
         let d = tempfile::tempdir().unwrap();
         let dest = d.path().join("ctxbus");
@@ -720,10 +850,18 @@ mod tests {
             }
         ));
         assert!(
-            apply(&dest, LINUX, false, None, Some(&[]), async |path, _| {
-                assert_eq!(path, "latest/download/RELEASE_MANIFEST.json");
-                Err("missing manifest".into())
-            })
+            apply(
+                &dest,
+                &d.path().join("local"),
+                LINUX,
+                false,
+                None,
+                Some(&[]),
+                async |path, _| {
+                    assert_eq!(path, "latest/download/RELEASE_MANIFEST.json");
+                    Err("missing manifest".into())
+                }
+            )
             .await
             .is_err()
         );
@@ -739,10 +877,18 @@ mod tests {
             ("v99.0.0", true, true),
             ("v0.0.1", false, false),
         ] {
-            let result = apply(&dest, LINUX, check, None, None, async |path, _| {
-                assert_eq!(path, "latest/download/SHA256SUMS");
-                Ok(manifest(v, b"").into_bytes())
-            })
+            let result = apply(
+                &dest,
+                &d.path().join("local"),
+                LINUX,
+                check,
+                None,
+                None,
+                async |path, _| {
+                    assert_eq!(path, "latest/download/SHA256SUMS");
+                    Ok(manifest(v, b"").into_bytes())
+                },
+            )
             .await
             .unwrap();
             assert_eq!(result.change, expected);
@@ -755,25 +901,34 @@ mod tests {
     #[tokio::test]
     async fn mismatch_preserves_binary_and_leaves_no_stage() {
         let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("ctxbus");
+        let dest = d.path().canonicalize().unwrap().join("ctxbus");
         fs::write(&dest, b"old").unwrap();
-        let err = apply(&dest, LINUX, false, None, None, async |path, _| {
-            if path.ends_with("SHA256SUMS") {
-                Ok(manifest("v99.1.0", b"good").into_bytes())
-            } else {
-                assert_eq!(
-                    path,
-                    format!("download/v99.1.0/ctxbus-v99.1.0-{LINUX}.tar.gz")
-                );
-                Ok(b"bad".to_vec())
-            }
-        })
+        let err = apply(
+            &dest,
+            &d.path().join("local"),
+            LINUX,
+            false,
+            None,
+            None,
+            async |path, _| {
+                if path.ends_with("SHA256SUMS") {
+                    Ok(manifest("v99.1.0", b"good").into_bytes())
+                } else {
+                    assert_eq!(
+                        path,
+                        format!("download/v99.1.0/ctxbus-v99.1.0-{LINUX}.tar.gz")
+                    );
+                    Ok(b"bad".to_vec())
+                }
+            },
+        )
         .await
         .err()
         .unwrap();
         assert!(err.to_string().contains("SHA-256 mismatch"));
         assert_eq!(fs::read(dest).unwrap(), b"old");
-        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+        assert!(d.path().join(".ctxbus-install.lock").is_file());
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
     }
 
     #[tokio::test]
@@ -817,7 +972,7 @@ mod tests {
         );
         let bytes = fs::read(d.path().join(&archive)).unwrap();
         fs::remove_dir_all(&src).unwrap();
-        let dest = d.path().join(bin);
+        let dest = d.path().canonicalize().unwrap().join(bin);
         fs::write(&dest, b"old").unwrap();
         #[cfg(unix)]
         {
@@ -826,6 +981,7 @@ mod tests {
         }
         let result = apply(
             &dest,
+            &d.path().join("local"),
             target,
             false,
             Some("v0.0.1"),
@@ -843,7 +999,8 @@ mod tests {
         .unwrap();
         assert!(result.updated);
         assert_eq!(fs::read(&dest).unwrap(), executable);
-        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
+        assert!(d.path().join(".ctxbus-install.lock").is_file());
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 3);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

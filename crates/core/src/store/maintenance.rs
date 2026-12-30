@@ -896,6 +896,8 @@ impl Store {
             let anchor = counter(tx, "archive_anchor_seq")? as i64;
             let day = 86_400_000;
             let mut counts = object!({});
+            let mut remaining = object!({});
+            let mut backlog = false;
             for (table, cutoff, predicate) in [
                 ("delivery_receipts",a.now_ms.saturating_sub(7*day),"created_at_ms < ?1"),
                 ("delivery_journal",a.now_ms.saturating_sub(30*day),
@@ -924,25 +926,39 @@ impl Store {
                     SELECT id FROM keep)")
             ] {
                 let action = if dry_run { "SELECT count(*) FROM" } else { "DELETE FROM" };
-                let sql = if bounded {
-                    // Delete only leaves of the inbox relation graph in a batch.
-                    // Keep the row until its failure metadata has also been retired.
+                let count = if bounded {
+                    // Only delete leaves. Keep the row until failure metadata is retired.
                     let guard = if table=="inbox_messages" {
                         "AND NOT EXISTS (SELECT 1 FROM inbox_messages child WHERE child.related_message_id=inbox_messages.message_id)
                          AND NOT EXISTS (SELECT 1 FROM cluster_meta WHERE meta_key='execution_failure:'||inbox_messages.message_id)"
                     } else { "" };
-                    format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE ({predicate}) {guard} LIMIT 512)")
+                    // Probe up to two maximum batches. Reuse these exact candidates
+                    // so the complex eligibility scan only runs once per table.
+                    let sql=format!("SELECT rowid FROM {table} WHERE ({predicate}) {guard} LIMIT 4096");
+                    let mut ids=tx.prepare(&sql)?.query_map([cutoff],|row|row.get::<_,i64>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let limit = match ids.len() {
+                        0..=1024 => 512,
+                        1025..=2048 => 1024,
+                        _ => 2048,
+                    };
+                    let left=ids.len().saturating_sub(limit);
+                    remaining[table]=object!(left);
+                    backlog |= left>0;
+                    ids.truncate(limit);
+                    tx.execute(&format!("DELETE FROM {table} WHERE rowid IN (SELECT value FROM json_each(?1))"),[json(&ids)?])?
                 } else {
-                    format!("{action} {table} WHERE {predicate}")
+                    let sql=format!("{action} {table} WHERE {predicate}");
+                    if dry_run {tx.query_row(&sql,[cutoff],|r|r.get(0))?} else {tx.execute(&sql,[cutoff])?}
                 };
-                let count = if dry_run {
-                    tx.query_row(&sql, [cutoff], |r| r.get(0))?
-                } else {
-                    tx.execute(&sql, [cutoff])?
-                };
-                counts[table] = object!(count);
+                counts[table]=object!(count);
             }
-            Ok(object!({"dry_run":dry_run,"archive_anchor_seq":anchor,"counts":counts}))
+            let mut report=object!({"dry_run":dry_run,"archive_anchor_seq":anchor,"counts":counts});
+            if bounded {
+                report["backlog"]=object!(backlog);
+                report["remaining_at_least"]=remaining;
+            }
+            Ok(report)
         })
     }
 }
