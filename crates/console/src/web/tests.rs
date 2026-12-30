@@ -157,6 +157,7 @@ async fn hashed_air_gap() {
             .split_once(&format!("</{tag}>"))
             .unwrap()
             .0;
+        assert_eq!(inner, if tag == "style" { CSS } else { JS });
         assert!(policy.contains(&csp_hash(inner.as_bytes())));
     }
     for required in [
@@ -167,23 +168,49 @@ async fn hashed_air_gap() {
         "r.member_count",
         "option.value=r.id",
         "option.title=r.id",
-        "roomName(p.room_label,p.room)",
-        "cell(p.device_name,p.device_id)",
-        "cell(p.terminal_app)",
+        "roomName(",
+        "p.device_id",
+        "p.terminal_app",
+        "/api/v1/",
+        "Last-Event-ID",
+        "X-Ctxbus-CSRF",
+        "conflict_changed",
+        "room_held",
+        "flow_denied",
+        "access_denied",
     ] {
-        assert!(html.contains(required));
+        assert!(html.contains(required), "missing {required}");
     }
+    let source = html
+        .replace("http://www.w3.org/2000/svg", "")
+        .to_lowercase();
     for forbidden in [
         "https:",
         "http:",
-        "ws:",
-        "wss:",
-        "WebSocket",
-        "innerHTML",
+        "ws://",
+        "wss://",
+        "websocket",
+        "innerhtml",
+        "outerhtml",
+        "document.write",
+        "eval(",
         "<script src",
         "@import",
+        "demo.js",
+        "demo controls",
+        "demo-incarnation-a",
+        "palette lab",
+        "orchid",
+        "sketch",
+        "01900000-0000-7000-8000-",
     ] {
-        assert!(!html.contains(forbidden))
+        assert!(!source.contains(forbidden), "found {forbidden}");
+    }
+    for attr in HTML.split_whitespace() {
+        assert!(
+            !(attr.to_lowercase().starts_with("on") && attr.contains('=')),
+            "{attr}"
+        );
     }
     assert!(policy.contains("default-src 'none'") && !policy.contains("unsafe-"));
 }
@@ -576,7 +603,7 @@ async fn dashboard_workspace_and_room_tasks_are_separate() {
         assert!(list(r, "tasks").iter().all(|t| t["room"] == r["id"]));
         assert!(r.get("changelog").is_none());
     }
-    assert!(JS.contains("rows(\"changes\",s.changelog") && JS.contains("r.task_summary"));
+    assert!(JS.contains("state.changelog") && JS.contains("room.task_summary"));
 }
 
 async fn get_json(s: &Session, path: &str) -> Value {

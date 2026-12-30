@@ -873,3 +873,23 @@ pub fn explain(v: &Value) {
         println!("  {key}: {}", v[key]);
     }
 }
+
+pub fn assistants(v: &Value) {
+    for p in rows(v) {
+        println!(
+            "{} ({}) · {} [{}] · {} · {} · {} · seq {}",
+            text(p.get("label").filter(|s| s.is_string()).unwrap_or(&p["id"])),
+            text(&p["id"]),
+            text(&p["room_label"]),
+            text(&p["room"]),
+            text(&p["mode"]),
+            text(&p["state"]),
+            if p["healthy"] == true {
+                "healthy"
+            } else {
+                "unhealthy"
+            },
+            text(&p["seq"])
+        );
+    }
+}

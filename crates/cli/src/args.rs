@@ -251,6 +251,8 @@ pub enum Command {
     },
     /// Queue a signed handoff, or publish ephemeral telemetry with --auto-lww.
     Send(Send),
+    /// Summarize assistant health and delivery metadata (local operator only).
+    Assistants,
     /// Inspect the enrolled topic directory. Other topic directories require local operator access.
     Peers {
         #[arg(long)]

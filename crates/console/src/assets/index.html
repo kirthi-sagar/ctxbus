@@ -1,11 +1,17 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ctxbus · Operator</title><style>/*STYLE*/</style></head>
-<body><header><b><i>⌘</i> ctxbus · Operator</b><span id="connection">Connecting</span><button id="global" class="danger">HOLD ALL</button></header>
-<main><div class="bar"><h1>Workspace</h1><label><input id="waiting" type="checkbox"> Waiting on input</label></div>
-<div id="health"></div><aside id="alerts"></aside><output id="error" role="alert"></output>
-<section><h2>Peer fleet</h2><div id="totals"></div><div id="lanes"></div></section>
-<section><h2>Workspace changelog</h2><div id="changes"></div></section>
-<div class="bar" id="selection"><h1>Selected room</h1><select aria-label="Room" id="room"></select><button id="hold">Hold room</button></div>
-<section><h2>Room tasks</h2><div id="tasks"></div></section>
-<div class="columns"><section><h2>Notebook</h2><div id="facts"></div></section><section><h2>Conflicts</h2><div id="conflicts"></div></section></div>
-<section><h2>Room feed</h2><div id="feed"></div></section></main>
-<script>/*SCRIPT*/</script></body></html>
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ctxbus</title>
+<style>/*STYLE*/</style>
+</head><body>
+<a class="skip" href="#main">Skip to content</a>
+<div id="app">
+<aside><div class="brand"></div><nav aria-label="Workspace"></nav><div id="tools"></div></aside>
+<header></header>
+<main id="main" tabindex="-1"></main>
+</div>
+<dialog aria-labelledby="dialogTitle"></dialog>
+<div id="announce" role="status"></div>
+<script>/*SCRIPT*/</script>
+</body></html>

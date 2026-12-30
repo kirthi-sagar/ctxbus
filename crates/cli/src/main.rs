@@ -108,7 +108,8 @@ async fn run(mut o: Options) -> Result<()> {
     let administrative = matches!(&o.command,Command::Work{action,..} if matches!(action.as_str(),"reconcile"|"abandon"))
         || matches!(
             o.command,
-            Command::Recovery(_)
+            Command::Assistants
+                | Command::Recovery(_)
                 | Command::Archive { .. }
                 | Command::Patch(_)
                 | Command::Approvals(_)
@@ -142,7 +143,7 @@ async fn run(mut o: Options) -> Result<()> {
             )
         {
             return Err(
-                "--operator applies to recovery, archive, patch, approvals, checkpoint export, prune, backup, restore, explain, activity, group add, outcome share, card --invite, start, watch, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
+                "--operator applies to recovery, archive, patch, approvals, checkpoint export, prune, backup, restore, explain, activity, group add, outcome share, card --invite, start, watch, assistants, peers, status, hold, token, peer revoke, console, session, work reconcile, work abandon or promote".into(),
             );
         }
         o.as_peer = Some("T0".into());
@@ -504,6 +505,21 @@ async fn run(mut o: Options) -> Result<()> {
                 );
             }
             Ok(())
+        }
+        Command::Assistants => {
+            h.check_restore()?;
+            let db = Store::open_readonly(
+                &h.path(),
+                StoreConfig {
+                    workspace: h.ws.clone(),
+                    now_ms: now(),
+                },
+            )?;
+            db.registered_peer(&root(), &h.key(root(), false)?.public())?;
+            h.emit(
+                output::assistants,
+                db.operator_overview(&auth(&db)?)?["peers"].take(),
+            )
         }
         Command::Peers {
             room,
