@@ -268,13 +268,7 @@ impl Store {
         request: RoomRequest,
         verify: impl FnOnce(&str, &[u8], &str) -> bool,
     ) -> Result<Value> {
-        let p = principal(&self.db, &a.peer_id)?;
-        if self.epoch()? != a.coordinator_epoch {
-            return Err(Error::StaleEpoch);
-        }
-        if p.mode != DeliveryMode::Auto || !policy(&self.db, &p, &p.room)?.capabilities.read {
-            return Err(Error::Denied);
-        }
+        let p = self.authorize_read(a, &request)?;
         let id = &p.peer_id;
         use RoomRequest::*;
         let (scope, request) = match request {
@@ -282,9 +276,6 @@ impl Store {
             other => (None, other),
         };
         let room = scope.as_ref().unwrap_or(&p.room);
-        if !policy(&self.db, &p, room)?.capabilities.read {
-            return Err(Error::Denied);
-        }
         let (request, receipt) = match request {
             Once {
                 request_id,
@@ -585,5 +576,63 @@ impl Store {
 impl std::fmt::Debug for RoomRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RoomRequest([redacted])")
+    }
+}
+
+/// SQLite counters are comparable only on the same connection. Never serialize
+/// this proof or transfer a charged content read to another execution session.
+#[derive(PartialEq, Eq)]
+pub struct FragmentRevision {
+    connection: Uuid,
+    session: Uuid,
+    external: i64,
+    local: u64,
+}
+
+impl Store {
+    fn authorize_read(&self, a: &CommitAuthority, request: &RoomRequest) -> Result<Principal> {
+        let p = principal(&self.db, &a.peer_id)?;
+        if self.epoch()? != a.coordinator_epoch {
+            return Err(Error::StaleEpoch);
+        }
+        if p.mode != DeliveryMode::Auto || !policy(&self.db, &p, &p.room)?.capabilities.read {
+            return Err(Error::Denied);
+        }
+        if let RoomRequest::InChannel {
+            channel: Some(room),
+            ..
+        } = request
+            && !policy(&self.db, &p, room)?.capabilities.read
+        {
+            return Err(Error::Denied);
+        }
+        Ok(p)
+    }
+
+    pub fn external_data_version(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    /// Reauthorize in one fenced snapshot. Together these counters invalidate
+    /// on writes by this writer and by independent SQLite connections.
+    pub fn fragment_revision(
+        &self,
+        a: &CommitAuthority,
+        request: &RoomRequest,
+        initial: i64,
+    ) -> Result<Option<FragmentRevision>> {
+        let tx = self.db.unchecked_transaction()?;
+        self.authorize_read(a, request)?;
+        let external = self.external_data_version()?;
+        let revision = FragmentRevision {
+            connection: self.connection_id,
+            session: self.session.0,
+            external,
+            local: self.db.total_changes(),
+        };
+        self.finish_read(tx)?;
+        Ok((initial == external).then_some(revision))
     }
 }

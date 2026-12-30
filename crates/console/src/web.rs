@@ -323,7 +323,7 @@ async fn api(
             let mut v = s.board.view(0).await.map_err(action_error)?;
             let mut out = match resource {
                 Overview => {
-                    v["alerts"] = json!(Alerts::default().update(&v, 10));
+                    v["alerts"] = json!(Alerts::current(&v));
                     v.take()
                 }
                 Rooms => json!({"rooms":v["rooms"]}),
@@ -374,8 +374,18 @@ async fn api(
                         q.limit.unwrap_or(128),
                     )?,
                     Activity => {
-                        let items = db.activity_page(a, q.activity())?;
-                        json!({"next_before_id":items[0]["next_before_id"],"items":items})
+                        let mut items = db.activity_page(a, q.activity())?;
+                        // Core reverses for the chronological CLI. V1 presents keyset
+                        // order so the oldest (last) entry carries the exclusive cursor.
+                        items
+                            .as_array_mut()
+                            .ok_or(ctxbus_core::Error::Schema)?
+                            .reverse();
+                        let next = items
+                            .as_array()
+                            .and_then(|a| a.last())
+                            .and_then(|v| v.get("next_before_id"));
+                        json!({"next_before_id":next,"items":items})
                     }
                     _ => unreachable!(),
                 };

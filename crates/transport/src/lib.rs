@@ -386,6 +386,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fragment_cache_rechecks_session_epoch_digest_and_acl() {
+        let (dir, mut db, root) = fixture();
+        let mut reg = fixtures::peer("reader", "A:a", AccessTier::Member);
+        let id = Identity::generate(reg.id.clone()).unwrap();
+        reg.public_key = id.public();
+        db.register_peer(&root, &reg).unwrap();
+        let session = db.issue_execution(&root, &reg.id).unwrap();
+        fixtures::submit(&mut db, &root, &message()).unwrap();
+        let mut hub = Hub::new(
+            db,
+            Authority::initialize(&dir.path().join("ca")).unwrap(),
+            root.peer_id,
+        );
+        Arc::get_mut(&mut hub).unwrap().page_padding = Some("x".repeat(MAX));
+        let request = || {
+            Box::new(store::RoomRequest::Search {
+                after: 0,
+                limit: 10,
+            })
+        };
+        let call = |op| hub.clone().dispatch(Remote::Local, frame(&id, op));
+        let Reply::Portion {
+            digest,
+            next_offset: Some(offset),
+            ..
+        } = call(Op::Room {
+            epoch: 1,
+            request: request(),
+        })
+        .await
+        else {
+            panic!("missing first frame")
+        };
+        let more = |epoch, digest| Op::RoomMore {
+            request: request(),
+            epoch,
+            offset,
+            digest,
+        };
+        let hits = || hub.cache_hits.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            call(more(1, digest.clone())).await,
+            Reply::Portion { .. }
+        ));
+        assert_eq!(hits(), 1);
+        assert!(matches!(
+            call(more(2, digest.clone())).await,
+            Reply::StaleEpoch
+        ));
+        assert!(matches!(
+            call(more(1, "wrong".into())).await,
+            Reply::Conflict
+        ));
+        let sql = fixtures::raw(&dir);
+        sql.execute_batch(
+            "UPDATE room_acl SET policy_version=policy_version+1 WHERE peer_id='reader'",
+        )
+        .unwrap();
+        assert!(matches!(call(more(1, digest)).await, Reply::Conflict));
+        let Reply::Portion { digest, .. } = call(Op::Room {
+            epoch: 1,
+            request: request(),
+        })
+        .await
+        else {
+            panic!("missing new frame")
+        };
+        let bound = Op::Execution {
+            session: session.clone(),
+            request: Box::new(more(1, digest.clone())),
+        };
+        assert!(matches!(call(bound).await, Reply::Portion { .. }));
+        assert!(
+            sql.prepare("SELECT 1 FROM session_taint WHERE peer_id='reader' AND session_id=?1")
+                .unwrap()
+                .exists([session])
+                .unwrap()
+        );
+        sql.execute_batch("UPDATE room_acl SET revoked_at_ms=1000 WHERE peer_id='reader'")
+            .unwrap();
+        assert!(matches!(call(more(1, digest)).await, Reply::Denied));
+        assert_eq!(hits(), 1);
+    }
+
+    #[tokio::test]
     async fn fragmented_events_have_stable_receipt_and_digest() {
         use store::RoomRequest as R;
         let (dir, mut db, root) = fixture();

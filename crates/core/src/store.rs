@@ -15,7 +15,7 @@ pub use execution::ActivityFilter;
 mod work;
 pub use work::WorkAction;
 mod room;
-pub use room::RoomRequest;
+pub use room::{FragmentRevision, RoomRequest};
 mod blackboard;
 mod events;
 mod maintenance;
@@ -55,6 +55,7 @@ pub struct Store {
     verified_archive: std::cell::RefCell<Option<(CoordinatorEpoch, ArchiveAnchor)>>,
     snapshots: BTreeMap<(RoomId, AccessTier, Seq), Arc<RoomSnapshot>>,
     data_version: i64,
+    connection_id: Uuid,
     fence: Option<Arc<std::sync::RwLock<CoordinatorEpoch>>>,
 }
 /// Minted by the trusted local coordinator after peer authentication.

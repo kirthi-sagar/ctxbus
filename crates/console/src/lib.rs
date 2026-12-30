@@ -54,7 +54,7 @@ impl Alerts {
     pub fn record(&mut self, notice: String) {
         *self.pending.entry(notice).or_default() += 1
     }
-    pub fn update(&mut self, v: &Value, seconds: u64) -> &[String] {
+    pub fn current(v: &Value) -> BTreeSet<String> {
         let mut current = BTreeSet::new();
         for p in list(v, "peers") {
             if matches!(
@@ -67,6 +67,10 @@ impl Alerts {
         if v["conflicts"].as_u64().unwrap_or(0) > 0 {
             current.insert(format!("{} unresolved conflicts", v["conflicts"]));
         }
+        current
+    }
+    pub fn update(&mut self, v: &Value, seconds: u64) -> &[String] {
+        let current = Self::current(v);
         for notice in current.difference(&self.previous) {
             *self.pending.entry(notice.clone()).or_default() += 1;
         }

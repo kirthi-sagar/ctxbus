@@ -298,6 +298,10 @@ fn event_line(e: &ctxbus_core::store::ContextEvent) -> String {
     )
 }
 
+// Independent of the final model-token budget: even a tiny turn may scan
+// many snapshot pages. Bound retained rows and cumulative encoded fact bytes.
+const MAX_FACTS: usize = 8192;
+const MAX_FACT_BYTES: usize = 8 * 1024 * 1024;
 type Projection = (RoomSnapshot, u64, Vec<store::ContextEvent>, bool);
 
 async fn projection(
@@ -308,10 +312,16 @@ async fn projection(
 ) -> Result<Projection> {
     use store::RoomRequest as R;
     let mut after_key: Option<String> = None;
-    let mut facts = Vec::new();
+    let mut snap = RoomSnapshot {
+        room_id: room.clone(),
+        seq: 0,
+        facts: Default::default(),
+    };
+    let facts = &mut snap.facts;
+    let mut remaining = MAX_FACT_BYTES;
     let mut scope = None;
     loop {
-        let page = request(R::SnapshotPage {
+        let mut page = request(R::SnapshotPage {
             conflicts: false,
             after_key: after_key.clone(),
         })
@@ -326,9 +336,23 @@ async fn projection(
         if page["oversized"].as_array().is_some_and(|v| !v.is_empty()) {
             return Err(Failure::Budget);
         }
-        facts.extend(serde_json::from_value::<Vec<conflict::BlackboardEntry>>(
-            page["facts"].clone(),
-        )?);
+        let entries = page["facts"].as_array_mut().ok_or(Error::Missing)?;
+        if entries.len() > MAX_FACTS - facts.len() {
+            return Err(Failure::Budget);
+        }
+        for entry in entries {
+            remaining = remaining
+                .checked_sub(serde_json::to_vec(&entry)?.len())
+                .ok_or(Failure::Budget)?;
+            let fact: conflict::BlackboardEntry = serde_json::from_value(entry.take())?;
+            if fact.room_id != room
+                || facts
+                    .insert(fact.fact_key.clone(), Arc::new(fact))
+                    .is_some()
+            {
+                return Err(Error::StaleVersion.into());
+            }
+        }
         let next: Option<String> = serde_json::from_value(page["next_after_key"].clone())?;
         if next
             .as_ref()
@@ -342,14 +366,7 @@ async fn projection(
         }
     }
     let (seq, revision) = scope.ok_or(Error::Missing)?;
-    let snap = RoomSnapshot {
-        room_id: room,
-        seq,
-        facts: facts
-            .into_iter()
-            .map(|f| (f.fact_key.clone(), Arc::new(f)))
-            .collect(),
-    };
+    snap.seq = seq;
     let mut events = vec![];
     let mut gap = false;
     if let Some(mut cursor) = prior.filter(|_| prior_revision == Some(revision)) {
@@ -388,6 +405,28 @@ async fn projection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn projection_bounds_rows_and_cumulative_bytes() {
+        for size in [0, 200_000] {
+            let room = RoomId::parse("A:a").unwrap();
+            let mut n = 0;
+            let result=projection(room.clone(),None,None,async |_|{
+                let mut facts=vec![];
+                for _ in 0..if size==0{512}else{1}{
+                    n+=1;
+                    assert!(n<=MAX_FACTS+512);
+                    facts.push(json!({"room_id":room,"fact_key":format!("key{n:05}"),"value_json":"x".repeat(size),"conflict_set":[],
+                        "version":1,"visibility_tier":2,"taint_level":"internal_agent","owner_tier":2,"auto_lww":false,"pinned":false,
+                        "updated_by_peer":"T1","updated_by_seq":1,"status":"active","causal_clock":{}}));
+                }
+                Ok(json!({"seq":1,"policy_version":1,"facts":facts,"next_after_key":format!("key{n:05}")}))
+            }).await;
+            assert!(matches!(result, Err(Failure::Budget)), "{:?}", result.err());
+            if size > 0 {
+                assert!(n < 50)
+            }
+        }
+    }
     #[tokio::test]
     async fn wire_pages_reject_changed_acl() {
         let result = projection(

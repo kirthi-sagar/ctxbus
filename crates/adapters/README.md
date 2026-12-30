@@ -130,3 +130,10 @@ needs permission to bind a local socket and loopback UDP/TCP. The shared WAL
 fixture exercises standalone operation. It does not extend the embedded
 [M3 replication group](../coordinator/README.md) to independent hosts or
 change its sparse-image storage costs.
+
+### Search and read tracking
+
+With v0.9.4-compatible hubs, `ctxbus_poll` applies `query` and `correlation_id`
+in the adapter after the hub records the authorized page as read. Even zero
+matches can restrict later writes. Never acknowledge a filtered page.
+See [operator API and provenance boundaries](../../docs/operator-api-v1.md).

@@ -142,6 +142,7 @@ impl Store {
             snapshots: BTreeMap::new(),
             session: ChannelSession(Uuid::nil()),
             data_version: 0,
+            connection_id: Uuid::now_v7(),
             fence: None,
         })
     }

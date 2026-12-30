@@ -700,7 +700,32 @@ async fn activity_filters_before_limiting() {
     let id = v["next_before_id"].as_str().unwrap();
     let next = get_json(&s, &format!("/api/v1/activity?{filter}&before_id={id}")).await;
     assert_eq!(next["items"][0]["seq"], "1");
+    let multi = get_json(&s, "/api/v1/activity?limit=2").await;
+    let rows = list(&multi, "items");
+    assert_eq!(rows.len(), 2);
+    let cursor = multi["next_before_id"].as_str().unwrap();
+    assert_eq!(rows[1]["next_before_id"], cursor);
+    assert_eq!(rows[1]["id"], cursor);
+    assert_eq!(rows[0]["seq"], "3");
+    let last = get_json(&s, &format!("/api/v1/activity?limit=2&before_id={cursor}")).await;
+    assert_eq!(list(&last, "items").len(), 1);
+    assert_eq!(last["items"][0]["seq"], "1");
+    assert!(last["next_before_id"].is_null());
     for q in ["room=B:b", "kind=runner"] {
         assert_eq!(get_json(&s, &format!("/api/activity?{q}")).await, json!([]));
+    }
+}
+
+#[tokio::test]
+async fn overview_alerts_are_current_conditions() {
+    let (_dir, s, _) = setup();
+    for on in [true, false] {
+        s.board
+            .apply(Action::Hold { room: None, on })
+            .await
+            .unwrap();
+        let overview = get_json(&s, "/api/v1/overview").await;
+        assert_eq!(list(&overview, "alerts").contains(&json!("T0 • held")), on);
+        assert!(list(&overview, "alerts").contains(&json!("1 unresolved conflicts")));
     }
 }

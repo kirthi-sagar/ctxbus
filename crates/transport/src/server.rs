@@ -97,11 +97,40 @@ impl Rates {
     }
 }
 
-// Cache only evaluation clocks, never data or authorization decisions.
+// One large page per hub. Keep clocks separately for reconstruction after
+// eviction. Unrelated database writes deliberately cause a cache miss.
+struct Fragment {
+    peer: PeerId,
+    epoch: u64,
+    request_hash: String,
+    digest: String,
+    created: Instant,
+    external: i64,
+    revision: store::FragmentRevision,
+    bytes: Vec<u8>,
+}
+fn cacheable(request: &store::RoomRequest) -> bool {
+    use store::RoomRequest::*;
+    match request {
+        InChannel { request, .. } => cacheable(request),
+        Events { .. }
+        | EventItem { .. }
+        | Search { .. }
+        | Recent
+        | Snapshot { .. }
+        | SnapshotPage { .. }
+        | Journal { .. } => true,
+        _ => false,
+    }
+}
+
 type PageClocks = std::collections::VecDeque<(PeerId, String, Instant, i64)>;
 pub struct Hub {
     rates: Mutex<Rates>,
     clocks: Mutex<PageClocks>,
+    fragment: Mutex<Option<Fragment>>,
+    #[cfg(test)]
+    pub(crate) cache_hits: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) page_padding: Option<String>,
     slots: Slots,
@@ -181,6 +210,9 @@ impl Hub {
             seen: Mutex::default(),
             rates: Mutex::default(),
             clocks: Mutex::default(),
+            fragment: Mutex::default(),
+            #[cfg(test)]
+            cache_hits: Default::default(),
             live: Default::default(),
         })
     }
@@ -421,15 +453,15 @@ impl Hub {
         // containment even if the network replay window is completely full.
         self.remember(b.nonce, Some(&b.peer), local_admin)?;
         #[cfg(not(test))]
-        let frame_page = room_frame;
+        let prepare = std::convert::identity;
         #[cfg(test)]
-        let frame_page = |mut page: serde_json::Value, read, offset, digest| {
+        let prepare = |mut page: serde_json::Value| {
             if let Some(padding) = &self.page_padding
                 && page["events"].is_array()
             {
                 page["padding"] = serde_json::Value::String(padding.clone());
             }
-            room_frame(page, read, offset, digest)
+            page
         };
         match b.op {
             Op::RotateDashboard { epoch: expected } => {
@@ -454,11 +486,33 @@ impl Hub {
                     return Err(Failure::StaleEpoch);
                 }
                 let may_page = pageable(&request);
+                let start = if cacheable(&request) {
+                    Some((db.external_data_version()?, request.clone()))
+                } else {
+                    None
+                };
                 let value = db.room_request_verified(&auth, *request, |_, data, sig| {
                     verify(&b.key, data, sig)
                 })?;
-                let reply = frame_page(value, may_page, 0, None)?;
+                let value = prepare(value);
+                let bytes = encode(&value)?;
+                let reply = encoded_frame(value, &bytes, may_page, 0, None)?;
                 if let Reply::Portion { digest, .. } = &reply {
+                    if let Some((external, request)) = start
+                        && bytes.len() <= 8 * MAX
+                        && let Some(revision) = db.fragment_revision(&auth, &request, external)?
+                    {
+                        *self.fragment.lock().map_err(|_| Failure::Offline)? = Some(Fragment {
+                            peer: b.peer.clone(),
+                            epoch,
+                            request_hash: canonical::digest(encode(&request)?),
+                            digest: digest.clone(),
+                            created: Instant::now(),
+                            external,
+                            revision,
+                            bytes,
+                        });
+                    }
                     let mut clocks = self.clocks.lock().map_err(|_| Failure::Offline)?;
                     if clocks.len() >= 4096 {
                         clocks.pop_front();
@@ -479,6 +533,32 @@ impl Hub {
                 if !pageable(&request) || offset == 0 {
                     return Err(Failure::Auth);
                 }
+                // Signature, identity, leaf, role, nonce and epoch were checked
+                // above. Recheck room ACLs and require the exact charged session.
+                {
+                    let mut cached = self.fragment.lock().map_err(|_| Failure::Offline)?;
+                    if cached
+                        .as_ref()
+                        .is_some_and(|p| p.created.elapsed() >= Duration::from_secs(15))
+                    {
+                        *cached = None
+                    }
+                    if let Some(page) = cached.as_ref()
+                        && page.peer == b.peer
+                        && page.epoch == epoch
+                        && page.digest == digest
+                        && page.request_hash == canonical::digest(encode(&request)?)
+                        && db
+                            .fragment_revision(&auth, &request, page.external)?
+                            .as_ref()
+                            == Some(&page.revision)
+                    {
+                        #[cfg(test)]
+                        self.cache_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return portion(&page.bytes, offset, Some(digest));
+                    }
+                }
                 // Freeze relative ages and lease views only for a pageable read.
                 let mut auth = auth;
                 if let Some((_, _, _, time)) = self
@@ -494,10 +574,10 @@ impl Hub {
                     auth.now_ms = *time;
                 }
                 // Recheck signature, ACLs and content taint for every fragment.
-                frame_page(
-                    db.room_request_verified(&auth, *request, |_, data, sig| {
+                room_frame(
+                    prepare(db.room_request_verified(&auth, *request, |_, data, sig| {
                         verify(&b.key, data, sig)
-                    })?,
+                    })?),
                     true,
                     offset,
                     Some(digest),
@@ -1144,13 +1224,25 @@ fn room_frame(
     expected: Option<String>,
 ) -> Result<Reply> {
     let bytes = encode(&v)?;
+    encoded_frame(v, &bytes, read, offset, expected)
+}
+fn encoded_frame(
+    v: serde_json::Value,
+    bytes: &[u8],
+    read: bool,
+    offset: usize,
+    expected: Option<String>,
+) -> Result<Reply> {
     if offset == 0 && bytes.len() <= 512 * 1024 {
         return Ok(Reply::Room(v));
     }
     if !read {
         return Ok(Reply::TooLarge);
     }
-    let digest = canonical::digest(&bytes);
+    portion(bytes, offset, expected)
+}
+fn portion(bytes: &[u8], offset: usize, expected: Option<String>) -> Result<Reply> {
+    let digest = canonical::digest(bytes);
     if expected.is_some_and(|s| s != digest) || offset >= bytes.len() {
         return Ok(Reply::Conflict);
     }
