@@ -256,6 +256,82 @@ fn apply(repo: &Path, diff: &[u8], preview: bool) -> Result<()> {
     run_git(cmd.arg("-"), Some(diff), GIT_TIMEOUT)?;
     Ok(())
 }
+// Exercise the exact verified bytes against the committed tree before creating
+// an apply intent. A linked checkout shares Git configuration and object storage.
+fn verify_isolated(home: &Path, repo: &Path, expected: &str, diff: &[u8]) -> Result<()> {
+    let home = home.canonicalize()?;
+    if home.starts_with(repo) {
+        return Err("workspace must be outside target repository".into());
+    }
+    let trees = home.join("worktrees");
+    check(&trees)?;
+    transport::local::private_dir(&trees)?;
+    let path = trees.join(format!("verify-{}", MessageId::fresh()));
+    check(&path)?;
+    if path.try_exists()? {
+        return Err("verification worktree already exists".into());
+    }
+
+    // Even an interrupted checkout can register a worktree. Target only our
+    // own entry, never prune unrelated worktrees belonging to the operator.
+    let result = read_git(
+        git(repo)
+            .args(["worktree", "add", "--detach"])
+            .arg(&path)
+            .arg(expected),
+    )
+    .and_then(|_| {
+        if base(&path)? != expected {
+            return Err("verification checkout does not match patch base".into());
+        }
+        apply(&path, diff, false)
+    });
+    if read_git(git(repo).args(["worktree", "remove", "--force"]).arg(&path)).is_err() {
+        return Err(format!(
+            "Verification cleanup failed. Inspect {} and git worktree list before retrying.",
+            path.display()
+        )
+        .into());
+    }
+    result
+}
+
+#[test]
+fn isolated_apply_cleans_up_success_and_conflict() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let repo = home.join("repo");
+    fs::create_dir(&repo)?;
+    read_git(git(&repo).args(["init", "--object-format=sha1"]))?;
+    let tracked = repo.join("tracked");
+    fs::write(&tracked, "base\n")?;
+    read_git(git(&repo).args(["add", "tracked"]))?;
+    read_git(git(&repo).args([
+        "-c",
+        "user.name=Tester",
+        "-c",
+        "user.email=test@example.org",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "base",
+    ]))?;
+    let head = base(&repo)?;
+    let registrations = || read_git(git(&repo).args(["worktree", "list", "--porcelain"]));
+    let before = registrations()?;
+    for old in ["base", "conflict"] {
+        let diff = format!("--- a/tracked\n+++ b/tracked\n@@ -1 +1 @@\n-{old}\n+changed\n");
+        let result = verify_isolated(&home, &repo, &head, diff.as_bytes());
+        assert_eq!(result.is_ok(), old == "base", "{result:?}");
+        assert_eq!(base(&repo)?, head);
+        assert_eq!(fs::read_to_string(&tracked)?, "base\n");
+        assert_eq!(registrations()?, before);
+        assert!(fs::read_dir(home.join("worktrees"))?.next().is_none());
+    }
+    Ok(())
+}
+
 fn list(
     db: &mut store::Store,
     a: &store::CommitAuthority,
@@ -422,10 +498,15 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
         db.decide_patch(&a, seq, sha, "stale", "")?;
         return Err("HEAD changed; patch is stale".into());
     }
+    let target = repo.canonicalize()?;
+    verify_isolated(&h.dir, &target, expected, &diff)?;
+    if repo.canonicalize()? != target || base(repo)? != expected {
+        return Err("Repository changed during isolated verification".into());
+    }
     apply(repo, &diff, true)?;
     // Explicit operator apply overrides HOLD, which fences automated execution.
     let intent = json!({
-        "seq": seq, "generation": row["generation"], "repo_path": repo.canonicalize()?,
+        "seq": seq, "generation": row["generation"], "repo_path": target,
         "base_commit_sha": expected, "patch_sha256": sha, "phase": "applying"
     });
     backup::publish(&journal, &serde_json::to_vec(&intent)?)?;

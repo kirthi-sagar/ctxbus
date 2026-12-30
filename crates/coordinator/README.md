@@ -4,6 +4,8 @@ The library runs the writer, schedules signed requests and owns the embedded
 replication group. Each data store belongs to one workspace. Protect database
 directories, including the witness directory, as sensitive local state.
 
+**v1.0.0 deployment scope.** One authoritative local hub is the supported deployment. Embedded replication and multi-host HA are frozen, experimental and out of scope for production use. The in-process voters share a failure domain. Remote clients can join a hub without becoming replicas. Plan recovery around tested off-host backups.
+
 ## Ownership and recovery
 
 - Use `Writer::start` for one standalone database. Open databases and start
@@ -36,7 +38,7 @@ storage. This does not provide independent host failure domains. There is
 no cross-host Raft RPC listener or deployment command in this library.
 Each replicated operation stages and verifies a sparse image including
 archives. Full image history and JSON log rewrites increase disk, CPU and
-memory costs with database size. Measure these costs before sustained HA use.
+memory costs with database size. Include these costs in experimental measurements.
 
 ## Scheduling and side effects
 

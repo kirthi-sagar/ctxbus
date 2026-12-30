@@ -4,13 +4,15 @@ Assume a hostile LAN, malformed messages, stale writers, copied credentials and 
 
 ## Availability and Windows host boundaries
 
-Embedded replication and HA are experimental. Prioritize single-hub backup and restore over multi-host failover. Measure the recovery point objective (RPO) against the last verified off-host backup and rehearse the recovery time objective (RTO) including separate identity restoration.
+**v1.0.0 deployment scope.** One authoritative local hub is the supported deployment. Embedded replication and multi-host HA are frozen, experimental and out of scope for production use. Prioritize single-hub backup and restore over multi-host failover. Measure the recovery point objective (RPO) against the last verified off-host backup and rehearse the recovery time objective (RTO) including separate identity restoration.
 
 The workspace denies unsafe Rust by default. Windows-specific exceptions in `crates/transport/src/local.rs` are scoped to `pipe` (owner and SYSTEM named-pipe security descriptor, pipe creation and descriptor cleanup), `exclude_launcher_stdio` (clear handle inheritance with SetHandleInformation), and `private_file` (owner-only security descriptor, exclusive CreateFileW, descriptor cleanup and handle ownership transfer).
 
 ## Enrollment and sessions
 
 A content read attaches restrictions to the peer and execution ID in SQLite. Reopening the store, reconnecting or relaunching with the same ID retains them. The default context remains persistent. Only a trusted local operator should issue a peer-bound UUID with `ctxbus --operator session create PEER` for a new local MCP process with empty context. Resume with the same `mcp --session UUID` argument. Never transfer prior messages, scratchpads or memory to a fresh execution. No MCP tool or remote request can mint or reset this ID. Local filesystem and operator access are trusted. Use a new enrolled peer for a separate joined assistant.
+
+Direct terminal injection is supervised compatibility mode. Screen-tail detection is heuristic. The pane can change between inspection and Enter, even with a verified session. For unattended setups use `--mode wake` to send fixed poll hints and keep prompt bodies out of the paste path.
 
 Direct requires a local, initialized MCP endpoint with matching peer, installation, workspace and execution context. Use the same operator-issued `--session UUID` or an explicit matching `--instance` on both processes. Named instances without a UUID use the peer’s default context. Use distinct peers to isolate those contexts. The MCP process signs a launch record and holds an exclusive lock. Live tmux delivery also requires that MCP be a direct child of the foreground process group leader. This checks process association, not the contents of an assistant's context. Shell wrappers, remote peers and unsupported terminals should use `--mode wake`. The explicit `--allow-unbound-session` override reads under the default execution context and can leave a separate MCP session unaware of restrictions. Never use it to bridge execution contexts.
 
@@ -48,6 +50,12 @@ Local and remote `send --human` require interactive confirmation. The signed rem
 
 ## Operations
 
+Verify the installer itself against trusted source before running it. Bootstrap installers fail closed by default when Ed25519 verification is unavailable. The explicit checksum-only override gives up authenticity and cannot bypass a failed signature check with a supported verifier.
+
+The seven-view embedded console uses [the operator API](operator-api-v1.md) under `/api/v1/*`. Overview and `ctxbus --operator assistants` use metadata only. Opening a conversation or reading room facts can restrict subsequent writes.
+
+A restore rotates the recovery incarnation. Reconcile Direct journals even if the sequence head has caught up. For [checkpoint v3](release-signing.md#external-workspace-checkpoints), compare history, policy and operational state separately. The new incarnation changes the policy digest. Back up external credentials and client journals separately.
+
 Keep the console on loopback where possible. Protect the printed operator link like a password. Remote use requires TLS and a provisioned client certificate bound to the current hub operator key with active Admin access. Each remote request and active connection is rechecked against durable registration. Revocation signals close streams immediately, and periodic checks catch out-of-band changes. Keep the operator key on the trusted host and use loopback if no such client certificate is provisioned. POST actions require a valid session and CSRF value. Restrict access to terminal logs and browser storage. The dashboard expires after 12 hours. On the hub, `ctxbus --operator console rotate` uses signed local IPC to invalidate the previous token and CSRF value and print a new private link. Runtime version and listener metadata exclude credentials.
 
 Use HOLD ALL with `ctxbus --operator hold on` or limit it with `--room shared:general`. It blocks ordinary claims and new dispatches. Running work and completed external effects can persist. Inspect the outbox, reconcile uncertain deliveries using their original references, rotate compromised credentials and verify the chain before releasing with `ctxbus --operator hold off`.
@@ -75,13 +83,17 @@ Use one single-use peer invite per assistant. Run `thread register --token-stdin
 
 Disconnect with `ctxbus --as-peer ID thread leave`. Remote members retain local credentials until acknowledgement. If a device is lost or retirement is uncertain, run `ctxbus --operator peer revoke <PEER_ID>` on the hub for each affected ID. The hub revokes membership and ACLs before removing live state and invalidating certificates for that public key. Repeat the command if certificate cleanup was interrupted. Hash-chained history remains. Admission is authenticated and per-event signatures are not archived. Remove stale MCP configuration separately.
 
-## External execution and recovery on main
+## External execution and recovery
+
+Live read-only runners require Linux `/usr/bin/bwrap` and working namespaces by default. Read-only mounts still expose readable secrets and filesystem sockets. On Unix, `--allow-unsandboxed-read-only` permits account-level writes. Use [separate accounts](os-isolation.md).
+
+Patch verification checks a detached checkout before target application. Git configuration, filters and object storage remain shared. Trust the target repository and keep concurrent writers out. HEAD and cleanliness checks cannot make Git and SQLite atomic. Preserve any interrupted apply journal and use `ctxbus --operator patch reconcile` after inspecting the repository.
 
 Durable admission, delivery and acknowledgement do not prove execution. The coordinator schedules internal tasks. An external coding CLI must opt in to work ownership. The sender marks a retained Auto user input. The hub checks room read and send rights, membership floor, visibility and any targeted recipient. Untrusted external inputs cannot be marked. Only the originator or an authorized room controller with access to the item can request cancellation.
 
 Claim grants a 60-second generation with a random private token. Only the digest is stored. The owner needs the token, live membership, current epoch and an unexpired lease to renew, complete or fail. Treat MCP claim results and terminal output as sensitive. A process holding both the same peer credentials and the token is inside the owner's trust boundary. HOLD blocks claims and renewals. Control and final reports remain available. A cancellation request prevents renewal and takeover. After lease expiry or for unclaimed cancellations, the local operator can reconcile the item as failed. Reconciliation records actor, epoch, time and the lack of external stop confirmation. Outstanding cancellations prevent archival. It cannot confirm that an existing external process stopped.
 
-Use the hub clock for lease decisions. Stop initiating effects on lease loss, uncertain responses or cancellation. Reconcile a lost claim response before retrying. Expiry allows another worker to claim an uncancelled item. Use receiver-side generation fencing or idempotency keys for external writes. An expired worker can still act outside ctxbus. Completion and failure are worker reports.
+Use the hub clock for lease decisions. Stop initiating effects on lease loss, uncertain responses or cancellation. Reconcile a lost claim response before retrying. Expiry alone cannot release uncertain effects or a runner generation that may have started. Inspect and reconcile these as T0. Use receiver-side generation fencing or idempotency keys for external writes. An expired worker can still act outside ctxbus. Completion and failure are worker reports.
 
 Archive recovery verifies the chain, reports the missing history boundary and reads authorized current facts separately from retained events. Apply the snapshot at the stream's archive boundary, then process retained events in order. Never acknowledge missing or oversized content as successfully processed. Continue cursors only within the same peer and channel. Transport frames are byte bounded. Large metadata reads are reauthorized and checked for changes on continuation. The hub and client can still materialize the full logical collection in memory.
 
