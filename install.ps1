@@ -22,7 +22,7 @@ if ($env:OS -ne 'Windows_NT' -or $arch -ne 'AMD64') {
 $base = 'https://github.com/kirthi-sagar/ctxbus/releases'
 $tag = $env:CTXBUS_VERSION
 if ($tag -and $tag -cnotmatch '\Av[0-9][0-9A-Za-z._-]*\z') {
-    throw 'Expected a release tag such as v0.9.6'
+    throw 'Expected a release tag such as v0.9.7'
 }
 $release = if ($tag) { "download/$tag" } else { 'latest/download' }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
