@@ -1616,6 +1616,8 @@ fn oversized_markers_do_not_charge_unreturned_content() {
         .unwrap();
     let page = db.snapshot_page(&b.peer_id, &room(), false, None).unwrap();
     assert_eq!(page["oversized"][0]["fact_key"], "huge");
+    assert_eq!(page["incomplete"], true);
+    submit(&mut db, &root, &message()).unwrap();
     let history = db
         .room_request(
             &b,
@@ -1626,6 +1628,14 @@ fn oversized_markers_do_not_charge_unreturned_content() {
         )
         .unwrap();
     assert_eq!(history["oversized"][0]["seq"], 1);
+    assert_eq!(history["through_seq"], 0);
+    assert_eq!(history["ackable"], false);
+    assert!(history["page_receipt"].is_null());
+    let item = |expected_digest| R::EventItem {
+        seq: 1,
+        expected_digest,
+    };
+    assert!(db.room_request(&b, item("0".repeat(64))).is_err());
     let sql = raw(&dir);
     assert!(
         !sql.prepare("SELECT 1 FROM session_taint WHERE peer_id='reader'")
@@ -1633,6 +1643,37 @@ fn oversized_markers_do_not_charge_unreturned_content() {
             .exists([])
             .unwrap()
     );
+    let single = db
+        .room_request(
+            &b,
+            item(
+                history["oversized"][0]["expected_digest"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(single["through_seq"], 1);
+    db.room_request(
+        &b,
+        R::AckPage {
+            seq: 1,
+            page_receipt: single["page_receipt"].as_str().unwrap().into(),
+            receipt: None,
+        },
+    )
+    .unwrap();
+    let rest = db
+        .room_request(
+            &b,
+            R::Events {
+                after: 1,
+                limit: 10,
+            },
+        )
+        .unwrap();
+    assert_eq!(rest["through_seq"], 2);
 }
 
 #[test]
@@ -1996,4 +2037,30 @@ fn approval_requires_readable_history_but_denial_does_not() {
             .exists([seq])
             .unwrap()
     );
+}
+
+#[test]
+fn oversized_barrier_allows_only_a_contiguous_prefix_receipt() {
+    let (_dir, mut db, root) = fixture();
+    let b = join(&mut db, &root, "reader", "A:a");
+    submit(&mut db, &root, &message()).unwrap();
+    db.put_fact(&root, fact("huge", &"x".repeat(180_000), 0))
+        .unwrap();
+    submit(&mut db, &root, &message()).unwrap();
+    let read = |after| R::Events { after, limit: 10 };
+    let first = db.room_request(&b, read(0)).unwrap();
+    assert_eq!(first["through_seq"], 1);
+    assert_eq!(first["oversized"][0]["seq"], 2);
+    assert!(first["next_after_seq"].is_null());
+    db.room_request(
+        &b,
+        R::AckPage {
+            seq: 1,
+            page_receipt: first["page_receipt"].as_str().unwrap().into(),
+            receipt: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(db.room_request(&b, read(1)).unwrap()["ackable"], false);
+    assert_eq!(db.room_request(&b, read(2)).unwrap()["ackable"], false);
 }

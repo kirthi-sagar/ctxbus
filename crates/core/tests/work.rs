@@ -265,6 +265,16 @@ fn mark_after_ack_wakes_only_eligible_recipient() {
         after: None,
         max_hops: 6,
     };
+    assert_eq!(db.room_request(&b, notes()).unwrap()[0]["applied_seq"], 0);
+    db.room_request(
+        &b,
+        R::AckPage {
+            seq,
+            page_receipt: page["page_receipt"].as_str().unwrap().into(),
+            receipt: None,
+        },
+    )
+    .unwrap();
     let op = |action| R::Work {
         action,
         seq: Some(seq),

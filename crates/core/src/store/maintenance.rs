@@ -43,6 +43,16 @@ pub struct WalStats {
     pub last_checkpoint_ms: u64,
     pub last_checkpoint_busy: bool,
 }
+fn wall_time_ms() -> Result<i64> {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Invalid("clock"))?
+            .as_millis(),
+    )
+    .map_err(|_| Error::Overflow)
+}
+
 fn frames(db: &Connection, sql: &str) -> Result<(bool, u64, u64)> {
     let (b, total, done): (bool, i64, i64) =
         db.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -267,13 +277,7 @@ impl Store {
         let _read = self.db.unchecked_transaction()?;
         let head = self.walk_snapshot(|_| Ok(()))?;
         let anchor = self.archive_anchor()?;
-        let exported_at_ms = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| Error::Invalid("clock"))?
-                .as_millis(),
-        )
-        .map_err(|_| Error::Overflow)?;
+        let exported_at_ms = wall_time_ms()?;
         Ok(
             object!({"format_version":3,"policy_sha256":self.state_digest(DigestScope::Policy)?,"operational_sha256":self.state_digest(DigestScope::Operations)?,"workspace_id":self.workspace,"schema_version":Self::SCHEMA_VERSION,
           "coordinator_epoch":self.epoch()?,"head_seq":head.seq,"head_hash":head.hash,
@@ -782,7 +786,7 @@ impl Store {
         if check.verify_chain()?.seq != image.head || check.epoch()? != image.epoch {
             return Err(Error::Integrity(image.head));
         }
-        check.rotate_recovery_incarnation(0)?;
+        check.rotate_recovery_incarnation(wall_time_ms()?)?;
         drop(check);
         self.db.restore(
             rusqlite::MAIN_DB,

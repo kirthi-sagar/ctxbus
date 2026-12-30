@@ -12,6 +12,13 @@ pub(super) fn fits(used: &mut usize, row: &Value) -> Result<bool> {
     *used += size;
     Ok(*used <= PAGE_BYTES - 256)
 }
+#[derive(Clone, Copy)]
+pub(super) enum History<'a> {
+    Events,
+    Search,
+    Item(&'a str),
+}
+
 impl Store {
     pub fn snapshot_page(
         &mut self,
@@ -74,7 +81,7 @@ impl Store {
         }
         self.finish_facts(tx, id, room, facts.iter())?;
         Ok(
-            object!({"room_id":room,"seq":seq,"policy_version":revision,"facts":facts,"oversized":oversized,"next_after_key":next}),
+            object!({"room_id":room,"seq":seq,"policy_version":revision,"facts":facts,"incomplete":!oversized.is_empty(),"oversized":oversized,"next_after_key":next}),
         )
     }
 
@@ -85,9 +92,16 @@ impl Store {
         room: &RoomId,
         after: Seq,
         limit: usize,
-        issue: bool,
+        kind: History<'_>,
     ) -> Result<Value> {
         let anchor = self.archive_anchor()?.seq;
+        let item = match kind {
+            History::Item(hash) => Some((after + 1, hash)),
+            _ => None,
+        };
+        if item.is_some() && after < anchor {
+            return Err(Error::Missing);
+        }
         let gap = (after < anchor).then_some(anchor);
         if gap.is_some() {
             self.verified_boundary()?;
@@ -100,17 +114,31 @@ impl Store {
             after.max(anchor),
             limit.min(512),
             Some(&mut oversized),
+            item,
         )?;
         let through = page.through_seq;
         let events = page.events;
-        let receipt = if issue && through >= after && through <= self.head()? {
-            self.page_receipt(a, room, after, through, (tier, floor))?
+        let blocked = !oversized.is_empty();
+        let receipt = if !matches!(kind, History::Search)
+            && (!blocked || through > after)
+            && through >= after
+            && through <= self.head()?
+        {
+            // A sequence is workspace-global. The preceding room event may be
+            // far below seq-1. Never bridge another retained room event.
+            let start = if item.is_some() {
+                self.db.query_row("SELECT coalesce(max(seq),0) FROM context_events WHERE workspace_id=?1 AND room_id=?2 AND seq<?3",
+                    params![room.workspace().as_str(),room.canonical(),through],|r|r.get(0))?
+            } else {
+                after
+            };
+            self.page_receipt(a, room, start, through, (tier, floor))?
         } else {
             None
         };
         let budget = Budget::read(&self.db, &room.canonical())?;
         Ok(
-            object!({"policy_version":revision,"ackable":receipt.is_some(),"page_receipt":receipt,"claimable_work_count":work::claimable_count(&self.db,p,a,Some(room))?,"through_seq":through,"next_after_seq":(through<head).then_some(through),"gap_through_seq":gap,"snapshot_required":gap.is_some(),"oversized":oversized,"events":events,"budget_exhausted":budget.exhausted(),"budget":budget,"cancellation_requested":work::cancellations(&self.db,p,Some(room),a,false)?}),
+            object!({"policy_version":revision,"ackable":receipt.is_some(),"page_receipt":receipt,"claimable_work_count":work::claimable_count(&self.db,p,a,Some(room))?,"through_seq":through,"next_after_seq":(!blocked && through<head).then_some(through),"gap_through_seq":gap,"snapshot_required":gap.is_some(),"oversized":oversized,"events":events,"budget_exhausted":budget.exhausted(),"budget":budget,"cancellation_requested":work::cancellations(&self.db,p,Some(room),a,false)?}),
         )
     }
 }

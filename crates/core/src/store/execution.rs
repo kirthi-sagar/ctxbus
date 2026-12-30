@@ -124,6 +124,7 @@ impl Store {
                 | "pasted"
                 | "submitted"
                 | "acknowledged"
+                | "room_progress_observed"
                 | "paused_taint"
                 | "paused_untrusted_peer"
                 | "paused_slash"

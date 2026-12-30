@@ -203,12 +203,11 @@ async fn connect(path: &Path) -> Result<tokio::net::windows::named_pipe::NamedPi
 pub(crate) async fn request(path: &Path, data: &[u8]) -> Result<Reply> {
     let mut socket = tokio::time::timeout(Duration::from_secs(5), connect(path))
         .await
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "IPC connect timed out before send. Safe to retry.",
-            )
-        })??;
+        .map_err(|_| Failure::Offline)?
+        .map_err(|e| match e {
+            Failure::Io(_) => Failure::Offline,
+            other => other,
+        })?;
     exchange(&mut socket, data, Duration::from_secs(20)).await
 }
 async fn exchange(
@@ -218,11 +217,13 @@ async fn exchange(
 ) -> Result<Reply> {
     tokio::time::timeout(Duration::from_secs(5), write(socket, data))
         .await
-        .map_err(|_| Failure::Uncertain("IPC write timed out".into()))??;
+        .map_err(|_| Failure::Uncertain("IPC write timed out".into()))?
+        .map_err(|_| sent_failure("IPC write"))?;
     let bytes = tokio::time::timeout(read_limit, read(socket))
         .await
-        .map_err(|_| Failure::Uncertain("IPC read timed out after send".into()))??;
-    decode(&bytes)
+        .map_err(|_| Failure::Uncertain("IPC read timed out after send".into()))?
+        .map_err(|_| sent_failure("IPC read"))?;
+    decode(&bytes).map_err(|_| sent_failure("IPC decode"))
 }
 
 #[tokio::test]
@@ -392,5 +393,32 @@ mod tests {
 
         task.await.unwrap().unwrap();
         assert_eq!(reopen(&dir).head().unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn admission_and_post_send_failures() {
+    use TransportOutcome::*;
+    assert_eq!(transport_outcome(&Ok(())), Committed);
+    for failure in [Failure::Offline, Failure::Busy] {
+        assert_eq!(transport_outcome::<()>(&Err(failure)), NotAdmitted);
+    }
+    assert_eq!(transport_outcome::<()>(&Err(Failure::Auth)), Rejected);
+    for lane in ["HTTPS", "QUIC", "IPC"] {
+        assert_eq!(transport_outcome::<()>(&Err(sent_failure(lane))), Uncertain);
+    }
+    for eof in [true, false] {
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let reader = tokio::spawn(async move {
+            if eof {
+                read(&mut server).await.unwrap();
+            }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            transport_outcome(&exchange(&mut client, b"request", Duration::from_secs(1)).await),
+            Uncertain
+        );
+        reader.await.unwrap();
     }
 }

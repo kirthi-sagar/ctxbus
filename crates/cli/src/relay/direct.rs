@@ -60,6 +60,11 @@ pub(super) struct Delivery {
     incarnation: String,
     scope: Value,
     message_prefix: BTreeMap<RoomId, u64>,
+    scan: BTreeMap<RoomId, u64>,
+    sweep: BTreeMap<RoomId, u64>,
+    maintenance: BTreeMap<RoomId, u64>,
+    ticks: BTreeMap<RoomId, u64>,
+    work_scan: BTreeMap<RoomId, u64>,
     path: PathBuf,
     _lock: Option<fs::File>,
     entries: BTreeMap<String, Entry>,
@@ -99,6 +104,11 @@ impl Delivery {
             scope,
             _lock: None,
             message_prefix: Default::default(),
+            scan: Default::default(),
+            sweep: Default::default(),
+            maintenance: Default::default(),
+            ticks: Default::default(),
+            work_scan: Default::default(),
             entries: BTreeMap::new(),
             attempted: Default::default(),
         };
@@ -144,6 +154,13 @@ impl Delivery {
                     migrated = true;
                 } else {
                     d.check_incarnation(&data["recovery_incarnation"])?;
+                    // Old journals have no scan position. Never import it across a restore.
+                    if let Some(scan) = data.get("scan") {
+                        d.scan = serde_json::from_value(scan.clone())?;
+                    }
+                    if let Some(sweep) = data.get("sweep") {
+                        d.sweep = serde_json::from_value(sweep.clone())?;
+                    }
                 }
             }
             if data.get("message_prefix").is_some() {
@@ -175,12 +192,12 @@ impl Delivery {
         }
         Ok(d)
     }
-    // Only the room cursor acknowledges messages. Work invitations can appear
+    // Room cursor progress retires message metadata. Work invitations can appear
     // out of sequence and must retain their exact generation, never a cursor.
     fn compact(&mut self) -> bool {
         let mut completed = Vec::new();
         for (id, entry) in &self.entries {
-            if phase_of(entry) == "acknowledged"
+            if matches!(phase_of(entry), "acknowledged" | "room_progress_observed")
                 && id.ends_with(":message:0")
                 && let Some(seq) = sequence(id)
             {
@@ -198,7 +215,7 @@ impl Delivery {
             self.entries.remove(&id);
             self.attempted.remove(&id);
         }
-        eprintln!("Direct compacted {count} acknowledged records, retaining room message cursors");
+        eprintln!("Direct compacted {count} room progress records, retaining room message cursors");
         true
     }
     pub(super) fn check_incarnation(&self, live: &Value) -> Result<()> {
@@ -223,7 +240,7 @@ impl Delivery {
             persist(
                 &self.path,
                 &serde_json::to_vec(
-                    &json!({"recovery_incarnation":self.incarnation,"scope":self.scope,"entries":self.entries,"message_prefix":self.message_prefix}),
+                    &json!({"scan":self.scan,"sweep":self.sweep,"recovery_incarnation":self.incarnation,"scope":self.scope,"entries":self.entries,"message_prefix":self.message_prefix}),
                 )?,
             )?
         }
@@ -233,7 +250,10 @@ impl Delivery {
         let id = key(room, b);
         self.attempted.contains(&id)
             || match self.entries.get(&id) {
-                Some(e) => matches!(phase_of(e), "submitted" | "acknowledged"),
+                Some(e) => matches!(
+                    phase_of(e),
+                    "submitted" | "acknowledged" | "room_progress_observed"
+                ),
                 None => {
                     b.generation.is_none()
                         && self.message_prefix.get(room).is_some_and(|s| b.seq <= *s)
@@ -241,25 +261,142 @@ impl Delivery {
             }
     }
     pub(super) async fn next(
-        &self,
+        &mut self,
         source: &mut Source,
         room: &RoomId,
         baseline: u64,
         max_hops: u8,
     ) -> Result<Option<Bell>> {
-        let mut after = 0;
-        loop {
-            let page = source.queue(room, after, max_hops).await?;
-            for &b in &page {
-                if (b.generation.is_some() || b.seq > baseline) && !self.seen(room, b) {
-                    return Ok(Some(b));
-                }
-                after = b.seq;
-            }
-            if page.len() < NOTIFICATION_PAGE {
-                return Ok(None);
+        // One forward page per poll, plus a bounded independent sweep for
+        // marks and lease generations that appeared behind the forward scan.
+        let tick = self.ticks.entry(room.clone()).or_default();
+        *tick = tick.wrapping_add(1);
+        let periodic = *tick <= 2 || tick.is_multiple_of(16);
+        let after = self.scan.get(room).copied().unwrap_or(0);
+        let page = source.queue(room, after, max_hops).await?;
+        let eligible =
+            |b: &&Bell| (b.generation.is_some() || b.seq > baseline) && !self.seen(room, **b);
+        let forward = page.iter().find(eligible).copied();
+        let cursor = page
+            .iter()
+            .take_while(|b| !eligible(b))
+            .last()
+            .map_or(after, |b| b.seq);
+        let mut candidate = forward;
+        let mut secondary = None;
+        if after > 0 && periodic {
+            let from = self.sweep.get(room).copied().unwrap_or(0);
+            let back = source.queue(room, from, max_hops).await?;
+            if let Some(b) = back.iter().take_while(|b| b.seq <= after).find(eligible) {
+                candidate = Some(*b);
+            } else {
+                secondary = Some(if back.len() < NOTIFICATION_PAGE {
+                    0
+                } else {
+                    back.last().filter(|b| b.seq < after).map_or(0, |b| b.seq)
+                });
             }
         }
+        let mut changed = false;
+        if cursor != after {
+            self.scan.insert(room.clone(), cursor);
+            changed = true;
+        }
+        if let Some(n) = secondary
+            && n != self.sweep.get(room).copied().unwrap_or(0)
+        {
+            self.sweep.insert(room.clone(), n);
+            changed = true;
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(candidate)
+    }
+
+    // Only positive evidence can retire a work invitation. An absent row
+    // may simply be off-page or inaccessible. Never drop uncertain paste state.
+    fn retire_work(&mut self, room: &RoomId, anchor: u64, items: &[Value]) -> bool {
+        let old = self.entries.len();
+        self.entries.retain(|id, entry| {
+            if &entry.0 != room
+                || !matches!(
+                    phase_of(entry),
+                    "submitted" | "acknowledged" | "room_progress_observed"
+                )
+            {
+                return true;
+            }
+            let Some((_, g)) = id.rsplit_once(":work:") else {
+                return true;
+            };
+            let (Some(seq), Ok(generation)) = (sequence(id), g.parse::<u64>()) else {
+                return true;
+            };
+            let terminal = seq <= anchor
+                || items.iter().any(|w| {
+                    w["seq"] == seq
+                        && w["generation"].as_u64().is_some_and(|current| {
+                            current > generation
+                                || (current == generation
+                                    && matches!(
+                                        w["state"].as_str(),
+                                        Some(
+                                            "completed"
+                                                | "failed"
+                                                | "cancelled"
+                                                | "reconciled"
+                                                | "superseded"
+                                        )
+                                    ))
+                        })
+                });
+            if terminal {
+                self.attempted.remove(id);
+            }
+            !terminal
+        });
+        old != self.entries.len()
+    }
+    async fn compact_work(&mut self, source: &mut Source, row: &Notification) -> Result<()> {
+        let room = &row.room_id;
+        let Some(first) = self
+            .entries
+            .iter()
+            .filter(|(k, e)| &e.0 == room && k.contains(":work:"))
+            .filter_map(|(k, _)| sequence(k))
+            .min()
+        else {
+            return Ok(());
+        };
+        let after = self
+            .work_scan
+            .get(room)
+            .copied()
+            .unwrap_or(first.saturating_sub(1));
+        let page = source
+            .get(scoped(
+                room,
+                R::Work {
+                    action: store::WorkAction::List,
+                    seq: Some(after),
+                    token: None,
+                },
+            ))
+            .await?;
+        if let Some(next) = page["next_after_seq"].as_u64() {
+            self.work_scan.insert(room.clone(), next);
+        } else {
+            self.work_scan.remove(room);
+        }
+        if self.retire_work(
+            room,
+            row.archive_anchor_seq,
+            page["items"].as_array().ok_or("invalid work list")?,
+        ) {
+            self.save()?;
+        }
+        Ok(())
     }
     async fn phase(
         &mut self,
@@ -284,7 +421,7 @@ impl Delivery {
         if entry.1.len() > 16 {
             entry.1.remove(0);
         }
-        if phase == "acknowledged" {
+        if phase == "room_progress_observed" {
             self.compact();
         }
         self.save()?;
@@ -308,6 +445,11 @@ impl Delivery {
     }
     pub(super) async fn observe(&mut self, source: &mut Source, row: &Notification) -> Result<()> {
         self.check_head(&row.room_id, row.head_seq)?;
+        let count = self.maintenance.entry(row.room_id.clone()).or_default();
+        *count = count.wrapping_add(1);
+        if *count % 16 == 1 {
+            self.compact_work(source, row).await?;
+        }
         let applied = self
             .entries
             .iter()
@@ -324,8 +466,13 @@ impl Delivery {
             })
             .collect::<Vec<_>>();
         for seq in applied {
-            self.phase(source, &row.room_id, Bell::message(seq), "acknowledged")
-                .await?;
+            self.phase(
+                source,
+                &row.room_id,
+                Bell::message(seq),
+                "room_progress_observed",
+            )
+            .await?;
         }
         Ok(())
     }
@@ -352,9 +499,18 @@ impl Delivery {
                 .await
         })
         .await?;
-        let Some(event) = page["events"].get(0) else {
+        let Some(event) = page["events"].get(0).filter(|e| e["seq"] == seq) else {
             self.attempted.insert(key(room, b));
-            eprintln!("No inline event for seq={seq}; check archive or item size manually.");
+            if page["gap_through_seq"].as_u64().is_some_and(|n| seq <= n) {
+                eprintln!("Direct seq={seq} archived. Inspect archive history.");
+            } else if let Some(m) = page["oversized"].get(0).filter(|m| m["seq"] == seq) {
+                eprintln!(
+                    "Direct seq={seq} oversized. Review via ctxbus_poll oversized_seq={seq} expected_digest={}",
+                    m["expected_digest"]
+                );
+            } else {
+                eprintln!("Direct seq={seq} skipped. Item missing or no longer visible.");
+            }
             return Ok(false);
         };
         let e: store::ContextEvent = serde_json::from_value(event.clone())?;

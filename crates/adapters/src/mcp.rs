@@ -35,7 +35,7 @@ fn notebook_schema() -> Arc<JsonObject> {
     schema(json!({
         "room_id":{"type":"string"},
         "seq":{"type":"integer","minimum":0},
-        "oversized":{"type":"array"},"next_after_key":{"type":["string","null"]},"facts":{"type":"array","items":{"type":["object","string"]}}
+        "incomplete":{"type":"boolean"},"oversized":{"type":"array"},"next_after_key":{"type":["string","null"]},"facts":{"type":"array","items":{"type":["object","string"]}}
     }))
 }
 
@@ -171,6 +171,9 @@ struct Publish {
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
 struct Poll {
+    /// Retrieve one item_too_large marker with its exact expected_digest, without filters.
+    oversized_seq: Option<u64>,
+    expected_digest: Option<String>,
     channel: Option<String>,
     after_seq: Option<u64>,
     limit: Option<usize>,
@@ -684,7 +687,12 @@ impl Server {
             let after = x.after_seq.unwrap_or(0);
             let limit = x.limit.unwrap_or(100);
             let scope = self.scope_id(x.channel.as_deref())?;
-            let request = if filtered { R::Search { after, limit } } else { R::Events { after, limit } };
+            let request = match (x.oversized_seq,x.expected_digest){
+                (Some(seq),Some(expected_digest)) if !filtered && x.after_seq.is_none() && x.limit.is_none()=>R::EventItem{seq,expected_digest},
+                (None,None) if filtered => R::Search{after,limit},
+                (None,None)=>R::Events{after,limit},
+                _=>return Err(Error::Invalid("supply oversized_seq and expected_digest without page or search options").into()),
+            };
             let mut page = self.scoped(x.channel, request).await?;
             let events: Vec<store::ContextEvent> = serde_json::from_value(page["events"].take())?;
             if !filtered && page["ackable"] == true && let Some(n) = page["through_seq"].as_u64() {

@@ -362,8 +362,10 @@ async fn projection(
             if page["policy_version"] != revision {
                 return Err(Error::StaleVersion.into());
             }
-            gap |= page["snapshot_required"] == true
-                || page["oversized"].as_array().is_some_and(|v| !v.is_empty());
+            if page["oversized"].as_array().is_some_and(|v| !v.is_empty()) {
+                return Err(Failure::Budget);
+            }
+            gap |= page["snapshot_required"] == true;
             let through = page["through_seq"].as_u64().ok_or(Error::Missing)?;
             if through <= cursor {
                 return Err(Error::StaleVersion.into());

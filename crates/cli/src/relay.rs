@@ -921,7 +921,7 @@ async fn poll(h: &Home, choice: Option<String>, o: Relay) -> Result<()> {
             let elapsed_ms = cursor.last.map_or(u128::MAX, |t| t.elapsed().as_millis());
             let mut key = channel.clone();
             let mut lane = &mut *cursor;
-            if let Some(d) = &direct {
+            if let Some(d) = &mut direct {
                 if row.state != NotificationState::Ready {
                     continue;
                 }

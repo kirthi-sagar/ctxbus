@@ -513,11 +513,11 @@ impl Hub {
                         return Ok(Reply::Page(updates));
                     }
                     size += cost;
-                    updates.push(if bytes > store::PAGE_BYTES {
-                        Update::Oversized { seq: ev.seq, bytes }
-                    } else {
-                        Update::Event(Box::new(ev))
-                    });
+                    if bytes > store::PAGE_BYTES {
+                        updates.push(Update::Oversized { seq: ev.seq, bytes });
+                        return Ok(Reply::Page(updates));
+                    }
+                    updates.push(Update::Event(Box::new(ev)));
                 }
                 let through = if page.through_seq == after {
                     head
@@ -539,7 +539,7 @@ impl Hub {
                 }
                 let head = db.head()?;
                 let ready = report.applied_seq == head;
-                db.advance_cursor(&auth, &peer.room, report.applied_seq)?;
+                // Heartbeats report transport readiness only. AckPage owns delivery progress.
                 db.peer_sample(
                     &auth,
                     report.applied_seq,
@@ -997,6 +997,7 @@ pub(crate) fn pageable(r: &store::RoomRequest) -> bool {
         | Peers
         | Changes
         | Notifications { .. }
+        | EventItem { .. }
         | DirectQueue { .. }
         | Recent
         | Snapshot { .. }

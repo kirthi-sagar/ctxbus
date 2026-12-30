@@ -525,6 +525,28 @@ impl Store {
         self.finish_read(tx)?;
         Ok(result)
     }
+    // Legacy acknowledgements are self-reports, never evidence of receipt.
+    pub(super) fn compat_progress(
+        &mut self,
+        a: &CommitAuthority,
+        room: &RoomId,
+        seq: Seq,
+    ) -> Result<bool> {
+        self.write(a, |tx, p| {
+            if !policy(tx, p, room)?.capabilities.read || seq > counter(tx, "head_seq")? {
+                return Err(Error::Denied);
+            }
+            let key = format!("legacy_ack:{}", canonical::digest(json(&(room, &p.peer_id))?));
+            Ok(tx.execute(
+                "INSERT INTO cluster_meta(meta_key,meta_value,updated_at_ms) VALUES(?1,?2,?3)
+                 ON CONFLICT(meta_key) DO UPDATE SET meta_value=excluded.meta_value,
+                 updated_at_ms=excluded.updated_at_ms WHERE CAST(cluster_meta.meta_value AS INTEGER)<?2",
+                params![key,seq,a.now_ms],
+            )? == 1)
+        })
+    }
+
+    /// Trusted in-process application only. Wire acknowledgements require AckPage.
     pub fn advance_cursor(
         &mut self,
         auth: &CommitAuthority,

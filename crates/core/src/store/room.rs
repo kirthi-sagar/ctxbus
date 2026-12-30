@@ -87,6 +87,10 @@ pub enum RoomRequest {
         before_id: Option<u64>,
         seq: Option<Seq>,
     },
+    EventItem {
+        seq: Seq,
+        expected_digest: String,
+    },
     Search {
         after: Seq,
         limit: usize,
@@ -314,6 +318,7 @@ impl Store {
                     | RecordPhase { .. }
                     | Journal { .. }
                     | DirectQueue { .. }
+                    | EventItem { .. }
                     | Search { .. }
                     | Work { .. }
                     | SnapshotPage { .. }
@@ -511,11 +516,26 @@ impl Store {
                     room,
                     before.unwrap_or(self.archive_anchor()?.seq),
                     32,
-                    false,
+                    pages::History::Search,
                 )?
             }
-            Search { after, limit } => self.history_page(&p, a, room, after, limit, false)?,
-            Events { after, limit } => self.history_page(&p, a, room, after, limit, true)?,
+            EventItem {
+                seq,
+                expected_digest,
+            } => self.history_page(
+                &p,
+                a,
+                room,
+                seq.checked_sub(1).ok_or(Error::Invalid("event sequence"))?,
+                1,
+                pages::History::Item(&expected_digest),
+            )?,
+            Search { after, limit } => {
+                self.history_page(&p, a, room, after, limit, pages::History::Search)?
+            }
+            Events { after, limit } => {
+                self.history_page(&p, a, room, after, limit, pages::History::Events)?
+            }
             Changes => object!(self.pending_in(id, room, a.now_ms)?),
             Publish {
                 key,
@@ -555,7 +575,7 @@ impl Store {
                 self.receipt_in(a, room, &source, &key, seq)?;
                 true
             } else {
-                self.advance_cursor(a, room, seq)?
+                self.compat_progress(a, room, seq)?
             }),
         })
     }

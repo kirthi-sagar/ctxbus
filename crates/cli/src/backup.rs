@@ -684,14 +684,20 @@ pub fn archive_plan(h: &Home, through: u64, dry_run: bool) -> Result<()> {
     if !dry_run {
         return Err("only archive --dry-run is supported".into());
     }
-    // Take the existing shared activity lock without creating a workspace or migrating it.
+    // Coordinate with restore even on old workspaces without a lock file.
     let lock = h
         .dir
         .parent()
         .ok_or("missing workspace parent")?
+        .canonicalize()?
         .join(format!(".activity-{}", canonical::digest(h.ws.as_str())));
     check(&lock)?;
-    let guard = File::open(lock)?;
+    let guard = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock)?;
     guard
         .try_lock_shared()
         .map_err(|_| "workspace restore or migration in progress")?;

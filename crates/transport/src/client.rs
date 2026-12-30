@@ -8,6 +8,31 @@ pub enum Lane {
     Quic,
     Https,
 }
+/// Classification of a completed transport call, independent of lane.
+/// Committed means the hub confirmed success, not that an assistant acted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportOutcome {
+    NotAdmitted,
+    Rejected,
+    Committed,
+    Uncertain,
+}
+
+pub fn transport_outcome<T>(result: &Result<T>) -> TransportOutcome {
+    match result {
+        Ok(_) => TransportOutcome::Committed,
+        Err(Failure::Offline | Failure::Busy) => TransportOutcome::NotAdmitted,
+        Err(Failure::Uncertain(_) | Failure::TooLarge) => TransportOutcome::Uncertain,
+        Err(_) => TransportOutcome::Rejected,
+    }
+}
+
+// Once a write has started a dropped response cannot prove non-admission.
+pub(crate) fn sent_failure(lane: &str) -> Failure {
+    Failure::Uncertain(format!("{lane} response not confirmed"))
+}
+
 pub struct Transport {
     pub deadline: Duration,
     pub cooldown: Duration,
@@ -117,9 +142,10 @@ impl Network {
             failures: 0,
         })
     }
-    async fn quic(&mut self, bytes: &[u8]) -> Result<Reply> {
+    async fn quic(&mut self, bytes: &[u8], sent: &mut bool) -> Result<Reply> {
         #[cfg(test)]
         if let Some((hub, first)) = &mut self.drop_quic_reply {
+            *sent = true;
             let remote = Remote::Network(Some(self.credentials.certificate.clone()));
             let Reply::Room(value) = hub.clone().dispatch(remote, bytes.to_owned()).await else {
                 panic!("expected committed group")
@@ -150,10 +176,11 @@ impl Network {
         }
         let conn = self.connection.as_ref().ok_or(Failure::Offline)?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(connection_error)?;
+        *sent = true;
         send.write_all(bytes).await.map_err(|_| Failure::Offline)?;
         send.finish().map_err(|_| Failure::Offline)?;
         let data = recv.read_to_end(MAX).await.map_err(|_| Failure::Offline)?;
-        decode(&data)
+        decode(&data).map_err(|_| sent_failure("QUIC"))
     }
     async fn https(&self, bytes: Vec<u8>) -> Result<Reply> {
         #[cfg(test)]
@@ -183,14 +210,20 @@ impl Network {
             self.credentials.address.port()
         );
         let resp = self.http.post(url).body(bytes).send().await.map_err(|e| {
-            if offline_request(&e) {
+            if !e.is_connect() {
+                sent_failure("HTTPS")
+            } else if e.is_timeout() || offline_request(&e) {
                 Failure::Offline
             } else {
                 Failure::Auth
             }
         })?;
         if !resp.status().is_success() {
-            return Err(Failure::Auth);
+            return Err(if matches!(resp.status().as_u16(), 401 | 403) {
+                Failure::Auth
+            } else {
+                sent_failure("HTTPS")
+            });
         }
         let sse = resp
             .headers()
@@ -199,19 +232,19 @@ impl Network {
         let mut stream = resp.bytes_stream();
         let mut buf = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| Failure::Offline)?;
+            let chunk = chunk.map_err(|_| sent_failure("HTTPS"))?;
             if buf.len() + chunk.len() > MAX {
-                return Err(Failure::Protocol);
+                return Err(sent_failure("HTTPS"));
             }
             buf.extend_from_slice(&chunk);
         }
         if !sse {
-            return decode(&buf);
+            return decode(&buf).map_err(|_| sent_failure("HTTPS"));
         }
         let mut updates = vec![];
         for line in buf.split(|c| *c == b'\n') {
             if let Some(data) = line.strip_prefix(b"data:") {
-                updates.push(decode(data)?)
+                updates.push(decode(data).map_err(|_| sent_failure("HTTPS"))?)
             }
         }
         Ok(Reply::Page(updates))
@@ -663,15 +696,14 @@ impl Session {
             Op::Rotate => Some("rotation".into()),
             _ => None,
         };
+        // A new nonce cannot make a non-idempotent operation safe to reissue.
+        let retry_after_write = match &op {
+            Op::Room { request, .. } => server::pageable(request) || replayable(request),
+            Op::Send(_) => true,
+            _ => mutation.is_none(),
+        };
         let ambiguous = |e: Failure| match (&mutation, e) {
-            (
-                Some(id),
-                Failure::Offline
-                | Failure::Protocol
-                | Failure::Json(_)
-                | Failure::Io(_)
-                | Failure::Store(_),
-            ) => Failure::Uncertain(id.clone()),
+            (Some(id), Failure::Uncertain(_)) => Failure::Uncertain(id.clone()),
             (_, other) => other,
         };
         let mut fallback = false;
@@ -698,13 +730,14 @@ impl Session {
             return Err(Failure::Protocol);
         }
         let result = if let Some(path) = &self.local {
-            self.ipc_request(path, &data).await?
+            self.ipc_request(path, &data).await.map_err(ambiguous)?
         } else {
             let n = self.network.as_mut().ok_or(Failure::Protocol)?;
             if n.retry.is_some_and(|t| t > Instant::now()) {
                 n.https(data).await.map_err(ambiguous)?
             } else {
-                match timeout(self.policy.deadline, n.quic(&data)).await {
+                let mut sent = false;
+                match timeout(self.policy.deadline, n.quic(&data, &mut sent)).await {
                     Ok(Ok(reply)) => {
                         n.retry = None;
                         n.failures = 0;
@@ -721,13 +754,16 @@ impl Session {
                                     .min(Duration::from_secs(300)),
                         );
                         n.failures = n.failures.saturating_add(1);
+                        if sent && !retry_after_write {
+                            return Err(ambiguous(sent_failure("QUIC")));
+                        }
                         // Only the transport challenge changes. The signed envelope is stable.
                         body.nonce = MessageId::fresh();
                         body.at = now();
-                        fallback = true;
+                        fallback = sent;
                         n.https(sign(&body)?).await.map_err(|e| match &mutation {
-                            Some(id) => Failure::Uncertain(id.clone()),
-                            None => e,
+                            Some(id) if sent => Failure::Uncertain(id.clone()),
+                            _ => ambiguous(e),
                         })?
                     }
                     Ok(Err(e)) => return Err(ambiguous(e)),
@@ -761,9 +797,13 @@ impl Session {
                 source_channel,
                 target,
             })),
-            Reply::Conflict if fallback && mutation.is_some() => Err(ambiguous(Failure::Protocol)),
+            Reply::Conflict if fallback && mutation.is_some() => {
+                Err(ambiguous(sent_failure("QUIC")))
+            }
             Reply::Conflict => Err(Failure::Store(ctxbus_core::Error::Conflict)),
-            Reply::Rejected if fallback => Err(ambiguous(Failure::Protocol)),
+            Reply::Rejected if fallback && mutation.is_some() => {
+                Err(ambiguous(sent_failure("QUIC")))
+            }
             Reply::Rejected => Err(Failure::Protocol),
             r => Ok(r),
         }
@@ -912,6 +952,9 @@ impl EventStream<'_> {
                     return Err(Failure::Protocol);
                 }
                 durable_apply(&item)?;
+                if matches!(item, Update::Oversized { .. }) {
+                    return Err(Failure::TooLarge);
+                }
                 self.after_seq = item.seq();
                 count += 1;
             }
@@ -953,7 +996,7 @@ pub async fn probe_lanes(
             encode(&serde_json::json!({"body":body,"signature":signature}))
         };
         let udp = matches!(
-            timeout(Duration::from_secs(2), n.quic(&request()?)).await,
+            timeout(Duration::from_secs(2), n.quic(&request()?, &mut false)).await,
             Ok(Ok(Reply::Page(_)))
         );
         let https = matches!(
@@ -1279,8 +1322,23 @@ mod tests {
             for item in page["events"].as_array().unwrap() {
                 seen.push(item["seq"].as_u64().unwrap());
             }
-            for item in page["oversized"].as_array().unwrap() {
+            if let Some(item) = page["oversized"].get(0) {
                 assert_eq!(item["seq"], 14);
+                assert!(page["through_seq"].as_u64().unwrap() < 14);
+                assert!(page["next_after_seq"].is_null());
+                let retrieved = session
+                    .room_request(
+                        1,
+                        R::EventItem {
+                            seq: 14,
+                            expected_digest: item["expected_digest"].as_str().unwrap().into(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(retrieved["events"][0]["seq"], 14);
+                after = 14;
+                continue;
             }
             let Some(next) = page["next_after_seq"].as_u64() else {
                 break;
@@ -1323,9 +1381,9 @@ mod tests {
                 Ok(())
             })
             .await
-            .unwrap();
-        assert_eq!(delivered, seen);
-        assert_eq!(stream.after_seq(), 18);
+            .unwrap_err();
+        assert_eq!(delivered, (10..14).collect::<Vec<_>>());
+        assert_eq!(stream.after_seq(), 13);
     }
 
     #[tokio::test]

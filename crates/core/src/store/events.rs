@@ -468,7 +468,9 @@ impl Store {
         after: Seq,
         limit: usize,
     ) -> Result<EventPage> {
-        Ok(self.events_with_scope(id, room, after, limit, None)?.0)
+        Ok(self
+            .events_with_scope(id, room, after, limit, None, None)?
+            .0)
     }
     pub(super) fn events_with_scope(
         &self,
@@ -477,11 +479,15 @@ impl Store {
         after: Seq,
         limit: usize,
         mut oversized: Option<&mut Vec<Value>>,
+        item: Option<(Seq, &str)>,
     ) -> Result<(EventPage, AccessTier, Seq, u64)> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let (access, _, floor, revision) = blackboard::snapshot_scope(&tx, id, room)?;
         if !(1..=4096).contains(&limit) {
             return Err(Error::Invalid("page size"));
+        }
+        if item.is_some() && after < floor {
+            return Err(Error::Denied);
         }
         let after = after.max(floor);
         if after < counter(&tx, "archive_anchor_seq")? {
@@ -521,16 +527,24 @@ impl Store {
                 // Allow for two cancellation lists of up to 64 sequences
                 // each, receipt, budget and continuation metadata.
                 const BUDGET: usize = pages::PAGE_BYTES - 4096;
-                let bytes = json(&ev)?.len() + 1;
-                let cost = if bytes > BUDGET { 128 } else { bytes };
-                if used + cost > BUDGET {
+                let encoded = json(&ev)?;
+                let bytes = encoded.len();
+                if let Some((wanted, hash)) = item {
+                    if seq != wanted || canonical::digest(&encoded) != hash {
+                        return Err(Error::Conflict);
+                    }
+                    // Leave room inside the transport reassembly bound for metadata.
+                    if bytes > 8 * 1024 * 1024 {
+                        return Err(Error::Invalid("event exceeds retrieval limit"));
+                    }
+                } else if bytes + 1 > BUDGET {
+                    markers.push(object!({"seq":seq,"bytes":bytes,"expected_digest":canonical::digest(&encoded),"error":"item_too_large"}));
                     break;
-                }
-                used += cost;
-                if bytes > BUDGET {
-                    markers.push(object!({"seq":seq,"bytes":bytes,"error":"item_too_large"}));
-                    page.through_seq = seq;
-                    continue;
+                } else {
+                    used += bytes + 1;
+                    if used > BUDGET {
+                        break;
+                    }
                 }
             }
             page.through_seq = seq;
@@ -538,6 +552,9 @@ impl Store {
         }
         drop(rows);
         drop(stmt);
+        if item.is_some() && page.events.is_empty() {
+            return Err(Error::Denied);
+        }
         if let (Some(first), Some(last)) = (page.events.first(), page.events.last()) {
             self.session.record(
                 &tx,

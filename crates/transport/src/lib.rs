@@ -336,6 +336,36 @@ mod tests {
         else {
             panic!("missing page")
         };
+        let mut hw = hardware();
+        hw.cpu_score = 0;
+        hw.cpu_bench_verified = false;
+        let beat = Report {
+            hardware: hw,
+            benchmark: None,
+            ram_avail_mb: 1024,
+            load_pct: 1.,
+            applied_seq: 1,
+            epoch: 1,
+        };
+        assert!(matches!(
+            call(Op::Beat(Box::new(beat))).await,
+            Reply::Beat(_)
+        ));
+        assert!(matches!(
+            call(room(store::RoomRequest::Ack {
+                seq: 1,
+                receipt: None
+            }))
+            .await,
+            Reply::Room(_)
+        ));
+        assert!(
+            !fixtures::raw(&dir)
+                .prepare("SELECT 1 FROM sync_cursors WHERE peer_id='member' AND applied_seq>0")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
         let receipt = page["page_receipt"].as_str().unwrap();
         let ack = || {
             room(store::RoomRequest::AckPage {

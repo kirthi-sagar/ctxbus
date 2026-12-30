@@ -215,6 +215,9 @@ pub(super) async fn collect_pages(
             {
                 return Err("snapshot changed during pagination, retry".into());
             }
+            if v["incomplete"] == true {
+                result["incomplete"] = json!(true);
+            }
             result["next_after_key"] = v["next_after_key"].clone();
             v
         } else {
@@ -222,7 +225,8 @@ pub(super) async fn collect_pages(
                 break;
             };
             let v = read(R::Events { after, limit: 32 }).await?;
-            if v["through_seq"].as_u64().is_none_or(|n| n <= after)
+            if (v["through_seq"].as_u64().is_none_or(|n| n <= after)
+                && v["oversized"].as_array().is_none_or(|a| a.is_empty()))
                 || v["snapshot_required"] == true
             {
                 return Err("history changed during pagination, retry".into());

@@ -1404,16 +1404,24 @@ fn relay_after_message_ack_and_operator_orphan_recovery() {
             peer_id: PeerId::new("T2").unwrap(),
             now_ms: 1000,
         };
+        let page = db
+            .room_request(
+                &a,
+                RoomRequest::Events {
+                    after: 0,
+                    limit: 10,
+                },
+            )
+            .unwrap();
         db.room_request(
             &a,
-            RoomRequest::Events {
-                after: 0,
-                limit: 10,
+            RoomRequest::AckPage {
+                seq,
+                page_receipt: page["page_receipt"].as_str().unwrap().into(),
+                receipt: None,
             },
         )
         .unwrap();
-        db.room_request(&a, RoomRequest::Ack { seq, receipt: None })
-            .unwrap();
     }
     h.ok(&["--as-peer", "T1", "work", "mark", &n]);
     assert!(preview.next().contains(&format!("seq={n} claimable_work")));
@@ -2824,7 +2832,13 @@ fn operator_recovery_and_archive_preview_are_read_only() {
     let dir = h.root().join("local");
     let db = dir.join("bus.db");
     let before = fs::read(&db).unwrap();
+    let lock = h.root().join(format!(
+        ".activity-{}",
+        ctxbus_core::canonical::digest("local")
+    ));
+    fs::remove_file(&lock).unwrap();
     let plan = h.ok(&["--operator", "archive", "--through", "1", "--dry-run"]);
+    assert!(lock.exists());
     assert_eq!(plan["event_count"], 1);
     assert_eq!(plan["dry_run"], true);
     assert!(

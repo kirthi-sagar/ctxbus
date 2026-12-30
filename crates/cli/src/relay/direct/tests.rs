@@ -211,7 +211,7 @@ async fn roundtrip(
             delivery.observe(&mut src, &row).await.unwrap();
             assert_eq!(
                 phase_of(&delivery.entries[&key(&room, bell)]),
-                "acknowledged"
+                "room_progress_observed"
             );
             assert_eq!(
                 src.get(R::Journal {
@@ -559,8 +559,12 @@ async fn legacy_ack_does_not_suppress_mark_or_expired_generation() {
         d = open(&h, &b.peer_id, &o).unwrap();
         assert!(d.next(&mut src, &room, seq, 6).await.unwrap().is_none());
         if generation == 0 {
+            assert_eq!(d.scan.get(&room), Some(&seq));
+            // Force a periodic sweep rather than relying on the startup sweep.
+            d.ticks.insert(room.clone(), 14);
             // Fixture time is 1000ms. The relay uses the real clock, so this lease has expired.
             db.room_request(&b, work(store::WorkAction::Claim)).unwrap();
+            assert!(d.next(&mut src, &room, seq, 6).await.unwrap().is_none());
         }
     }
     assert_eq!(pane.enters.get(), 2);
@@ -691,5 +695,59 @@ fn restored_history_past_old_head_cannot_reuse_direct_journal() {
             live["recovery_incarnation"].as_str().unwrap()
         )
         .is_err()
+    );
+}
+
+#[test]
+fn work_compaction_requires_positive_evidence_and_preserves_ambiguity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = home(tmp.path());
+    let room = fixtures::room();
+    let o = options(&[]);
+    let mut d = open(&h, &root(), &o).unwrap();
+    let id = |seq| {
+        key(
+            &room,
+            Bell {
+                generation: Some(1),
+                ..Bell::message(seq)
+            },
+        )
+    };
+    for (i, p) in [
+        "submitted",
+        "room_progress_observed",
+        "acknowledged",
+        "pasted",
+        "submitted",
+        "submitted",
+    ]
+    .iter()
+    .enumerate()
+    {
+        d.entries
+            .insert(id(i as u64 + 1), (room.clone(), vec![(p.to_string(), 1)]));
+    }
+    assert!(d.retire_work(
+        &room,
+        1,
+        &[
+            json!({"seq":2,"generation":1,"state":"completed"}),
+            json!({"seq":3,"generation":2}),
+            json!({"seq":4,"generation":2}),
+            json!({"seq":5,"generation":1,"state":"claimed"})
+        ]
+    ));
+    for seq in 1..=6 {
+        assert_eq!(d.entries.contains_key(&id(seq)), seq >= 4);
+    }
+    d.scan.insert(room.clone(), 6);
+    d.save().unwrap();
+    drop(d);
+    assert!(open(&h, &root(), &o).is_err());
+    let cleared = options(&["--clear-pending-paste"]);
+    assert_eq!(
+        open(&h, &root(), &cleared).unwrap().scan.get(&room),
+        Some(&6)
     );
 }
