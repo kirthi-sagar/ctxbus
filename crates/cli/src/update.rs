@@ -12,7 +12,7 @@ pub fn tag(s: &str) -> std::result::Result<String, String> {
     if version(s).is_some() {
         Ok(s.to_owned())
     } else {
-        Err("expected a release tag such as v0.10.0".into())
+        Err("expected a release tag such as v0.11.0".into())
     }
 }
 
