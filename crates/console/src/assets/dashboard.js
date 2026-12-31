@@ -189,9 +189,10 @@ function overview(){
 }
 function kv(k,v){return div('kv',muted(k),code(v))}
 function empty(label,body,glyph){return div('empty',div('tile purple',icon(glyph)),el('strong','',label),muted(body))}
-async function* frames(body){
+async function* frames(body,heartbeat){
  let buffer="", data=[], type="", id=cursor;
  for await(const text of body.pipeThrough(new TextDecoderStream())){
+   heartbeat();
    buffer+=text;
    let end;
    while((end=buffer.search(/[\r\n]/))>=0){
@@ -227,9 +228,23 @@ function reset(){
  dismiss();
  for(const selector of ['header','nav','#tools','#announce','main'])$(selector).replaceChildren();
 }
+let connection=new AbortController(), lastSynced='never';
+function disconnect(owner){
+ if(owner!==connection||owner.signal.aborted||session.signal.aborted)return;
+ owner.abort();
+ offline=true;
+ const resume=cursor;
+ reset();
+ cursor=resume;
+ document.title='ctxbus · Disconnected';
+ $('header').append(badge('Disconnected','red',true));
+ main.append(div('notice amber','Last synced: '+lastSynced+'. Reconnecting… Inspect any pending action before retrying.'));
+}
+window.addEventListener('offline',()=>disconnect(connection));
 function expire(){
  if(session.signal.aborted)return;
  session.abort();
+ connection.abort();
  token=csrf=null;
  sessionStorage.removeItem('session');
  reset();
@@ -238,8 +253,9 @@ function expire(){
   el('p','','Run ctxbus --operator console rotate on the hub and open the new private link.')));
 }
 async function request(path,payload){
+ const owner=connection;
  const headers={Authorization:'Bearer '+token};
- const init={headers,signal:session.signal,cache:'no-store',redirect:'error'};
+ const init={headers,signal:owner.signal,cache:'no-store',redirect:'error'};
  if(payload!==undefined)init.method='POST';
  if(payload){
   headers['Content-Type']='application/json';
@@ -247,20 +263,21 @@ async function request(path,payload){
   init.body=JSON.stringify(payload);
  }
  if(path===base+'stream'&&cursor)headers['Last-Event-ID']=cursor;
- // Keep the stream on the session signal. Detach only a denied response
+ // Keep the stream on the connection signal. Detach only a denied response
  // so its structured reason survives the immediate abort of all other reads.
  const stream=path===base+'stream';
  const controller=new AbortController();
  const cancel=()=>controller.abort();
- session.signal.throwIfAborted();
+ owner.signal.throwIfAborted();
  if(!stream){
   init.signal=controller.signal;
-  session.signal.addEventListener('abort',cancel,{once:true});
+  owner.signal.addEventListener('abort',cancel,{once:true});
  }
+ const deadline=setTimeout(()=>disconnect(owner),15000);
  try{
   const response=await fetch(path,init);
   if([401,403,410].includes(response.status)){
-   session.signal.removeEventListener('abort',cancel);
+   owner.signal.removeEventListener('abort',cancel);
    expire();
    if(response.status===403&&!stream){
     const timeout=setTimeout(cancel,2000);
@@ -271,13 +288,20 @@ async function request(path,payload){
    throw Error('access_denied');
   }
   if(!response.ok){
+   if(response.status>=500||response.status===429)disconnect(owner);
    const failure=await response.json().catch(()=>({}));
    throw Object.assign(Error(failure.message||'Hub unavailable'),{code:failure.code});
   }
   if(stream)return response.body;
-  return await response.json();
+  const result=await response.json();
+  owner.signal.throwIfAborted();
+  return result;
+ }catch(e){
+  if(e.code==null)disconnect(owner);
+  throw e;
  }finally{
-  session.signal.removeEventListener('abort',cancel);
+  clearTimeout(deadline);
+  owner.signal.removeEventListener('abort',cancel);
  }
 }
 function problem(e){
@@ -335,6 +359,7 @@ async function refresh(change){
  const old=state;
  if(old&&old.recovery_incarnation!==next.recovery_incarnation)reset();
  state=next;
+ lastSynced=new Date().toLocaleString();
  if(selected&&dialog.open&&old?.policy_revision!==state.policy_revision)dismiss();
  if(selected&&!state.rooms.some(r=>r.id===selected)){go(view);return}
  const domains={Assistants:['peers'],Reviews:['approvals','patches'],Work:['work'],Operations:['activity']};
@@ -348,13 +373,22 @@ async function refresh(change){
 }
 async function live(){
  if(!token)return expire();
- csrf=(await request('/session',null)).csrf;
- sessionStorage.setItem('session',token);
  while(!session.signal.aborted){
+  const owner=connection=new AbortController();
+  let timer;
+  const heartbeat=()=>{
+   clearTimeout(timer);
+   timer=setTimeout(()=>disconnect(owner),20000);
+  };
   try{
-   if(!state)await refresh();
+   if(!csrf){
+    csrf=(await request('/session',null)).csrf;
+    sessionStorage.setItem('session',token);
+   }
    const body=await request(base+'stream');
-   for await(const frame of frames(body)){
+   heartbeat();
+   for await(const frame of frames(body,heartbeat)){
+    owner.signal.throwIfAborted();
     if(frame.type!=='invalidate')continue;
     const change=JSON.parse(frame.data);
     offline=false;
@@ -364,15 +398,22 @@ async function live(){
     if(state?.recovery_incarnation===change.recovery_incarnation)cursor=frame.id;
    }
   }catch{if(session.signal.aborted)return}
-  offline=true;
-  if(state)topbar();else main.textContent='Reconnecting…';
+  finally{clearTimeout(timer);disconnect(owner)}
+  if(session.signal.aborted)return;
   await new Promise(done=>setTimeout(done,2000));
  }
 }
 
 const roomName=r=>r.room_label?r.room_label+' · '+r.id:r.id;
+function hazardNotice(counts){
+ const {uncertain_effects:u,reconciliation_required:r,inaccessible_uncertain_effects:x,inaccessible_reconciliation_required:y}=counts;
+ if(![u,r,x,y].every(Number.isSafeInteger))return div('notice amber','Workspace risk counts unavailable');
+ if(!u&&!r)return div('notice green',icon('shield'),'No uncertain effects or required reconciliations');
+ return div('notice red',icon('alert'),'Inspect before retrying. Accessible: '+(u-x)+' uncertain effects, '+(r-y)+' requiring reconciliation. Outside access: '+x+' uncertain effects, '+y+' requiring reconciliation.');
+}
 function alerts(){
  const group=div('alerts');
+ if(state.execution_counts.uncertain_effects||state.execution_counts.reconciliation_required)group.append(hazardNotice(state.execution_counts));
  for(const message of state.alerts)group.append(div('notice amber',icon('alert'),message));
  if(state.global_hold)group.append(div('notice red',icon('pause'),'Global HOLD active'));
  return group;
@@ -419,9 +460,10 @@ function readView(ticket){
 function fact(room,f){
  const panel=card(band(title(f.fact_key),line(f.pinned&&icon('pin'),f.pinned&&'Pinned',badge(f.status))),
   muted('Version '+f.version+' · '+f.updated_by_peer+' · Seq '+f.updated_by_seq));
- if(!f.conflict_set?.length)panel.append(el('pre','',JSON.stringify(f.value_json,null,2)));
+ if(!f.conflict_set?.length)panel.append(el('pre','',f.value_raw_json??'Exact value unavailable'));
+ else if(f.conflict_set.some(c=>!c.deleted&&typeof c.value_raw_json!=='string'))panel.append(div('notice amber','Exact conflict values unavailable. Refresh before choosing.'));
  else panel.append(div('pair',...f.conflict_set.map(c=>{
-  const value=c.deleted?'Deletion':JSON.stringify(c.value_json,null,2);
+  const value=c.deleted?'Deletion':c.value_raw_json;
   const label='Keep '+c.origin_peer_id;
   return div('sibling',title(c.origin_peer_id),el('pre','',value),code(c.conflict_id),
    button(label,()=>modal(label+'?',roomName(room)+' · '+f.fact_key,el('pre','',value),
@@ -454,8 +496,7 @@ function work(ticket){
  const summary=div('section'),items=card(title('Work items and execution intents'));
  main.append(summary,items);
  listing(ticket,'work',items,['room_id','generation','delivery_mode','effect_class','attempt_state','process_state'],{},p=>{
-  const n=p.summary.uncertain_effects;
-  summary.append(counts(p.summary),div('notice '+(n?'red':'green'),icon('shield'),n?n+' uncertain effects · inspect before retrying':'No uncertain effects'),
+  summary.append(counts(p.summary),hazardNotice(p.summary),
    card(title('Inbox messages'),muted(p.inbox_summary.queued+' queued · '+p.inbox_summary.running+' running'+(p.inbox_summary.has_more?' · partial list':'')),
    ...p.inbox.map(i=>metadata(i,['room','from','peer','id']))));
  });
@@ -502,7 +543,7 @@ function health(ticket){
  page('health',{},ticket,h=>hub.replaceChildren(title('Hub health'),kv('Mode',h.mode),kv('Active',h.active),
   kv('Healthy peers',h.peer_summary.healthy+' / '+h.peer_summary.active),kv('WAL bytes',String(h.wal_bytes)),kv('Pending frames',String(h.pending_frames))));
  page('recovery',{},ticket,r=>recovery.replaceChildren(title('Recovery'),kv('Archive anchor',r.archive_anchor_seq),code(r.archive_anchor_hash),
-  kv('Epoch',r.coordinator_epoch),kv('Policy revision',state.policy_revision),kv('Uncertain effects',String(r.uncertain_effects)),
+  kv('Epoch',r.coordinator_epoch),kv('Policy revision',state.policy_revision),hazardNotice(r),
   muted('Inspect with the operator CLI. Restore and reconcile there.'),code('ctxbus --operator recovery list')));
 }
 

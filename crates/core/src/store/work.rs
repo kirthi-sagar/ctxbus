@@ -14,6 +14,16 @@ pub enum WorkAction {
 }
 
 const LEASE_MS: i64 = 60_000;
+
+// One revision per committed work operation, including changes with no event
+// or journal row. The same transaction rolls the increment back on failure.
+pub(super) fn bump_work_revision(tx: &Transaction<'_>, now_ms: i64) -> Result<()> {
+    let next = events::count(tx, "work_revision")?
+        .checked_add(1)
+        .ok_or(Error::Overflow)?;
+    set_meta(tx, "work_revision", checked(next)?, now_ms)
+}
+
 // Both non-runner modes route external requests through the manual approval queue.
 pub(super) fn supported(mode: &str, effect: &str) -> bool {
     matches!(
@@ -245,7 +255,11 @@ fn transition(
 
     let mut secret = None;
     match action {
-        Mark => return Ok(w.view(a)),
+        Mark => {
+            // Submit also inserts its intent and any approval in this transaction.
+            bump_work_revision(tx, a.now_ms)?;
+            return Ok(w.view(a));
+        }
         Claim => {
             if operator::held(tx, &name)? {
                 return Err(Error::Held);
@@ -354,6 +368,7 @@ fn transition(
             params![w.state, a.now_ms, n],
         )?;
     }
+    bump_work_revision(tx, a.now_ms)?;
     let mut result = w.view(a);
     if let Some(key) = secret {
         result["lease_token"] = object!(key);
@@ -419,6 +434,7 @@ impl Store {
                 json(&record)?,
                 a.now_ms,
             )?;
+            bump_work_revision(tx, a.now_ms)?;
             Ok(record)
         })
     }

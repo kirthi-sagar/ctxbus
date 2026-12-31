@@ -506,6 +506,7 @@ impl Runner<'_> {
                 params![self.attempt, self.seq],
             )?;
         }
+        work::bump_work_revision(tx, a.now_ms)?;
         tx.execute("UPDATE execution_intents SET attempt_state=?1,process_state=?2,updated_at_ms=?3 WHERE seq=?4",params![self.attempt,self.process,a.now_ms,self.seq])?;
         tx.execute("INSERT INTO delivery_journal(workspace_id,room_id,seq,peer_id,mode,phase,detail,taint_level,created_at_ms) VALUES(?1,?2,?3,?4,'runner',?5,?6,(SELECT taint_level FROM context_events WHERE seq=?3),?7)",params![ws,name,self.seq,id,self.attempt,detail,a.now_ms])?;
         Ok(object!({"seq":self.seq,"attempt_state":self.attempt,"process_state":self.process}))

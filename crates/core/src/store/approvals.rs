@@ -174,6 +174,7 @@ impl Store {
                     a.now_ms
                 ],
             )?;
+            work::bump_work_revision(tx, a.now_ms)?;
             journal(tx, a, &name, seq, "patch_staged", &patch_sha256)?;
             Ok(object!({"seq":seq,"state":"staged","patch_sha256":patch_sha256}))
         })
@@ -413,6 +414,7 @@ impl Store {
                 DECIDE,
                 params![seq, state, p.peer_id.as_str(), note, a.now_ms],
             )?;
+            work::bump_work_revision(tx, a.now_ms)?;
             journal(tx, a, &room, seq, state, &note)?;
             Ok(object!({"seq":seq,"state":state,"payload_digest":expected}))
         })
@@ -461,6 +463,7 @@ impl Store {
                 "UPDATE staged_patches SET state=?2,reviewer=?3,decided_at_ms=?4 WHERE seq=?1",
                 params![seq, state, p.peer_id.as_str(), a.now_ms],
             )?;
+            work::bump_work_revision(tx, a.now_ms)?;
             journal(tx, a, &room, seq, phase, &note)?;
             Ok(object!({"seq":seq,"state":state,"patch_sha256":sha}))
         })

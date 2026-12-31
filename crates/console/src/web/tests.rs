@@ -191,6 +191,7 @@ async fn hashed_air_gap() {
         "wss://",
         "websocket",
         "innerhtml",
+        "localstorage",
         "outerhtml",
         "document.write",
         "eval(",
@@ -441,7 +442,32 @@ async fn dashboard_rotation_expires_old_links_and_csrf() {
         listener.check_at(&old, false, expired),
         Err(StatusCode::GONE)
     );
+    let response = stream(
+        State(s.clone()),
+        old.clone(),
+        Query(Cursor { after_seq: 0 }),
+    )
+    .await
+    .unwrap();
+    let mut frames = response.into_body().into_data_stream();
+    assert!(frames.next().await.is_some());
     let rotated = s.rotate().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), frames.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        stream(
+            State(s.clone()),
+            old.clone(),
+            Query(Cursor { after_seq: 0 })
+        )
+        .await
+        .unwrap_err(),
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(listener.token(), rotated);
     assert_eq!(listener.check(&old, false), Err(StatusCode::UNAUTHORIZED));
     let mut fresh = headers(&s);
@@ -555,35 +581,7 @@ async fn dashboard_workspace_and_room_tasks_are_separate() {
     s.board
         .0
         .execute(Priority::P1, |db, a| {
-            let id = MessageId::fresh();
-            let event = Envelope {
-                envelope_version: "2.0".into(),
-                message_id: id,
-                idempotency_key: id.to_string(),
-                correlation_id: CorrelationId::new("scope")?,
-                workspace_id: WorkspaceId::default(),
-                from_room: "A:a".parse()?,
-                to_room: "A:a".parse()?,
-                target_peer_id: None,
-                origin_peer_id: a.peer_id.clone(),
-                delivery_mode: DeliveryMode::Auto,
-                access_tier: AccessTier::Admin,
-                taint_level: TaintLevel::InternalAgent,
-                event_kind: EventKind::UserInput,
-                relation: None,
-                hop_count: 0,
-                max_hops: 6,
-                observed_seq: 0,
-                coordinator_epoch: a.coordinator_epoch,
-                fencing_token: None,
-                affected_paths: vec![],
-                external_ref: None,
-                payload: Payload {
-                    text: "review".into(),
-                    ..Default::default()
-                },
-                signature: "fixture".into(),
-            };
+            let event = work_event(a)?;
             db.commit_scheduled(a, &event, |_, _, _| true)?;
             db.operator_hold(a, Some(&"B:b".parse()?), true)?;
             Ok(())
@@ -655,6 +653,7 @@ async fn versioned_metadata_room_pages_and_stream() {
         }
         if route.ends_with("facts") {
             assert_eq!(v["facts"][0]["value_json"], "hello");
+            assert_eq!(v["facts"][0]["value_raw_json"], r#""hello""#);
         }
     }
     let raw = http(
@@ -674,7 +673,9 @@ async fn versioned_metadata_room_pages_and_stream() {
     assert_eq!(v["head_seq"], "4");
     assert_eq!(v["recovery_incarnation"], overview["recovery_incarnation"]);
     assert_eq!(list(&v, "room_ids").len(), 2);
-    assert_eq!(v.as_object().unwrap().len(), 4);
+    assert_eq!(v.as_object().unwrap().len(), 5);
+    assert_eq!(v["work_revision"], "0");
+    assert_eq!(overview["work_revision"], "0");
     let mut next = overview.clone();
     next["rooms"][0]["seq"] = json!("5");
     assert_eq!(invalidation(&overview, &next).room_ids, vec!["local:A:a"]);
@@ -755,4 +756,109 @@ async fn overview_alerts_are_current_conditions() {
         assert_eq!(list(&overview, "alerts").contains(&json!("T0 • held")), on);
         assert!(list(&overview, "alerts").contains(&json!("1 unresolved conflicts")));
     }
+}
+
+fn work_event(a: &CommitAuthority) -> ctxbus_core::Result<Envelope> {
+    let id = MessageId::fresh();
+    let event = Envelope {
+        envelope_version: "2.0".into(),
+        message_id: id,
+        idempotency_key: id.to_string(),
+        correlation_id: CorrelationId::new("scope")?,
+        workspace_id: WorkspaceId::default(),
+        from_room: "A:a".parse()?,
+        to_room: "A:a".parse()?,
+        target_peer_id: None,
+        origin_peer_id: a.peer_id.clone(),
+        delivery_mode: DeliveryMode::Auto,
+        access_tier: AccessTier::Admin,
+        taint_level: TaintLevel::InternalAgent,
+        event_kind: EventKind::UserInput,
+        relation: None,
+        hop_count: 0,
+        max_hops: 6,
+        observed_seq: 0,
+        coordinator_epoch: a.coordinator_epoch,
+        fencing_token: None,
+        affected_paths: vec![],
+        external_ref: None,
+        payload: Payload {
+            text: "review".into(),
+            ..Default::default()
+        },
+        signature: "fixture".into(),
+    };
+    Ok(event)
+}
+
+#[tokio::test]
+async fn lease_changes_invalidate_work_without_advancing_head() {
+    use store::{RoomRequest, WorkAction};
+    let (_dir, s, _) = setup();
+    let seq = s
+        .board
+        .0
+        .execute(Priority::P1, |db, a| {
+            Ok(db.commit(a, &work_event(a)?, |_, _, _| true)?.seq)
+        })
+        .await
+        .unwrap();
+    let change = |action, token| {
+        s.board.0.execute(Priority::P1, move |db, a| {
+            db.room_request(
+                a,
+                RoomRequest::Work {
+                    action,
+                    seq: Some(seq),
+                    token,
+                },
+            )
+        })
+    };
+    change(WorkAction::Mark, None).await.unwrap();
+    let response = stream(
+        State(s.clone()),
+        headers(&s),
+        Query(Cursor { after_seq: 0 }),
+    )
+    .await
+    .unwrap();
+    let mut frames = response.into_body().into_data_stream();
+    let parse = |data: axum::body::Bytes| -> Value {
+        let text = std::str::from_utf8(&data).unwrap();
+        serde_json::from_str(text.lines().find_map(|s| s.strip_prefix("data:")).unwrap()).unwrap()
+    };
+    let initial = parse(frames.next().await.unwrap().unwrap());
+    assert_eq!(initial["work_revision"], "1");
+    let lease = change(WorkAction::Claim, None).await.unwrap();
+    let token = Some(lease["lease_token"].as_str().unwrap().to_owned());
+    let next = parse(
+        tokio::time::timeout(Duration::from_secs(5), frames.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(initial["head_seq"], next["head_seq"]);
+    assert_eq!(next["work_revision"], "2");
+    assert!(list(&next, "domains").contains(&json!("work")));
+    change(WorkAction::Renew, token.clone()).await.unwrap();
+    assert_eq!(get_json(&s, "/api/v1/work").await["work_revision"], "3");
+    change(WorkAction::Complete, token).await.unwrap();
+    assert_eq!(get_json(&s, "/api/v1/overview").await["work_revision"], "4");
+}
+
+#[test]
+fn raw_fact_digits_survive_wire_encoding() {
+    let mut page = json!({"facts":[{"value_json":{"id":9007199254740993_u64},"conflict_set":[{"conflict_id":"opaque","value_json":i64::MIN}]}]});
+    fact_strings(&mut page);
+    wire_ids(&mut page);
+    let response: Value = serde_json::from_str(&page.to_string()).unwrap();
+    let f = &response["facts"][0];
+    assert_eq!(f["value_raw_json"], r#"{"id":9007199254740993}"#);
+    assert_eq!(
+        f["conflict_set"][0]["value_raw_json"],
+        "-9223372036854775808"
+    );
+    assert_eq!(f["conflict_set"][0]["conflict_id"], "opaque");
 }

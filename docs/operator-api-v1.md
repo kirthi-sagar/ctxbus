@@ -37,6 +37,10 @@ The facts and events aliases accept `facts?room=...` and `events?room=...` with 
 
 Alerts are stateless, sorted current conditions. A waiting, stuck or held peer appears once per overview, as does a nonzero unresolved conflict count. Disappearing conditions drop out immediately. These are neither historical notifications nor ten-second batches. Inbox counts include retained terminal records. Work and intent counts overlap, and pending approvals, staged patches and uncertain effects describe subsets. Never sum them as independent jobs.
 
+Workspace overview, unfiltered work summary and recovery report workspace-wide `uncertain_effects` and `reconciliation_required`. The latter counts expired or fenced leases with an uncertain effect, a claimed external approval or a started runner. These counts can overlap. Subtract the corresponding `inaccessible_uncertain_effects` and `inaccessible_reconciliation_required` to obtain readable counts. Inaccessible hazards add no room, actor or content fields. Room summaries remain scoped to readable rows.
+
+Facts and conflict siblings include `value_raw_json` alongside `value_json`. Display this string directly as text to preserve integer digits. It represents the stored JSON value and does not preserve original input whitespace. The canonical write protocol still requires decimal strings for numbers outside its safe range. Select siblings by conflict ID.
+
 ## Stream and errors
 
 Use fetch with an Authorization header and a streaming UTF-8 decoder. A synthetic frame follows.
@@ -44,11 +48,15 @@ Use fetch with an Authorization header and a streaming UTF-8 decoder. A syntheti
 ```text
 id: 42
 event: invalidate
-data: {"recovery_incarnation":"demo-incarnation-A","head_seq":"42","domains":["overview","rooms","work","facts","events"],"room_ids":["demo:studio:paint"]}
+data: {"recovery_incarnation":"demo-incarnation-A","head_seq":"42","work_revision":"8","domains":["overview","rooms","work","facts","events"],"room_ids":["demo:studio:paint"]}
 
 ```
 
 A blank line dispatches a frame. Ignore comments, join data lines with newlines and retain the last event ID for reconnect. The header takes precedence over after_seq. IDs are head sequences and can repeat. The server polls metadata roughly every two seconds, coalesces changes and invalidates on reconnect even for an unchanged head. This is not a replay log. Refresh overview and affected domains, dropping inaccessible rooms. Fetch content only for the selected room. Domains may also include peers, activity, approvals, patches, health and recovery.
+
+Overview, work pages and invalidations carry a decimal string `work_revision`. Compare it within one recovery incarnation. Lease and decision changes can advance it without moving the head. Expiry alone can change hazard counts without moving either counter. Honor the work domain in both cases.
+
+Clear sensitive views on disconnect and show the last successful sync while reconnecting. Rotation closes existing streams. A new request with the old token returns 401. On 401, 403 or 410 discard the tab credential, clear rendered data and stop retries.
 
 Errors carry code and message, for example `{"code":"room_held","message":"Room held. Check HOLD before retrying."}`.
 
@@ -74,7 +82,7 @@ These are abbreviated response examples, with no production data. The room has o
   "global_hold":false,"alerts":[],"peer_summary":{"active":2,"healthy":2},
   "peers":[{"id":"T0","label":"Orchid","state":"idle","seq":"42"},{"id":"T1","label":"Sketch","state":"running","seq":"41"}],
   "rooms":[{"id":"demo:studio:paint","channel_kind":"topic","room_label":"Palette lab","member_count":2,"seq":"42","conflicts":0,"held":false,"room_hold":false}],
-  "execution_counts":{"inbox_messages":1,"work_items":0,"execution_intents":0,"pending_approvals":0,"staged_patches":0,"uncertain_effects":0}
+  "execution_counts":{"inbox_messages":1,"work_items":0,"execution_intents":0,"pending_approvals":0,"staged_patches":0,"uncertain_effects":0,"reconciliation_required":0,"inaccessible_uncertain_effects":0,"inaccessible_reconciliation_required":0}
 }
 ```
 
@@ -82,7 +90,7 @@ These are abbreviated response examples, with no production data. The room has o
 {
   "room_id":"demo:studio:paint","recovery_incarnation":"demo-incarnation-A",
   "seq":"42","policy_version":"2","next_after_key":null,"incomplete":false,"oversized":[],
-  "facts":[{"fact_key":"palette","value_json":{"accent":"violet"},"version":"2","status":"active","updated_by_peer":"T1","updated_by_seq":"41","pinned":true,"conflict_set":[]}]
+  "facts":[{"fact_key":"palette","value_json":{"accent":"violet"},"value_raw_json":"{\"accent\":\"violet\"}","version":"2","status":"active","updated_by_peer":"T1","updated_by_seq":"41","pinned":true,"conflict_set":[]}]
 }
 ```
 

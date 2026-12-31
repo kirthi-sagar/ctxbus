@@ -2121,7 +2121,7 @@ fn execution_totals_distinguish_inbox_and_intent_states() {
     assert_eq!(view["task_summary"]["queued"], 1);
     assert_eq!(
         view["execution_counts"],
-        serde_json::json!({"inbox_messages":3,"work_items":2,"execution_intents":2,"pending_approvals":1,"staged_patches":1,"uncertain_effects":1})
+        serde_json::json!({"inbox_messages":3,"work_items":2,"execution_intents":2,"pending_approvals":1,"staged_patches":1,"uncertain_effects":1,"reconciliation_required":0,"inaccessible_uncertain_effects":0,"inaccessible_reconciliation_required":0})
     );
 }
 
@@ -2156,6 +2156,9 @@ fn approved_external_action_has_only_one_claim_generation() {
         }
         b.now_ms += 61000;
         a.now_ms = b.now_ms;
+        let counts = &db.operator_overview(&a).unwrap()["execution_counts"];
+        assert_eq!(counts["reconciliation_required"], 1);
+        assert_eq!(counts["inaccessible_reconciliation_required"], 0);
         let info = db.room_request(&b, R::Explain { seq }).unwrap();
         assert_eq!(info["work"]["claimable"], false);
         assert_eq!(info["work"]["state"], "reconciliation_required");
@@ -2495,4 +2498,77 @@ fn enrollment_and_scoped_invites_change_only_checkpoint_policy() {
         );
         assert!(!after.to_string().contains(&canonical::digest(token.0)));
     }
+}
+
+#[test]
+fn private_hazards_only_contribute_aggregate_counts() {
+    let (_dir, mut db, mut root) = fixture();
+    let a = join(&mut db, &root, "A", "A:a");
+    let b = join(&mut db, &root, "B", "A:a");
+    let dm = db.ensure_dm(&a, &b.peer_id).unwrap();
+    let scope = |request| R::InChannel {
+        channel: Some(dm.clone()),
+        request: Box::new(request),
+    };
+    let mut req = intent("read_only", "runner");
+    if let R::Submit { envelope, .. } = &mut req {
+        envelope.origin_peer_id = a.peer_id.clone();
+        envelope.to_room = dm.clone();
+        envelope.access_tier = AccessTier::Member;
+    }
+    let seq = db
+        .room_request_verified(&a, scope(req), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    assert!(matches!(
+        db.room_request(&root, R::Explain { seq }),
+        Err(Error::Denied)
+    ));
+    assert_eq!(
+        db.room_request(&b, R::Explain { seq }).unwrap()["room"],
+        dm.canonical()
+    );
+    db.room_request(
+        &b,
+        scope(R::ClaimOp {
+            seq,
+            claim_op_id: "claim".into(),
+            token_hash: canonical::digest("secret"),
+        }),
+    )
+    .unwrap();
+
+    db.room_request(
+        &b,
+        scope(R::RunnerState {
+            seq,
+            generation: 1,
+            token: "secret".into(),
+            attempt_state: "effect_uncertain".into(),
+            process_state: "lost".into(),
+            detail: String::new(),
+        }),
+    )
+    .unwrap();
+    let before = db.operator_overview(&root).unwrap();
+    assert_eq!(before["execution_counts"]["reconciliation_required"], 0);
+    root.now_ms += 61000;
+    let page = db.operator_work_page(&root, None, None, 10).unwrap();
+    assert_eq!(page["work_revision"], before["work_revision"]);
+    assert_eq!(page["items"], serde_json::json!([]));
+    assert!(!page.to_string().contains(&dm.canonical()));
+    for key in [
+        "uncertain_effects",
+        "inaccessible_uncertain_effects",
+        "reconciliation_required",
+        "inaccessible_reconciliation_required",
+    ] {
+        assert_eq!(page["summary"][key], 1, "{key}");
+    }
+    db.reconcile_work(&root, seq).unwrap();
+    let after = db.operator_overview(&root).unwrap();
+    assert_ne!(before["work_revision"], after["work_revision"]);
+    assert_eq!(after["execution_counts"]["uncertain_effects"], 0);
+    assert_eq!(after["execution_counts"]["reconciliation_required"], 0);
 }

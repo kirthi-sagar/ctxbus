@@ -28,7 +28,19 @@ struct ExecutionCounts {
     pending_approvals: u64,
     staged_patches: u64,
     uncertain_effects: u64,
+    reconciliation_required: u64,
+    inaccessible_uncertain_effects: u64,
+    inaccessible_reconciliation_required: u64,
 }
+
+// These sets overlap. A lost effect is immediately uncertain and can also
+// require reconciliation once the lease expires or its epoch is fenced.
+const HAZARDS: &str = "count(*) FILTER(WHERE i.attempt_state='effect_uncertain'),
+    count(*) FILTER(WHERE w.state IN ('claimed','running','cancellation_requested')
+        AND w.owner IS NOT NULL AND (w.epoch IS NOT :epoch OR coalesce(w.until_ms,0)<=:now)
+        AND (i.attempt_state='effect_uncertain'
+             OR (i.effect_class='external_approval' AND w.generation>0)
+             OR (i.delivery_mode='runner' AND i.process_state!='none')))";
 
 impl Store {
     /// Local operator directory without fetching notebook contents or tainting a session.
@@ -211,7 +223,7 @@ impl Store {
             }));
         }
         Ok(
-            object!({"summary":scope["execution_counts"],"inbox":scope["tasks"],"inbox_summary":scope["task_summary"],
+            object!({"work_revision":view["work_revision"],"summary":scope["execution_counts"],"inbox":scope["tasks"],"inbox_summary":scope["task_summary"],
             "items":items,"next_before_seq":next,"head_seq":view["head_seq"],"workspace_id":self.workspace}),
         )
     }
@@ -238,6 +250,7 @@ impl Store {
             [self.workspace.as_str()],
             |r| r.get(0),
         )?;
+        let work_revision = events::count(&tx, "work_revision")?;
         let mut totals = ExecutionCounts::default();
         let mut changes = vec![];
         for channel in rooms {
@@ -249,23 +262,43 @@ impl Store {
             let count:u64=tx.query_row("SELECT count(*) FROM shared_blackboard WHERE workspace_id=?1 AND room_id=?2 AND updated_by_seq>?3 AND visibility_tier>=?4 AND status='conflicted'",args,|r|r.get(0))?;
             conflicts += count;
             let inbox_messages=tx.query_row("SELECT count(*) FROM inbox_messages WHERE workspace_id=?1 AND target_room_id=?2 AND created_seq>?3",params![self.workspace.as_str(),name,floor],|r|r.get(0))?;
-            let counts=tx.query_row("SELECT count(*),count(i.seq),count(*) FILTER(WHERE d.state='pending'),count(*) FILTER(WHERE s.state='staged'),count(*) FILTER(WHERE i.attempt_state='effect_uncertain')
+            let counts=tx.query_row(&format!("SELECT count(*),count(i.seq),count(*) FILTER(WHERE d.state='pending'),count(*) FILTER(WHERE s.state='staged'),{HAZARDS}
               FROM work_items w LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
               LEFT JOIN approval_decisions d USING(workspace_id,room_id,seq)
               LEFT JOIN staged_patches s USING(workspace_id,room_id,seq)
-              WHERE w.workspace_id=?1 AND w.room_id=?2 AND w.seq>?3 AND w.visibility>=?4",args,|r|Ok(ExecutionCounts{inbox_messages,work_items:r.get(0)?,execution_intents:r.get(1)?,pending_approvals:r.get(2)?,staged_patches:r.get(3)?,uncertain_effects:r.get(4)?}))?;
+              WHERE w.workspace_id=:ws AND w.room_id=:room AND w.seq>:floor AND w.visibility>=:tier"),
+              rusqlite::named_params!{":ws":self.workspace.as_str(),":room":name,":floor":floor,":tier":acl.tier as u8,":epoch":a.coordinator_epoch,":now":a.now_ms},
+              |r|Ok(ExecutionCounts{inbox_messages,work_items:r.get(0)?,execution_intents:r.get(1)?,pending_approvals:r.get(2)?,staged_patches:r.get(3)?,uncertain_effects:r.get(4)?,reconciliation_required:r.get(5)?,..Default::default()}))?;
             totals.inbox_messages += counts.inbox_messages;
             totals.work_items += counts.work_items;
             totals.execution_intents += counts.execution_intents;
             totals.pending_approvals += counts.pending_approvals;
             totals.staged_patches += counts.staged_patches;
             totals.uncertain_effects += counts.uncertain_effects;
+            totals.reconciliation_required += counts.reconciliation_required;
             let pending:u64=tx.query_row("SELECT count(*) FROM pending_changelogs WHERE workspace_id=?1 AND receiver_room_id=?2 AND last_seq>?3 AND visibility_tier>=?4",args,|r|r.get(0))?;
             if pending > 0 {
                 changes.push(object!({"room":name,"pending":pending}));
             }
             notebooks.push(object!({"id":name,"room_label":display_label(&channel.label),"channel_kind":channel.channel_kind,"member_count":channel.member_count,"seq":seq,"policy_version":version,"journal_id":journal,"conflicts":count,"execution_counts":counts,"held":held(&tx,&name)?,"room_hold":meta(&tx,&format!("hold:{name}")).is_ok_and(|s|s=="1")}));
         }
+        // Only scalar hazard totals cross the room ACL boundary. Subtract the
+        // visible rows (including join and visibility checks) in this snapshot.
+        let (uncertain, reconcile): (u64, u64) = tx.query_row(
+            &format!("SELECT {HAZARDS} FROM execution_intents i
+                LEFT JOIN work_items w USING(workspace_id,room_id,seq)
+                WHERE i.workspace_id=:ws"),
+            rusqlite::named_params!{":ws":self.workspace.as_str(),":epoch":a.coordinator_epoch,":now":a.now_ms},
+            |r| Ok((r.get(0)?,r.get(1)?)),
+        )?;
+        totals.inaccessible_uncertain_effects = uncertain
+            .checked_sub(totals.uncertain_effects)
+            .ok_or(Error::Schema)?;
+        totals.inaccessible_reconciliation_required = reconcile
+            .checked_sub(totals.reconciliation_required)
+            .ok_or(Error::Schema)?;
+        totals.uncertain_effects = uncertain;
+        totals.reconciliation_required = reconcile;
         let summary = counts(&tx, &p, None)?;
         let mut tasks = vec![];
         let mut q=tx.prepare(&format!("SELECT i.message_id,i.target_room_id,i.target_peer_id,i.origin_peer_id,i.state,i.updated_at_ms,i.created_seq{ACTIVE} AND a.room_id=?3 ORDER BY i.created_seq LIMIT {TASK_PAGE}"))?;
@@ -356,7 +389,7 @@ impl Store {
             "workspace":self.workspace,"workspace_id":self.workspace,"recovery_incarnation":incarnation,
             "recovery_interlock":recovery["recovery_interlock"],"recovery_cutoff_seq":recovery["recovery_cutoff_seq"],"fenced_counts":recovery["fenced_counts"],
             "seq":head,"cursor":head,"head_seq":head,"archive_anchor_seq":anchor.seq,
-            "coordinator_epoch":a.coordinator_epoch,"epoch":a.coordinator_epoch,"policy_revision":revision,
+            "coordinator_epoch":a.coordinator_epoch,"epoch":a.coordinator_epoch,"policy_revision":revision,"work_revision":work_revision,
             "execution_counts":totals,"peer_summary":{"active":peers.len(),"healthy":healthy},
             "journal_id":journal_id,"mode":mode,"active":active,"global_hold":global_hold,
             "rooms":notebooks,"peers":peers,"task_summary":summary,"tasks":tasks,

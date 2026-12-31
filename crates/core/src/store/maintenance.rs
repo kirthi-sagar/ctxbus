@@ -203,6 +203,9 @@ impl Store {
             |r| r.get(0),
         )?;
         let leases = tx.execute("UPDATE work_items SET token_hash=NULL,until_ms=NULL,epoch=NULL WHERE token_hash IS NOT NULL", [])?;
+        if leases > 0 {
+            work::bump_work_revision(&tx, now)?;
+        }
         let resources = tx.execute(
             "UPDATE resource_leases SET expires_at_ms=0 WHERE expires_at_ms>0",
             [],

@@ -33,6 +33,7 @@ struct Access {
     token: String,
     csrf: String,
     created: Instant,
+    lifetime: tokio::sync::watch::Sender<()>,
 }
 impl Access {
     fn fresh() -> ctxbus_transport::Result<Self> {
@@ -40,6 +41,7 @@ impl Access {
             token: random_token()?,
             csrf: random_token()?,
             created: Instant::now(),
+            lifetime: tokio::sync::watch::channel(()).0,
         })
     }
 }
@@ -299,6 +301,7 @@ fn wire_ids(v: &mut Value) {
                                 | "version"
                                 | "policy_version"
                                 | "policy_revision"
+                                | "work_revision"
                         ))
                 {
                     *val = Value::String(val.to_string())
@@ -308,6 +311,22 @@ fn wire_ids(v: &mut Value) {
             }
         }
         _ => (),
+    }
+}
+// Serialize the original Rust values before a browser can round integer fields.
+fn fact_strings(page: &mut Value) {
+    fn annotate(entry: &mut Value) {
+        if let Some(value) = entry.get("value_json") {
+            entry["value_raw_json"] = Value::String(value.to_string());
+        }
+    }
+    if let Some(facts) = page.get_mut("facts").and_then(Value::as_array_mut) {
+        for fact in facts {
+            annotate(fact);
+            if let Some(entries) = fact.get_mut("conflict_set").and_then(Value::as_array_mut) {
+                entries.iter_mut().for_each(annotate);
+            }
+        }
     }
 }
 async fn api(
@@ -332,7 +351,7 @@ async fn api(
                     json!({"mode":v["mode"],"active":v["active"],"wal_bytes":v["wal_bytes"],"pending_frames":v["pending_frames"],"peer_summary":v["peer_summary"]})
                 }
                 Recovery => {
-                    json!({"archive_anchor_seq":v["archive_anchor_seq"],"archive_anchor_hash":v["archive_hash"],"uncertain_effects":v["execution_counts"]["uncertain_effects"]})
+                    json!({"archive_anchor_seq":v["archive_anchor_seq"],"archive_anchor_hash":v["archive_hash"],"uncertain_effects":v["execution_counts"]["uncertain_effects"],"reconciliation_required":v["execution_counts"]["reconciliation_required"],"inaccessible_uncertain_effects":v["execution_counts"]["inaccessible_uncertain_effects"],"inaccessible_reconciliation_required":v["execution_counts"]["inaccessible_reconciliation_required"]})
                 }
                 _ => unreachable!(),
             };
@@ -395,6 +414,9 @@ async fn api(
             .await
             .map_err(action_error)?,
     };
+    if matches!(resource, Facts) {
+        fact_strings(&mut result);
+    }
     wire_ids(&mut result);
     let Value::Object(mut fields) = result else {
         return Err(session_error(StatusCode::SERVICE_UNAVAILABLE));
@@ -462,7 +484,7 @@ async fn events(
     Query(q): Query<Cursor>,
 ) -> Result<Response, StatusCode> {
     s.check(&h, false)?;
-    subscribe(s, h, q, false)
+    subscribe(s, h, q, false).await
 }
 async fn stream(
     State(s): State<Session>,
@@ -470,12 +492,13 @@ async fn stream(
     Query(q): Query<Cursor>,
 ) -> Result<Response, StatusCode> {
     s.check(&h, false)?;
-    subscribe(s, h, q, true)
+    subscribe(s, h, q, true).await
 }
 #[derive(serde::Serialize)]
 struct Invalidation<'a> {
     recovery_incarnation: &'a str,
     head_seq: String,
+    work_revision: String,
     domains: Vec<&'static str>,
     room_ids: Vec<&'a str>,
 }
@@ -513,25 +536,42 @@ fn invalidation<'a>(old: &Value, v: &'a Value) -> Invalidation<'a> {
     if reset
         || old["archive_seq"] != v["archive_seq"]
         || old["epoch"] != v["epoch"]
-        || old["execution_counts"]["uncertain_effects"]
-            != v["execution_counts"]["uncertain_effects"]
+        || old["execution_counts"] != v["execution_counts"]
     {
         domains.push("recovery")
     }
     if reset || old["journal_id"] != v["journal_id"] {
         domains.extend(["activity", "approvals", "patches"]);
-        if !domains.contains(&"work") {
-            domains.push("work")
-        }
+    }
+    if !domains.contains(&"work")
+        && (old["work_revision"] != v["work_revision"]
+            || old["execution_counts"] != v["execution_counts"]
+            || old["journal_id"] != v["journal_id"])
+    {
+        domains.push("work")
     }
     Invalidation {
         recovery_incarnation: txt(v, "recovery_incarnation"),
         head_seq: v["head_seq"].to_string(),
+        work_revision: v["work_revision"].to_string(),
         domains,
         room_ids,
     }
 }
-fn subscribe(s: Session, h: HeaderMap, q: Cursor, versioned: bool) -> Result<Response, StatusCode> {
+async fn subscribe(
+    s: Session,
+    h: HeaderMap,
+    q: Cursor,
+    versioned: bool,
+) -> Result<Response, StatusCode> {
+    // Rotation drops the old sender, interrupting even a blocked poll or send.
+    let mut revoked = s
+        .access
+        .read()
+        .map_err(|_| StatusCode::UNAUTHORIZED)?
+        .lifetime
+        .subscribe();
+    s.check(&h, false)?;
     let _resume = h
         .get("last-event-id")
         .map(|v| {
@@ -542,37 +582,57 @@ fn subscribe(s: Session, h: HeaderMap, q: Cursor, versioned: bool) -> Result<Res
         })
         .transpose()?
         .unwrap_or(q.after_seq);
+    // Check durable operator access before committing the HTTP status. Never
+    // authorize a reconnect from a cached poll belonging to another session.
+    let deadline = Duration::from_secs(10);
+    let initial = tokio::select! {
+        _ = revoked.changed() => return Err(StatusCode::UNAUTHORIZED),
+        result = tokio::time::timeout(deadline, s.board.view(0)) => {
+            result.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.map_err(|e|action_error(e).0)?
+        }
+    };
+    s.check(&h, false)?;
     // Always invalidate on reconnect. A head ID alone cannot capture ACL or lease changes.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(2);
     let guard = s.clone();
     let headers = h.clone();
     tokio::spawn(async move {
-        let mut previous = Arc::new(Value::Null);
-        while !tx.is_closed() && s.check(&h, false).is_ok() {
-            let Ok(view) = s.poll().await else {
-                break;
-            };
-            if view != previous {
-                let event = Event::default().id(view["head_seq"].to_string());
-                let frame = if versioned {
-                    event
-                        .event("invalidate")
-                        .json_data(invalidation(&previous, &view))
-                } else {
-                    event.json_data(view.as_ref())
-                };
-                let Ok(event) = frame else { break };
-                if tx.send(Ok(event)).await.is_err() {
-                    break;
+        let send = async {
+            let mut previous = Arc::new(Value::Null);
+            let mut view = Arc::new(initial);
+            while !tx.is_closed() && s.check(&h, false).is_ok() {
+                if view != previous {
+                    let event = Event::default().id(view["head_seq"].to_string());
+                    let frame = if versioned {
+                        event
+                            .event("invalidate")
+                            .json_data(invalidation(&previous, &view))
+                    } else {
+                        event.json_data(view.as_ref())
+                    };
+                    let Ok(event) = frame else { break };
+                    if tx.send(Ok(event)).await.is_err() {
+                        break;
+                    }
+                    previous = view;
                 }
-                previous = view;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                // Keep-alive comments must not mask a stalled store.
+                let Ok(Ok(next)) = tokio::time::timeout(deadline, s.poll()).await else {
+                    break;
+                };
+                view = next;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await
+        };
+        tokio::select! {
+            _=revoked.changed()=>{},
+            _=tx.closed()=>{},
+            _=send=>{},
         }
     });
     Ok(
         Sse::new(ReceiverStream::new(rx).take_while(move |_| guard.check(&headers, false).is_ok()))
-            .keep_alive(KeepAlive::default())
+            .keep_alive(KeepAlive::default().interval(Duration::from_secs(5)))
             .into_response(),
     )
 }
