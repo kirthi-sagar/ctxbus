@@ -11,6 +11,23 @@ ctxbus release keygen --out release
 
 This creates `release.key` (64 lowercase hex characters, owner-only on Unix) and `release.pub` (JSON containing `public_key` and `key_id`). The ID is the first 16 lowercase hex characters of SHA-256 over the **raw public key bytes**. Distribute the public key independently. Authenticate it through a second channel before enrolling it. Protect both files with private directory permissions on Windows too.
 
+## Draft creation and recovery
+
+Both normal runs and manual `replace_assets` recovery require a successful `ci.yml` run whose head SHA exactly matches the checked-out tag commit. Packaging uses that commit. The publish job checks the tag again before upload.
+
+Use recovery only to replace assets on an existing, accessible draft for the selected tag. A missing draft, lookup error or published release stops recovery. It never creates a release. Recovery overwrites the three named archives and `SHA256SUMS`. It does not remove extra attachments. If the draft was signed earlier, withdraw both obsolete signature files before recovery and repeat the offline review and signing steps with fresh downloads.
+
+Before offline signing, both paths require a draft containing exactly these four nonempty assets, with `TAG` replaced by the selected tag.
+
+- `ctxbus-TAG-x86_64-unknown-linux-gnu.tar.gz`
+- `ctxbus-TAG-aarch64-apple-darwin.tar.gz`
+- `ctxbus-TAG-x86_64-pc-windows-msvc.zip`
+- `SHA256SUMS`
+
+The workflow downloads all assets into a fresh directory, compares the checksum file byte for byte with the one produced from the builds, runs strict SHA-256 verification, then checks the remote names and draft status again. A failed check after upload requires operator inspection. The workflow does not roll back uploads or publish the draft.
+
+Installer CI signs offline fixtures with disposable Ed25519 keys and replaces the public pin and matching ID only in temporary installer copies. These checks exercise verifier behavior independently of release signing.
+
 ## Sign a reviewed build
 
 1. On the connected release host, authenticate with draft access and download the draft archives into a fresh directory. Run from the intended GitHub repository.
@@ -38,11 +55,13 @@ The builder hashes the archives. The signer validates the manifest and key ID wi
 
 ```sh
 gh release upload v0.9.1 RELEASE_MANIFEST.json RELEASE_MANIFEST.sig
-gh release download v0.9.1 --pattern 'RELEASE_MANIFEST.*' --dir check
+test "$(gh release view v0.9.1 --json isDraft --jq .isDraft)" = true
+mkdir check
+gh release download v0.9.1 --dir check
+test "$(find check -mindepth 1 -maxdepth 1 | wc -l)" -eq 6
 cmp RELEASE_MANIFEST.json check/RELEASE_MANIFEST.json
 cmp RELEASE_MANIFEST.sig check/RELEASE_MANIFEST.sig
 test "$(gh release view v0.9.1 --json isDraft --jq .isDraft)" = true
-gh release download v0.9.1 --pattern '*.zip' --pattern '*.tar.gz' --pattern SHA256SUMS --dir check
 cmp SHA256SUMS check/SHA256SUMS
 (cd check && sha256sum --strict -c SHA256SUMS)
 gh release edit v0.9.1 --draft=false

@@ -36,7 +36,6 @@ jobs:
       - id: tag
         run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Require successful CI for the tagged commit
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.replace_assets) }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -136,20 +135,35 @@ jobs:
           for archive in "${archives[@]}"; do test -s "$archive"; done
           sha256sum "${archives[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            if [[ "$RECOVERY" != true ]]; then
-              echo "Release already exists. Use manual recovery only after reviewing existing assets." >&2
+          if [[ "$RECOVERY" == true ]]; then
+            draft=$(gh release view "$TAG" --json isDraft --jq .isDraft) || {
+              echo "Recovery requires an existing accessible draft for $TAG" >&2
               exit 1
-            fi
-            test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true || { echo "Recovery requires a draft" >&2; exit 1; }
+            }
+            test "$draft" = true || { echo "Recovery requires a draft" >&2; exit 1; }
             gh release upload "$TAG" "${archives[@]}" SHA256SUMS --clobber
+          elif gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists. Review the draft before manual recovery." >&2
+            exit 1
           else
             gh release create "$TAG" --draft --verify-tag --title "ctxbus $TAG" --generate-notes "${archives[@]}" SHA256SUMS
           fi
-          # Check the bytes GitHub serves, including after a recovery upload.
+          # Never filter downloads by suffix. Unexpected assets must fail the gate.
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
-          gh release download "$TAG" --dir verified --pattern '*.tar.gz' --pattern '*.zip' --pattern SHA256SUMS
-          cmp SHA256SUMS verified/SHA256SUMS
-          (cd verified && test "$(find . -type f | wc -l)" -eq 4 && sha256sum --strict -c SHA256SUMS)
-          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          mkdir verified
+          gh release download "$TAG" --dir verified
+          (
+            cd verified
+            shopt -s dotglob nullglob
+            entries=(*)
+            test "${#entries[@]}" -eq 4
+            for file in "${archives[@]}" SHA256SUMS; do
+              [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+            done
+            cmp ../SHA256SUMS SHA256SUMS
+            sha256sum --strict -c SHA256SUMS
+          )
+          # Recheck the remote inventory and draft state together after download.
+          gh release view "$TAG" --json isDraft,assets |
+            jq -e --args '(.isDraft == true) and (([.assets[].name] | sort) == ($ARGS.positional | sort))' "${archives[@]}" SHA256SUMS
           echo "Verified draft $TAG. Offline signing and operator review required before publication."

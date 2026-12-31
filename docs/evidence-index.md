@@ -12,8 +12,15 @@ These are local Git tags and their peeled commit IDs. Scope summarizes the sourc
 | v0.9.4 | `06fd4bb58a7de10bdb2d9f8d5148ff7d0b3c187d` | Linux read-only runner boundary, dashboard authorization, fail-closed installer defaults, adaptive retention and opt-in manifest v2 |
 | v0.9.5 | `dddb3a59429e2fa0accc3d3c945c925eceff7879` | Metadata-only overview, [operator API v1](operator-api-v1.md), invalidation stream, activity pagination and bounded context projection |
 | v0.9.6 | `7c77d9e6baa5d149081de83f1f5fbc3d93d80a72` | Seven embedded console views, live API integration and the read-only `ctxbus --operator assistants` directory |
+| v0.9.7 | `04f2bf13730f4f3abb8d57751078831f5879e9ae` | Isolated Git patch verification, Windows worktree drive paths and frozen experimental HA scope |
+| v0.9.8 | `8e20c0a48ec9f6a178701abee97e4ee75c862ade` | Restore interlock, single-use approvals, persistent effect uncertainty and patch reconciliation for additions, deletions and renames |
+| v0.9.9 | `b1c119814cf33cb27c7c46c2d8d6a9e828a28fc7` | Causal and review access checks, invite checkpoint coverage, work revisions, workspace hazard counts, stale console clearing and exact fact rendering |
 
 ## Local test accounting
+
+At `78eb450`, the Linux run of `cargo test --workspace --locked -- --test-threads=2` recorded **577 passed, 0 failed, 0 ignored**. This counts harness executions, including repeated invariant scenarios. It is local development evidence, separate from release qualification.
+
+### Historical post-v0.9.6 run
 
 This Linux development run includes the post-v0.9.6 isolated patch verification change. It is separate from release qualification.
 

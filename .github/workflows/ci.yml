@@ -40,6 +40,8 @@ jobs:
         run: |
           set -euo pipefail
           sh -n install.sh
+          sh -n tests/bootstrap.sh
+          CTXBUS_REQUIRE_SIGNED_TEST=1 sh tests/bootstrap.sh target/release/ctxbus
           fixture=$(mktemp -d "$RUNNER_TEMP/ctxbus.XXXXXXXX")
           export fixture
           trap 'rm -rf "$fixture"' EXIT
@@ -96,7 +98,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $null = [scriptblock]::Create((Get-Content -Raw ./install.ps1))
+          & ./tests/bootstrap.ps1 -Binary ./target/release/ctxbus.exe
           $fixture = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
           New-Item -ItemType Directory -Path $fixture | Out-Null
           $savedPath = $env:PATH
