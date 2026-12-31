@@ -68,6 +68,7 @@ pub(super) struct Delivery {
     path: PathBuf,
     _lock: Option<fs::File>,
     entries: BTreeMap<String, Entry>,
+    transient: std::collections::VecDeque<String>,
     attempted: std::collections::BTreeSet<String>,
 }
 
@@ -88,7 +89,15 @@ fn persist(path: &Path, data: &[u8]) -> Result<()> {
 
 const INSPECT: &str = "Direct paste may be pending. Inspect the pane, remove any unsent text and verify delivery before retrying with --clear-pending-paste.";
 
+const TRANSIENT_LIMIT: usize = 256;
 impl Delivery {
+    fn suppress_missing(&mut self, id: String) {
+        if self.transient.len() == TRANSIENT_LIMIT {
+            self.transient.pop_front();
+        }
+        self.transient.push_back(id);
+    }
+
     pub(super) fn open(
         h: &Home,
         peer: &PeerId,
@@ -110,6 +119,7 @@ impl Delivery {
             ticks: Default::default(),
             work_scan: Default::default(),
             entries: BTreeMap::new(),
+            transient: Default::default(),
             attempted: Default::default(),
         };
         if o.dry_run {
@@ -292,7 +302,8 @@ impl Delivery {
     }
     fn seen(&self, room: &RoomId, b: Bell) -> bool {
         let id = key(room, b);
-        self.attempted.contains(&id)
+        self.transient.contains(&id)
+            || self.attempted.contains(&id)
             || match self.entries.get(&id) {
                 Some(e) => matches!(
                     phase_of(e),
@@ -544,7 +555,7 @@ impl Delivery {
         })
         .await?;
         let Some(event) = page["events"].get(0).filter(|e| e["seq"] == seq) else {
-            self.attempted.insert(key(room, b));
+            self.suppress_missing(key(room, b));
             if page["gap_through_seq"].as_u64().is_some_and(|n| seq <= n) {
                 eprintln!("Direct seq={seq} archived. Inspect archive history.");
             } else if let Some(m) = page["oversized"].get(0).filter(|m| m["seq"] == seq) {
@@ -618,6 +629,7 @@ impl Delivery {
         if !source.direct_ready(room, b, o.max_hops).await? || d.capture_tail()? != tail {
             return Ok(false);
         }
+        check_tail(o, &payload)?;
         self.phase(source, room, b, "prepared").await?;
         let result = async {
             if !source.direct_ready(room, b, o.max_hops).await? || d.capture_tail()? != tail {
@@ -763,8 +775,16 @@ fn prompt(
     ))
 }
 
+fn check_tail(o: &Relay, payload: &str) -> Result<()> {
+    if o.strict_echo && payload.lines().count() > TAIL_LINES {
+        return Err("strict echo exceeds visible 10-line tail; delivery refused".into());
+    }
+    Ok(())
+}
+
 fn confirm(d: &dyn TerminalDriver, o: &Relay, before: &str, payload: &str) -> Result<()> {
     d.verify_owner()?;
+    check_tail(o, payload)?;
     let after = d.capture_tail()?;
     let echoed = after
         .strip_suffix(payload.trim_end())

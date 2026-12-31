@@ -217,14 +217,14 @@ async function* frames(body,heartbeat){
 
 // A revision owns one view, including its continuation buttons and pending reads.
 const base='/api/v1/';
-let generation=0, refreshId=0;
+let generation=0, refreshId=0, workWindow=null;
 function dismiss(){
  dialog.close();
  dialog.replaceChildren();
 }
 function reset(){
  generation++;revision++;
- state=null;cursor='';selected='';filters={};view='Overview';
+ workWindow=null;state=null;cursor='';selected='';filters={};view='Overview';
  dismiss();
  for(const selector of ['header','nav','#tools','#announce','main'])$(selector).replaceChildren();
 }
@@ -350,6 +350,7 @@ function recoveryBanner(v){
  return banner;
 }
 function render(){
+ workWindow=null;
  const ticket=++revision;
  document.title='ctxbus · '+view;
  chrome();
@@ -370,8 +371,19 @@ async function refresh(change){
  lastSynced=new Date().toLocaleString();
  if(selected&&dialog.open&&old?.policy_revision!==state.policy_revision)dismiss();
  if(selected&&!state.rooms.some(r=>r.id===selected)){go(view);return}
+ // Keep an expanded keyset window intact on renewals. Security and recovery
+ // changes still discard the window, and hazards always reflect live metadata.
+ if(view==='Work'&&workWindow?.expanded&&change&&old&&
+    old.recovery_incarnation===next.recovery_incarnation&&old.policy_revision===next.policy_revision&&
+    old.recovery_interlock===next.recovery_interlock&&old.global_hold===next.global_hold){
+  chrome();
+  if(change.domains.includes('work')){
+   workWindow.summary.replaceChildren(div('notice amber','Work changed. Refresh to reload from the newest page.'),counts(next.execution_counts),hazardNotice(next.execution_counts));
+  }
+  return;
+ }
  const domains={Assistants:['peers'],Reviews:['approvals','patches'],Work:['work'],Operations:['activity']};
- if(!old||!change||old.recovery_incarnation!==next.recovery_incarnation||view==='Overview'||
+ if(!old||!change||old.policy_revision!==next.policy_revision||old.recovery_incarnation!==next.recovery_incarnation||view==='Overview'||
    old.recovery_interlock!==next.recovery_interlock||old.global_hold!==next.global_hold||domains[view]?.some(k=>change.domains.includes(k))||
    (!domains[view]&&(!selected||change.room_ids.includes(selected)||old.archive_anchor_seq!==next.archive_anchor_seq)))render();
  else {
@@ -489,6 +501,7 @@ function listing(ticket,path,panel,keys,params={},summary=null){
  const activity=path==='activity';
  const key=activity?'before_id':'before_seq';
  function load(query,b){
+  if(b&&path==='work'&&ticket===revision)workWindow.expanded=true;
   page(path,{...params,...query,limit:'32'},ticket,p=>{
    b?.remove();
    if(!b&&summary)summary(p);
@@ -502,10 +515,12 @@ function listing(ticket,path,panel,keys,params={},summary=null){
 }
 function work(ticket){
  const summary=div('section'),items=card(title('Work items and execution intents'));
- main.append(summary,items);
+ workWindow={summary,expanded:false};
+ const inbox=div('section');
+ main.append(summary,inbox,items);
  listing(ticket,'work',items,['room_id','generation','delivery_mode','effect_class','attempt_state','process_state'],{},p=>{
-  summary.append(counts(p.summary),hazardNotice(p.summary),
-   card(title('Inbox messages'),muted(p.inbox_summary.queued+' queued · '+p.inbox_summary.running+' running'+(p.inbox_summary.has_more?' · partial list':'')),
+  summary.append(counts(p.summary),hazardNotice(p.summary));
+  inbox.append(card(title('Inbox messages'),muted(p.inbox_summary.queued+' queued · '+p.inbox_summary.running+' running'+(p.inbox_summary.has_more?' · partial list':'')),
    ...p.inbox.map(i=>metadata(i,['room','from','peer','id']))));
  });
 }

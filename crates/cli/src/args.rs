@@ -442,7 +442,7 @@ pub struct Relay {
     /// Echo full Direct prompts to stderr. Logs may contain private content.
     #[arg(long)]
     pub log_prompts: bool,
-    /// Direct only: require an exact paste echo before Enter. Reject collapsed paste indicators.
+    /// Direct only: require visible echo in the 10-line screen tail. Reject longer or collapsed pastes.
     #[arg(long)]
     pub strict_echo: bool,
     /// Exact tmux pane ID, e.g. %3. Omit only for a policy preview.

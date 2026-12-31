@@ -1,5 +1,6 @@
 //! Direct prompt delivery or metadata-only wake hints.
 mod direct;
+const TAIL_LINES: usize = 10;
 pub(super) mod endpoint;
 use super::*;
 use args::Relay;
@@ -160,7 +161,10 @@ impl TerminalDriver for TmuxDriver {
     fn capture_tail(&self) -> Result<String> {
         let screen = String::from_utf8(self.call(&["capture-pane", "-p", "-J", "-t", &self.0])?)?;
         let tail = screen.trim_end();
-        let start = tail.rmatch_indices('\n').nth(9).map_or(0, |(i, _)| i + 1);
+        let start = tail
+            .rmatch_indices('\n')
+            .nth(TAIL_LINES - 1)
+            .map_or(0, |(i, _)| i + 1);
         Ok(tail[start..].to_owned())
     }
     fn paste_buffer(&self, payload: &str) -> Result<()> {

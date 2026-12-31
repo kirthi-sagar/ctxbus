@@ -23,11 +23,14 @@ $candidates = @((Get-Command openssl -CommandType Application -All -ErrorAction 
 $candidates += @("$env:ProgramFiles\Git\usr\bin\openssl.exe", "$env:ProgramFiles\Git\mingw64\bin\openssl.exe")
 $tool = $null
 foreach ($candidate in $candidates) {
-    if ($candidate -and (Test-Path -LiteralPath $candidate) -and
-        ((& $candidate version) -cmatch '^OpenSSL ([3-9]|[1-9][0-9]+)\.')) {
-        $tool = $candidate
-        break
-    }
+    if (!$candidate -or !(Test-Path -LiteralPath $candidate)) { continue }
+    try {
+        $reported = & $candidate version
+        if ($LASTEXITCODE -eq 0 -and $reported -cmatch '^OpenSSL ([3-9]|[1-9][0-9]+)\.') {
+            $tool = $candidate
+            break
+        }
+    } catch { continue }
 }
 if (!$tool) { throw 'Signed installer qualification requires OpenSSL 3+ with Ed25519 on PATH or in Git for Windows' }
 
@@ -35,11 +38,33 @@ $fixture = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $oldLocal, $oldTemp, $oldTmp, $oldTag = $env:LOCALAPPDATA, $env:TEMP, $env:TMP, $env:CTXBUS_VERSION
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
-    $env:PATH = (Split-Path $tool) + ';' + $original
+    # Use real Application matches and prove both candidates ran in PATH order.
+    $broken = (New-Item -ItemType Directory -Path "$fixture/broken").FullName
+    $legacy = (New-Item -ItemType Directory -Path "$fixture/legacy").FullName
+    @'
+using System;
+using System.IO;
+class Candidate {
+    static int Main() {
+        var dir = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
+        File.AppendAllText(Path.Combine(dir.Parent.FullName, "probes"), dir.Name + ";");
+        if (dir.Name == "broken") return 1;
+        Console.WriteLine("OpenSSL 1.1.1");
+        return 0;
+    }
+}
+'@ | Set-Content "$fixture/candidate.cs" -Encoding ascii
+    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$legacy\openssl.exe" "$fixture/candidate.cs"
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot build OpenSSL fixtures' }
+    Copy-Item "$legacy/openssl.exe" "$broken/openssl.exe"
+    $env:PATH = "$broken;$legacy;" + (Split-Path $tool) + ';' + $original
+    if ((& $policy) -ne $tool -or (Get-Content -Raw "$fixture/probes") -cne 'broken;legacy;') {
+        throw 'Did not skip broken and legacy candidates before selecting OpenSSL 3+'
+    }
     $env:LOCALAPPDATA = Join-Path $fixture 'local'
     $env:TEMP = $env:TMP = $fixture
     $built = & $Binary --version
-    if ($LASTEXITCODE -ne 0 -or $built -cnotmatch '^ctxbus ([0-9.]+)$') { throw 'Invalid build' }
+    if ($LASTEXITCODE -ne 0 -or $built -isnot [string] -or $built -cnotmatch '^ctxbus ([0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?)$') { throw 'Invalid build' }
     $env:CTXBUS_VERSION = "v$($Matches[1])"
     $package = "ctxbus-$env:CTXBUS_VERSION-x86_64-pc-windows-msvc"
     $folder = Join-Path $fixture $package

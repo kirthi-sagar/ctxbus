@@ -97,3 +97,14 @@ Export prints the workspace T0 public key in hex. Authenticate and pin it separa
 Format 3 signs the history coordinates and separate policy and operational digests. Policy covers peer authorization, rooms, ACLs, HOLD, epoch, role and recovery incarnation. Operations include work, approvals, staged patch metadata, session restrictions, cursors, facts, event receipts and budgets. External CA files, patch bytes and local client journals require separate protection.
 
 T0 signs the ASCII domain `ctxbus-checkpoint-v3`, one LF and canonical JSON. Verification accepts the corresponding v1 history-only and v2 combined-state signatures. Check `policy_state_covered` and `operational_state_covered` before interpreting matches. Without `--against-live`, only the signed document is verified. With it, inspect `history_verified`, `epoch_valid`, `policy_match` and `operational_match`. A history mismatch or epoch regression fails verification. Policy or operational drift alone does not fail the history check. Investigate false matches before trusting the new state, even on exit zero. A restore intentionally changes policy identity. A checkpoint cannot recover lost data or attest to later events.
+
+### Exclusive draft ownership
+
+Assign one operator per tag from upload through signing and publication. Actions
+serializes runs for the same tag without cancelling a running upload. Recovery
+requires an existing draft and refuses replacement if either RELEASE_MANIFEST.json
+or RELEASE_MANIFEST.sig is present. This check cannot lock out manual edits.
+Wait for uploads and verification to finish before downloading for offline signing.
+Do not start recovery, edit assets or publish concurrently. Recheck the downloaded
+hashes against the draft immediately before publishing. Keep tags such as
+v1.0.0-rc.1 marked as prereleases when publishing and never promote them to latest.

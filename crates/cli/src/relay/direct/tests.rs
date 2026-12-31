@@ -153,7 +153,12 @@ fn ambiguous_echo_and_human_input_never_submit() {
     assert_eq!(d.enters.get(), 1);
     d.tail.replace("> hello".into());
     confirm(&d, &strict, ">", "hello").unwrap();
+    let long = "hello\n".repeat(TAIL_LINES + 1);
+    d.tail.replace(format!("> {}", long.trim_end()));
+    assert!(confirm(&d, &strict, ">", &long).is_err());
     assert_eq!(d.enters.get(), 2);
+    d.tail.replace("> [Pasted text #1 +11 lines]".into());
+    confirm(&d, &o, ">", &long).unwrap();
 }
 
 fn member(db: &mut Store, root: &CommitAuthority, name: &str) -> (Arc<Identity>, CommitAuthority) {
@@ -799,4 +804,53 @@ fn policy_pauses_cannot_exhaust_paste_capacity() {
         );
     }
     assert!(!d.seen(&room, Bell::message(9999)));
+}
+
+#[test]
+fn transient_fifo_preserves_ambiguous_pastes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = open(&home(dir.path()), &root(), &options(&[])).unwrap();
+    let room = fixtures::room();
+    let id = key(&room, Bell::message(1));
+    d.entries
+        .insert(id.clone(), (room, vec![("paused_ambiguous".into(), 0)]));
+    for n in 0..=TRANSIENT_LIMIT {
+        d.suppress_missing(n.to_string());
+    }
+    assert_eq!(d.transient.len(), TRANSIENT_LIMIT);
+    assert_eq!(d.transient.front().unwrap(), "1");
+    assert_eq!(phase_of(&d.entries[&id]), "paused_ambiguous");
+}
+
+#[test]
+fn concurrent_open_under_subprocess_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(dir.path());
+    let o = options(&[]);
+    for _ in 0..12 {
+        let held = open(&h, &root(), &o).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                assert!(
+                    std::process::Command::new("git")
+                        .arg("--version")
+                        .stdout(std::process::Stdio::null())
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            });
+            barrier.wait();
+            let err = scope
+                .spawn(|| open(&h, &root(), &o).err().unwrap().to_string())
+                .join()
+                .unwrap();
+            let path = held.path.with_extension("lock").display().to_string();
+            assert!(err.contains("WouldBlock") && err.contains(&path), "{err}");
+            drop(held);
+            drop(open(&h, &root(), &o).unwrap());
+        });
+    }
 }

@@ -106,34 +106,20 @@ pub async fn watch(
             loaded.clone_from(&room);
         }
         let channel = RoomId::parse(&room)?;
-        let (notebook, page) = board
+        let notebook = notebook_pages(async |key| {
+            let room = channel.clone();
+            board
+                .0
+                .execute(Priority::P1, move |db, a| {
+                    db.operator_content(a, &room, None, key.as_deref())
+                })
+                .await
+        })
+        .await?;
+        let page = board
             .0
             .execute(Priority::P1, move |db, a| {
-                let mut facts = db.operator_content(a, &channel, None, None)?;
-                while let Some(key) = facts["next_after_key"].as_str() {
-                    let mut next = db.operator_content(a, &channel, None, Some(key))?;
-                    if next["seq"] != facts["seq"]
-                        || next["policy_version"] != facts["policy_version"]
-                        || next["next_after_key"].as_str().is_some_and(|k| k <= key)
-                    {
-                        return Err(ctxbus_core::Error::StaleVersion);
-                    }
-                    for field in ["facts", "oversized"] {
-                        facts[field]
-                            .as_array_mut()
-                            .ok_or(ctxbus_core::Error::Schema)?
-                            .append(
-                                next[field]
-                                    .as_array_mut()
-                                    .ok_or(ctxbus_core::Error::Schema)?,
-                            );
-                    }
-                    if next["incomplete"] == true {
-                        facts["incomplete"] = json!(true);
-                    }
-                    facts["next_after_key"] = next["next_after_key"].take();
-                }
-                Ok((facts, db.operator_content(a, &channel, Some(cursor), None)?))
+                db.operator_content(a, &channel, Some(cursor), None)
             })
             .await?;
         cursor = page["through_seq"].as_u64().unwrap_or(cursor);
@@ -343,4 +329,55 @@ fn tui_exposes_incomplete_facts_and_oversized_events() {
     for (line, needle) in lines.iter().zip(["incomplete", "large", "11"]) {
         assert!(line.spans[0].content.contains(needle));
     }
+}
+
+// One writer job per read. Never hold the writer while collecting pages.
+async fn notebook_pages(
+    mut read: impl AsyncFnMut(Option<String>) -> Result<Value, Fault>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut facts = read(None).await?;
+    let mut budget = ctxbus_transport::CollectionBudget::default();
+    for field in ["facts", "oversized"] {
+        budget.charge(list(&facts, field))?;
+    }
+    while let Some(key) = facts["next_after_key"].as_str() {
+        let mut next = read(Some(key.to_owned())).await?;
+        if next["seq"] != facts["seq"]
+            || next["policy_version"] != facts["policy_version"]
+            || next["next_after_key"].as_str().is_some_and(|k| k <= key)
+        {
+            return Err(ctxbus_core::Error::StaleVersion.into());
+        }
+        for field in ["facts", "oversized"] {
+            budget.charge(list(&next, field))?;
+            facts[field]
+                .as_array_mut()
+                .ok_or(ctxbus_core::Error::Schema)?
+                .append(
+                    next[field]
+                        .as_array_mut()
+                        .ok_or(ctxbus_core::Error::Schema)?,
+                );
+        }
+        if next["incomplete"] == true {
+            facts["incomplete"] = json!(true);
+        }
+        facts["next_after_key"] = next["next_after_key"].take();
+    }
+
+    Ok(facts)
+}
+
+#[tokio::test]
+async fn notebook_acquires_one_page_per_job() {
+    let mut calls = Vec::new();
+    let result = notebook_pages(async |key| {
+        let next = if key.is_none() { Some("a") } else { None };
+        calls.push(key);
+        Ok(json!({"seq":1,"policy_version":1,"facts":[1],"oversized":[],"next_after_key":next}))
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls, [None, Some("a".to_owned())]);
+    assert_eq!(result["facts"], json!([1, 1]));
 }

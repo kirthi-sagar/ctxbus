@@ -9,6 +9,7 @@ class Element {
   append(...parts) { this.children.push(...parts); }
   replaceChildren(...parts) { this.children = parts; }
   setAttribute() {}
+  remove() { this.children = []; }
   close() { this.open = false; }
   get textContent() { return this.children.map(p => p.textContent ?? p).join(''); }
 }
@@ -93,4 +94,29 @@ test('recovery banner follows the interlock independently of the head', async ()
   assert.match(run("recoveryBanner({recovery_interlock:true,recovery_cutoff_seq:'9007199254740993'}).textContent"),
     /Recovery interlock active through sequence 9007199254740993.*ctxbus --operator recovery list/);
   assert.equal(run("recoveryBanner({recovery_interlock:false})"), null);
+});
+
+test('lease renewal preserves expanded Work rows and the exact older cursor', async () => {
+  const {run,select} = await dashboard();
+  run(`
+    selected='';view='Work';chrome=()=>{};
+    state={work_revision:'1',execution_counts:{}};
+    request=async()=>({...state,work_revision:'2'});
+    const seen=[];
+    page=(path,params,ticket,show)=>{
+      seen.push(params.before_seq);
+      show({items:[{seq:String(seen.length)}],inbox:[],inbox_summary:{},summary:{},
+        next_before_seq:seen.length===1?'9007199254740994':'9007199254740993'});
+    };
+    metadata=row=>txt('entry '+row.seq);
+    const panel=main;
+    work(revision);
+    const rows=panel.children.at(-1);
+    rows.children.at(-1).onclick();
+  `);
+  await run("refresh({domains:['work'],room_ids:[]})");
+  assert.match(select('main').textContent,/Work changed/);
+  assert.match(select('main').textContent,/entry 2/);
+  run('rows.children.at(-1).onclick()');
+  assert.equal(run('seen.join()'),',9007199254740994,9007199254740993');
 });

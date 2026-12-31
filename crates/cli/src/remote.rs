@@ -217,6 +217,10 @@ pub(super) async fn collect_pages(
     } else {
         "events"
     };
+    let mut budget = transport::CollectionBudget::default();
+    for key in [field, "oversized"] {
+        budget.charge(result[key].as_array().ok_or("invalid page")?)?;
+    }
     loop {
         let mut page = if let Some(conflicts) = conflicts {
             let Some(key) = result["next_after_key"].as_str() else {
@@ -254,6 +258,7 @@ pub(super) async fn collect_pages(
             v
         };
         for key in [field, "oversized"] {
+            budget.charge(page[key].as_array().ok_or("invalid page")?)?;
             result[key]
                 .as_array_mut()
                 .ok_or("invalid page")?

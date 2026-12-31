@@ -9,11 +9,7 @@ const ARCHIVE_LIMIT: usize = 128 << 20;
 const BINARY_LIMIT: u64 = 256 << 20;
 
 pub fn tag(s: &str) -> std::result::Result<String, String> {
-    if s.starts_with('v')
-        && s.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
+    if version(s).is_some() {
         Ok(s.to_owned())
     } else {
         Err("expected a release tag such as v0.10.0".into())
@@ -75,14 +71,32 @@ fn select(sums: &str, target: &str, requested: Option<&str>) -> Result<Release> 
 }
 
 // Never silently downgrade a source build or guess the order of custom tags.
-fn version(s: &str) -> Option<[u64; 3]> {
-    let mut numbers = s.strip_prefix('v')?.split('.');
-    let parts = [
-        numbers.next()?.parse().ok()?,
-        numbers.next()?.parse().ok()?,
-        numbers.next()?.parse().ok()?,
-    ];
-    numbers.next().is_none().then_some(parts)
+fn version(s: &str) -> Option<(u64, u64, u64, Option<u64>)> {
+    fn number(part: &str) -> Option<u64> {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    }
+    let raw = s.strip_prefix('v')?;
+    let (core, rc) = match raw.split_once("-rc.") {
+        Some((_, n)) if n.starts_with('0') => return None,
+        Some((core, n)) => (core, Some(number(n)?)),
+        None => (raw, None),
+    };
+    let mut parts = core.split('.');
+    let parsed = (
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+        rc,
+    );
+    parts.next().is_none().then_some(parsed)
+}
+
+fn order(tag: &str) -> Option<(u64, u64, u64, bool, Option<u64>)> {
+    let (major, minor, patch, rc) = version(tag)?;
+    Some((major, minor, patch, rc.is_none(), rc))
 }
 
 fn check_workspaces(base: &Path, (min, max): (u32, u32)) -> Result<()> {
@@ -126,12 +140,12 @@ fn check_workspaces(base: &Path, (min, max): (u32, u32)) -> Result<()> {
 // Manifest v1 has no schema field. Use known release boundaries for explicit
 // rollbacks and refuse to guess compatibility with databases newer than us.
 fn schema_guard(path: &Path, to: Option<&str>) -> Result<Option<&'static str>> {
-    let rollback = to.is_some_and(|tag| version(tag) < version(CURRENT));
+    let rollback = to.is_some_and(|tag| order(tag) < order(CURRENT));
     if path.try_exists()? {
         let local = Store::file_version(path)?;
         let supported = match to.and_then(version) {
-            Some([0, 8..=9, _]) => 7,
-            Some([0, 7, _]) => 6,
+            Some((0, 8..=10, _, _)) => 7,
+            Some((0, 7, _, _)) => 6,
             _ if rollback => 0,
             _ => Store::SCHEMA_VERSION,
         };
@@ -142,11 +156,20 @@ fn schema_guard(path: &Path, to: Option<&str>) -> Result<Option<&'static str>> {
     Ok(rollback.then_some("Warning: explicit binary rollback does not roll back workspace data. Check backups and schema compatibility for all workspaces."))
 }
 
+fn validate_channel(release: &str, pinned: bool) -> Result<()> {
+    tag(release)?;
+    if !pinned && release.contains("-rc.") {
+        return Err("stable update refused a prerelease; select explicitly with --to".into());
+    }
+    Ok(())
+}
+
 fn available(current: &str, release: &str, pinned: bool) -> Result<bool> {
+    validate_channel(release, pinned)?;
     if release == current || pinned {
         return Ok(release != current);
     }
-    match (version(current), version(release)) {
+    match (order(current), order(release)) {
         (Some(a), Some(b)) => Ok(b > a),
         _ => Err(format!(
             "cannot order {current} and {release}. Select explicitly with --to {release}"
@@ -211,7 +234,12 @@ fn stream(
     Ok(())
 }
 
-fn install(dest: &Path, release: &Release, bytes: &[u8]) -> Result<()> {
+fn install(
+    dest: &Path,
+    release: &Release,
+    bytes: &[u8],
+    verify: impl FnOnce() -> Result<String>,
+) -> Result<()> {
     if !canonical::digest(bytes).eq_ignore_ascii_case(&release.sha) {
         return Err(format!("SHA-256 mismatch for {}", release.archive).into());
     }
@@ -240,13 +268,18 @@ fn install(dest: &Path, release: &Release, bytes: &[u8]) -> Result<()> {
     file.sync_all()?;
     drop(file);
     verify_stage(&stage.0, &release.tag)?;
+    verify()?;
     replace(&stage.0, dest)
 }
-fn verify_stage(path: &Path, tag: &str) -> Result<()> {
+fn verify_stage(path: &Path, tag: &str) -> Result<String> {
     verify_stage_with_timeout(path, tag, std::time::Duration::from_secs(15))
 }
 
-fn verify_stage_with_timeout(path: &Path, tag: &str, timeout: std::time::Duration) -> Result<()> {
+fn verify_stage_with_timeout(
+    path: &Path,
+    tag: &str,
+    timeout: std::time::Duration,
+) -> Result<String> {
     use std::time::{Duration, Instant};
     // Drain both streams concurrently. Reject excessive output, and never
     // wait indefinitely for EOF if a descendant inherits either pipe.
@@ -305,14 +338,15 @@ fn verify_stage_with_timeout(path: &Path, tag: &str, timeout: std::time::Duratio
     let stderr = stderr
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| timeout_error)??;
+    let actual = std::str::from_utf8(&stdout)?.trim_end_matches(['\r', '\n']);
     if !status.success()
         || stdout.len() as u64 > LIMIT
         || stderr.len() as u64 > LIMIT
-        || std::str::from_utf8(&stdout)?.trim_end_matches(['\r', '\n']) != expected
+        || actual != expected
     {
         return Err(format!("staged executable failed --version (expected {expected}, status {status}). Check runtime compatibility. Existing binary unchanged").into());
     }
-    Ok(())
+    Ok(format!("v{}", &actual["ctxbus ".len()..]))
 }
 
 #[cfg(unix)]
@@ -464,7 +498,26 @@ pub async fn run(
         releases::TRUSTED_RELEASE_KEYS
     };
     let signed = (require_signed || !keys.is_empty()).then_some(keys);
-    let result = apply(&dest, &h.dir, target, check, to, signed, releases::download).await?;
+    // Linux exposes the running inode even after another updater renames it.
+    #[cfg(target_os = "linux")]
+    let image = Path::new("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let image = dest.as_path();
+    let identity = if check {
+        String::new()
+    } else {
+        Store::file_sha256(image)?
+    };
+    let result = apply(
+        (&dest, || verify_destination(&dest, &identity)),
+        &h.dir,
+        target,
+        check,
+        to,
+        signed,
+        releases::download,
+    )
+    .await?;
     report(h, check, result);
     Ok(())
 }
@@ -475,8 +528,21 @@ struct Outcome {
     updated: bool,
 }
 
+fn verify_destination(dest: &Path, identity: &str) -> Result<String> {
+    uninstall::check(dest)?;
+    if Store::file_sha256(dest)? != identity {
+        return Err(
+            "installed executable changed concurrently; restart update from the installed binary"
+                .into(),
+        );
+    }
+    // Probe the actual installation. Only an exact CURRENT match permits
+    // use of the running binary's version and schema constants.
+    verify_stage(dest, CURRENT).map_err(|e| format!("installed version mismatch: {e}").into())
+}
+
 async fn apply(
-    dest: &Path,
+    (dest, verify): (&Path, impl Fn() -> Result<String>),
     workspace: &Path,
     target: &str,
     check: bool,
@@ -484,10 +550,11 @@ async fn apply(
     signed: Option<&[(&str, &str)]>,
     mut download: impl AsyncFnMut(&str, usize) -> Result<Vec<u8>>,
 ) -> Result<Outcome> {
-    let _guard = if check {
-        None
+    let (_guard, current) = if check {
+        (None, CURRENT.to_owned())
     } else {
-        Some(install_lock(dest)?)
+        let lock = install_lock(dest)?;
+        (Some(lock), verify()?)
     };
     let base = to.map_or_else(|| "latest/download".to_owned(), |v| format!("download/{v}"));
     let (release, verified, range) = if let Some(keys) = signed {
@@ -497,6 +564,7 @@ async fn apply(
             return Err("unexpected release tag".into());
         }
         let release = select(&index, target, Some(&version))?;
+        validate_channel(&version, to.is_some())?;
         let sig = download(&format!("download/{version}/RELEASE_MANIFEST.sig"), 128).await?;
         if keys.is_empty() {
             return Err("no trusted release key; supply --release-pubkey".into());
@@ -522,18 +590,18 @@ async fn apply(
         let sums = download(&format!("{base}/SHA256SUMS"), 64 << 10).await?;
         (select(std::str::from_utf8(&sums)?, target, to)?, None, None)
     };
+    let change = available(&current, &release.tag, to.is_some())?;
     if let Some(bounds) = range {
         check_workspaces(
             workspace.parent().ok_or("missing workspace parent")?,
             bounds,
         )?;
-        if !check && to.is_some_and(|tag| version(tag) < version(CURRENT)) {
+        if !check && to.is_some_and(|tag| order(tag) < order(CURRENT)) {
             eprintln!("Warning: a binary rollback does not roll back workspace data.");
         }
     } else if let Some(warning) = schema_guard(&workspace.join("bus.db"), to)? {
         eprintln!("{warning}");
     }
-    let change = available(CURRENT, &release.tag, to.is_some())?;
     let updated = change && !check;
     if updated {
         let bytes = if let Some(bytes) = verified {
@@ -547,7 +615,7 @@ async fn apply(
         };
         #[cfg(windows)]
         sweep(dest)?;
-        install(dest, &release, &bytes)?;
+        install(dest, &release, &bytes, verify)?;
     }
     Ok(Outcome {
         release,
@@ -630,6 +698,7 @@ mod tests {
         let path = dir.path().join("bus.db");
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch("PRAGMA user_version=7").unwrap();
+        assert!(schema_guard(&path, Some("v1.0.0-rc.1")).unwrap().is_none());
         assert!(schema_guard(&path, Some("v0.7.0")).is_err());
         assert!(schema_guard(&path, Some("v0.8.4")).unwrap().is_some());
         db.execute_batch("PRAGMA user_version=8").unwrap();
@@ -676,9 +745,15 @@ mod tests {
         ] {
             assert!(Options::try_parse_from(["ctxbus", "update", "--to", bad]).is_err());
         }
-        let o =
-            Options::try_parse_from(["ctxbus", "--json", "update", "--check", "--to", "v2.1-rc_1"])
-                .unwrap();
+        let o = Options::try_parse_from([
+            "ctxbus",
+            "--json",
+            "update",
+            "--check",
+            "--to",
+            "v2.1.0-rc.1",
+        ])
+        .unwrap();
         assert!(
             o.json
                 && matches!(
@@ -701,7 +776,7 @@ mod tests {
 
     #[test]
     fn reject_ambiguous_malformed_or_wrong_manifest() {
-        let line = manifest("v1", b"");
+        let line = manifest("v1.0.0", b"");
         for bad in [line.repeat(2), manifest("v1/../bad", b""), line[1..].into()] {
             assert!(select(&bad, LINUX, None).is_err());
         }
@@ -714,9 +789,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let dest = d.path().canonicalize().unwrap().join("ctxbus");
         let _lock = install_lock(&dest).unwrap();
-        let err = apply(&dest, d.path(), LINUX, false, None, None, async |_, _| {
-            panic!("download before lock")
-        })
+        let err = apply(
+            (&dest, || Ok(CURRENT.to_owned())),
+            d.path(),
+            LINUX,
+            false,
+            None,
+            None,
+            async |_, _| panic!("download before lock"),
+        )
         .await
         .err()
         .unwrap();
@@ -748,7 +829,7 @@ mod tests {
         let db = rusqlite::Connection::open(local.join("bus.db")).unwrap();
         db.execute_batch("PRAGMA user_version=8").unwrap();
         let err = apply(
-            &dest,
+            (&dest, || Ok(CURRENT.to_owned())),
             &local,
             LINUX,
             true,
@@ -767,7 +848,7 @@ mod tests {
         db.execute_batch("PRAGMA user_version=7").unwrap();
         for check in [true, false] {
             let result = apply(
-                &dest,
+                (&dest, || Ok(CURRENT.to_owned())),
                 &d.path().join("local"),
                 LINUX,
                 check,
@@ -851,10 +932,18 @@ mod tests {
             })
         };
         assert!(
-            apply(&dest, &local, LINUX, true, None, Some(&keys), fetch)
-                .await
-                .unwrap()
-                .change
+            apply(
+                (&dest, || Ok(CURRENT.to_owned())),
+                &local,
+                LINUX,
+                true,
+                None,
+                Some(&keys),
+                fetch
+            )
+            .await
+            .unwrap()
+            .change
         );
         assert!(!base.exists());
         for (ws, version) in [("local", 7), ("older", 5), ("newer", 8)] {
@@ -867,11 +956,19 @@ mod tests {
         }
         check_workspaces(&base, (5, 8)).unwrap();
         for check in [true, false] {
-            let error = apply(&dest, &local, LINUX, check, None, Some(&keys), fetch)
-                .await
-                .err()
-                .unwrap()
-                .to_string();
+            let error = apply(
+                (&dest, || Ok(CURRENT.to_owned())),
+                &local,
+                LINUX,
+                check,
+                None,
+                Some(&keys),
+                fetch,
+            )
+            .await
+            .err()
+            .unwrap()
+            .to_string();
             assert!(
                 error.contains("older") && error.contains("newer"),
                 "{error}"
@@ -900,7 +997,7 @@ mod tests {
         ));
         assert!(
             apply(
-                &dest,
+                (&dest, || Ok(CURRENT.to_owned())),
                 &d.path().join("local"),
                 LINUX,
                 false,
@@ -927,7 +1024,7 @@ mod tests {
             ("v0.0.1", false, false),
         ] {
             let result = apply(
-                &dest,
+                (&dest, || Ok(CURRENT.to_owned())),
                 &d.path().join("local"),
                 LINUX,
                 check,
@@ -953,7 +1050,7 @@ mod tests {
         let dest = d.path().canonicalize().unwrap().join("ctxbus");
         fs::write(&dest, b"old").unwrap();
         let err = apply(
-            &dest,
+            (&dest, || Ok(CURRENT.to_owned())),
             &d.path().join("local"),
             LINUX,
             false,
@@ -1029,7 +1126,7 @@ mod tests {
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o751)).unwrap();
         }
         let result = apply(
-            &dest,
+            (&dest, || Ok(CURRENT.to_owned())),
             &d.path().join("local"),
             target,
             false,
@@ -1106,7 +1203,7 @@ mod tests {
             );
             let bytes = fs::read(d.path().join("test.tar.gz")).unwrap();
             let release = select(&manifest("v0.0.1", &bytes), LINUX, Some("v0.0.1")).unwrap();
-            let err = install(&dest, &release, &bytes).unwrap_err();
+            let err = install(&dest, &release, &bytes, || Ok(CURRENT.to_owned())).unwrap_err();
             assert!(err.to_string().contains("failed --version"), "{err}");
             assert_eq!(fs::read(&dest).unwrap(), b"old");
         }
@@ -1158,11 +1255,104 @@ mod tests {
                 .success()
         );
         let bytes = fs::read(d.path().join("bad.tar.gz")).unwrap();
-        let release = select(&manifest("v1", &bytes), LINUX, None).unwrap();
+        let release = select(&manifest("v1.0.0", &bytes), LINUX, None).unwrap();
         let dest = d.path().canonicalize().unwrap().join("ctxbus");
         fs::write(&dest, b"old").unwrap();
-        assert!(install(&dest, &release, &bytes).is_err());
+        assert!(install(&dest, &release, &bytes, || Ok(CURRENT.to_owned())).is_err());
         assert_eq!(fs::read(dest).unwrap(), b"old");
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn prerelease_order_and_stable_channel() {
+        let tags = ["v0.10.0", "v1.0.0-rc.1", "v1.0.0-rc.2", "v1.0.0"];
+        for pair in tags.windows(2) {
+            assert!(order(pair[0]).unwrap() < order(pair[1]).unwrap());
+        }
+        assert!(available(tags[0], tags[1], false).is_err());
+        assert!(available(tags[0], tags[1], true).unwrap());
+        for bad in [
+            "v1.0.0-rc.0",
+            "v1.0.0-rc",
+            "v1.0.0-alpha.1",
+            "v1.0.0-rc.01",
+            "v1.0.0-rc.1x",
+            "v1.0.0+build",
+            "v1.0.0\n",
+            "v1.0.0-rc.+1",
+            "v1.0",
+        ] {
+            assert!(tag(bad).is_err());
+        }
+    }
+    #[tokio::test]
+    async fn explicit_candidate_check_only() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ctxbus");
+        let rc = "v1.0.0-rc.1";
+        for to in [None, Some(rc)] {
+            let result = apply(
+                (&dest, || panic!("check must not probe")),
+                d.path(),
+                LINUX,
+                true,
+                to,
+                None,
+                async |path, _| {
+                    let expected = if to.is_some() {
+                        "download/v1.0.0-rc.1/SHA256SUMS"
+                    } else {
+                        "latest/download/SHA256SUMS"
+                    };
+                    assert_eq!(path, expected);
+                    Ok(manifest(rc, b"").into_bytes())
+                },
+            )
+            .await;
+            if to.is_some() {
+                assert!(result.unwrap().change);
+            } else {
+                assert!(result.err().unwrap().to_string().contains("prerelease"));
+            }
+        }
+        assert!(!dest.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_identity_and_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().canonicalize().unwrap().join("ctxbus");
+        fs::write(&dest, format!("#!/bin/sh\necho ctxbus {}\n", &CURRENT[1..])).unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o700)).unwrap();
+        let hash = Store::file_sha256(&dest).unwrap();
+        for changed in [false, true] {
+            if changed {
+                fs::write(&dest, b"replacement").unwrap();
+            }
+            let result = apply(
+                (&dest, || {
+                    assert!(install_lock(&dest).is_err());
+                    verify_destination(&dest, &hash)
+                }),
+                d.path(),
+                LINUX,
+                false,
+                None,
+                None,
+                async |_, _| {
+                    assert!(!changed, "replacement must fail before download");
+                    Ok(manifest(CURRENT, b"").into_bytes())
+                },
+            )
+            .await;
+            if changed {
+                assert!(result.err().unwrap().to_string().contains("concurrently"));
+            } else {
+                assert!(!result.unwrap().change);
+            }
+        }
+        assert_eq!(fs::read(dest).unwrap(), b"replacement");
     }
 }

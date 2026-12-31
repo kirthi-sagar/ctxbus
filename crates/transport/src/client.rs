@@ -2,6 +2,40 @@ use super::*;
 use futures_util::StreamExt;
 use tokio::time::timeout;
 
+/// Shared ceiling for a logical collection, including omission markers.
+/// Charge each wire-bounded page before retaining it.
+#[derive(Default)]
+pub struct CollectionBudget {
+    entries: usize,
+    bytes: usize,
+}
+impl CollectionBudget {
+    pub fn charge(&mut self, rows: &[impl serde::Serialize]) -> Result<()> {
+        self.entries = self.entries.saturating_add(rows.len());
+        if self.entries > 8192 {
+            return Err(Failure::TooLarge);
+        }
+        self.bytes = self.bytes.saturating_add(serde_json::to_vec(rows)?.len());
+        if self.bytes > 8 * 1024 * 1024 {
+            return Err(Failure::TooLarge);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn logical_collection_limits() {
+    let mut budget = CollectionBudget::default();
+    budget.charge(&vec![0; 8192]).unwrap();
+    assert!(matches!(budget.charge(&[1]), Err(Failure::TooLarge)));
+    let mut budget = CollectionBudget::default();
+    let page = ["x".repeat(256 * 1024)];
+    for _ in 0..31 {
+        budget.charge(&page).unwrap();
+    }
+    assert!(matches!(budget.charge(&page), Err(Failure::TooLarge)));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
     Local,
@@ -944,6 +978,9 @@ impl EventStream<'_> {
                     ..
                 } = &mut item
                 {
+                    let mut budget = CollectionBudget::default();
+                    budget.charge(facts)?;
+                    budget.charge(oversized)?;
                     while let Some(key) = next_after_key.take() {
                         let mut v = self
                             .session
@@ -962,6 +999,9 @@ impl EventStream<'_> {
                             return Err(Failure::Store(ctxbus_core::Error::StaleVersion));
                         }
                         *incomplete |= v["incomplete"] == true;
+                        for field in ["facts", "oversized"] {
+                            budget.charge(v[field].as_array().ok_or(Failure::Protocol)?)?;
+                        }
                         facts.append(&mut serde_json::from_value(v["facts"].take())?);
                         oversized.append(&mut serde_json::from_value(v["oversized"].take())?);
                         *next_after_key = serde_json::from_value(v["next_after_key"].take())?;
