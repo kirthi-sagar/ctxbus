@@ -567,8 +567,15 @@ fn validate_checkpoint(doc: &Value, key: &[u8; 32]) -> Result<()> {
     if doc.as_object().is_none_or(|o| o.len() != 3)
         || !matches!(
             (integer("format_version")?, cp.as_object().map(|o| o.len())),
-            (1, Some(9)) | (2, Some(10)) | (3, Some(11))
+            (1, Some(9)) | (2, Some(10)) | (3, Some(11 | 12))
         )
+        || (cp["format_version"] == 3
+            && match cp.get("digest_coverage") {
+                Some(v) => {
+                    !matches!(v.as_u64(), Some(1 | 2)) || cp.as_object().unwrap().len() != 12
+                }
+                None => cp.as_object().unwrap().len() != 11,
+            })
         || (cp["format_version"] == 3 && !digest(&cp["policy_sha256"]))
         || (cp["format_version"] != 1 && !digest(&cp["operational_sha256"]))
         || cp["schema_version"] != Store::SCHEMA_VERSION
@@ -614,7 +621,7 @@ pub fn checkpoint(h: &Home, cmd: args::Checkpoint) -> Result<()> {
                 ))
             };
             publish(&path, canonical::json(&doc)?.as_bytes())?;
-            json!({"policy_state_covered":true,"operational_state_covered":true,"path":path,"public_key":releases::hex(&id.public()),"key_id":doc["key_id"],"head_seq":cp["head_seq"]})
+            json!({"digest_coverage":cp["digest_coverage"],"policy_state_covered":true,"operational_state_covered":true,"path":path,"public_key":releases::hex(&id.public()),"key_id":doc["key_id"],"head_seq":cp["head_seq"]})
         }
         args::Checkpoint::Verify {
             path,
@@ -625,6 +632,16 @@ pub fn checkpoint(h: &Home, cmd: args::Checkpoint) -> Result<()> {
             validate_checkpoint(&doc, &public_key(&pubkey)?)?;
             let cp = &doc["checkpoint"];
             let mut result = json!({"verified":true,"against_live":against_live,"head_seq":cp["head_seq"],"workspace_id":cp["workspace_id"],"format_version":cp["format_version"],"operational_state_covered":cp["format_version"]!=1,"policy_state_covered":cp["format_version"]==3,"history_verified":false,"policy_match":false,"operational_match":false});
+            if cp["format_version"] == 3 {
+                let coverage = cp["digest_coverage"].as_u64().unwrap_or(1);
+                result["digest_coverage"] = json!(coverage);
+                result["legacy_coverage"] = json!(coverage == 1);
+                if coverage == 1 {
+                    eprintln!(
+                        "Legacy checkpoint. Only narrower coverage 1 is guaranteed. Enrollment, invites, recovery controls and uncertainty reports may be excluded."
+                    );
+                }
+            }
             if against_live {
                 let _guard = h.activity(false)?;
                 regular(&h.path())?;
@@ -686,6 +703,19 @@ fn legacy_checkpoint_is_history_only() {
     let bytes = checkpoint_bytes(&cp).unwrap();
     let v2 = json!({"checkpoint":cp,"key_id":key_id(&id.public()),"signature":id.sign(&bytes)});
     validate_checkpoint(&v2, &id.public()).unwrap();
+    cp["format_version"] = json!(3);
+    cp["policy_sha256"] = json!("b".repeat(64));
+    for coverage in [None, Some(1), Some(2), Some(3)] {
+        if let Some(n) = coverage {
+            cp["digest_coverage"] = json!(n)
+        }
+        let signature = id.sign(&checkpoint_bytes(&cp).unwrap());
+        let signed = json!({"checkpoint":cp,"key_id":key_id(&id.public()),"signature":signature});
+        assert_eq!(
+            validate_checkpoint(&signed, &id.public()).is_ok(),
+            coverage != Some(3)
+        );
+    }
 }
 
 pub fn archive_plan(h: &Home, through: u64, dry_run: bool) -> Result<()> {

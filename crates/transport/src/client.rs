@@ -904,7 +904,15 @@ impl EventStream<'_> {
     /// incomplete snapshots are diagnostics only: never commit their cursor.
     pub async fn drain(
         &mut self,
+        durable_apply: impl FnMut(&Update) -> Result<()>,
+    ) -> Result<usize> {
+        self.drain_with_diagnostics(durable_apply, |_| ()).await
+    }
+    /// Omitted content is diagnostic only and never advances the durable cursor.
+    pub async fn drain_with_diagnostics(
+        &mut self,
         mut durable_apply: impl FnMut(&Update) -> Result<()>,
+        mut diagnostic: impl FnMut(&Update),
     ) -> Result<usize> {
         let mut count = 0;
         loop {
@@ -966,7 +974,6 @@ impl EventStream<'_> {
                 if item.seq() <= self.after_seq {
                     return Err(Failure::Protocol);
                 }
-                durable_apply(&item)?;
                 if matches!(
                     item,
                     Update::Oversized { .. }
@@ -975,8 +982,10 @@ impl EventStream<'_> {
                             ..
                         }
                 ) {
+                    diagnostic(&item);
                     return Err(Failure::TooLarge);
                 }
+                durable_apply(&item)?;
                 self.after_seq = item.seq();
                 count += 1;
             }
@@ -1379,22 +1388,24 @@ mod tests {
         let mut stream = session.subscribe(fixtures::room(), 0);
         let mut facts = 0;
         let failure = stream
-            .drain(|u| match u {
-                Update::Snapshot {
-                    gap_through_seq,
-                    snapshot_seq,
-                    facts: rows,
-                    incomplete: true,
-                    oversized,
-                    ..
-                } => {
-                    assert_eq!((*gap_through_seq, *snapshot_seq), (9, 18));
-                    assert_eq!(oversized[0]["fact_key"], "page7");
-                    facts = rows.len();
-                    Ok(())
-                }
-                _ => Err(Failure::Offline),
-            })
+            .drain_with_diagnostics(
+                |_| panic!("incomplete snapshot committed"),
+                |u| match u {
+                    Update::Snapshot {
+                        gap_through_seq,
+                        snapshot_seq,
+                        facts: rows,
+                        incomplete: true,
+                        oversized,
+                        ..
+                    } => {
+                        assert_eq!((*gap_through_seq, *snapshot_seq), (9, 18));
+                        assert_eq!(oversized[0]["fact_key"], "page7");
+                        facts = rows.len();
+                    }
+                    _ => panic!("missing incomplete snapshot"),
+                },
+            )
             .await;
         assert!(matches!(failure, Err(Failure::TooLarge)));
         assert_eq!(facts, 8);
@@ -1404,15 +1415,14 @@ mod tests {
         let mut marker = None;
         let mut delivered = vec![];
         stream
-            .drain(|u| {
-                assert!(encode(u)?.len() < MAX / 2);
-                if let Update::Oversized { seq, .. } = u {
-                    marker = Some(*seq)
-                } else {
-                    delivered.push(u.seq())
-                }
-                Ok(())
-            })
+            .drain_with_diagnostics(
+                |u| {
+                    assert!(encode(u)?.len() < MAX / 2);
+                    delivered.push(u.seq());
+                    Ok(())
+                },
+                |u| marker = Some(u.seq()),
+            )
             .await
             .unwrap_err();
         assert_eq!(marker, Some(14));

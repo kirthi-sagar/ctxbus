@@ -87,3 +87,10 @@ test('outside reconciliation alone prevents an all-clear', async () => {
   assert.match(text,/Outside access: 0 uncertain effects, 1 requiring reconciliation/);
   assert.doesNotMatch(text,/No uncertain/);
 });
+
+test('recovery banner follows the interlock independently of the head', async () => {
+  const {run} = await dashboard();
+  assert.match(run("recoveryBanner({recovery_interlock:true,recovery_cutoff_seq:'9007199254740993'}).textContent"),
+    /Recovery interlock active through sequence 9007199254740993.*ctxbus --operator recovery list/);
+  assert.equal(run("recoveryBanner({recovery_interlock:false})"), null);
+});

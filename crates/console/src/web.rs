@@ -89,6 +89,25 @@ impl Session {
             .layer(axum::middleware::map_response(protect))
             .with_state(self)
     }
+    // A lifetime receiver is tied to exactly one Access. Rotation drops its
+    // sole sender, even for requests already waiting in the writer queue.
+    fn admission(
+        &self,
+        h: &HeaderMap,
+        mutation: bool,
+    ) -> Result<impl FnOnce() -> bool + Send + 'static + use<>, StatusCode> {
+        let (lifetime, created) = {
+            let access = self
+                .access
+                .read()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            (access.lifetime.subscribe(), access.created)
+        };
+        self.check(h, mutation)?;
+        Ok(move || {
+            lifetime.has_changed().is_ok() && created.elapsed() < Duration::from_secs(12 * 3600)
+        })
+    }
     fn check(&self, h: &HeaderMap, mutation: bool) -> Result<String, StatusCode> {
         self.check_at(h, mutation, Instant::now())
     }
@@ -248,13 +267,19 @@ async fn activity(
     h: HeaderMap,
     Query(q): Query<Filters>,
 ) -> Result<Json<Value>, ApiError> {
-    s.check(&h, false).map_err(session_error)?;
-    s.board
+    let guard = s.admission(&h, false).map_err(session_error)?;
+    let result = s
+        .board
         .0
-        .execute(Priority::P1, move |db, a| db.activity_page(a, q.activity()))
-        .await
-        .map(Json)
-        .map_err(action_error)
+        .execute(Priority::P1, move |db, a| {
+            if !guard() {
+                return Err(ctxbus_core::Error::Denied);
+            }
+            db.activity_page(a, q.activity())
+        })
+        .await;
+    s.check(&h, false).map_err(session_error)?;
+    result.map(Json).map_err(action_error)
 }
 #[derive(serde::Serialize)]
 struct OperatorPage {
@@ -335,11 +360,13 @@ async fn api(
     Path(resource): Path<Resource>,
     Query(q): Query<Filters>,
 ) -> Result<Json<OperatorPage>, ApiError> {
-    s.check(&h, false).map_err(session_error)?;
+    let guard = s.admission(&h, false).map_err(session_error)?;
     use Resource::*;
     let mut result = match resource {
         Overview | Rooms | Peers | Health | Recovery => {
-            let mut v = s.board.view(0).await.map_err(action_error)?;
+            let result = s.board.0.operator_view_checked(0, guard).await;
+            s.check(&h, false).map_err(session_error)?;
+            let mut v = result.map_err(action_error)?;
             let mut out = match resource {
                 Overview => {
                     v["alerts"] = json!(Alerts::current(&v));
@@ -351,7 +378,27 @@ async fn api(
                     json!({"mode":v["mode"],"active":v["active"],"wal_bytes":v["wal_bytes"],"pending_frames":v["pending_frames"],"peer_summary":v["peer_summary"]})
                 }
                 Recovery => {
-                    json!({"archive_anchor_seq":v["archive_anchor_seq"],"archive_anchor_hash":v["archive_hash"],"uncertain_effects":v["execution_counts"]["uncertain_effects"],"reconciliation_required":v["execution_counts"]["reconciliation_required"],"inaccessible_uncertain_effects":v["execution_counts"]["inaccessible_uncertain_effects"],"inaccessible_reconciliation_required":v["execution_counts"]["inaccessible_reconciliation_required"]})
+                    let mut recovery = json!({"archive_anchor_hash":v["archive_hash"]});
+                    for field in [
+                        "recovery_interlock",
+                        "recovery_cutoff_seq",
+                        "fenced_counts",
+                        "pending_context_count",
+                        "quarantined_approval_count",
+                        "receiver_pending",
+                        "archive_anchor_seq",
+                    ] {
+                        recovery[field] = v[field].take();
+                    }
+                    for field in [
+                        "uncertain_effects",
+                        "reconciliation_required",
+                        "inaccessible_uncertain_effects",
+                        "inaccessible_reconciliation_required",
+                    ] {
+                        recovery[field] = v["execution_counts"][field].take();
+                    }
+                    recovery
                 }
                 _ => unreachable!(),
             };
@@ -367,52 +414,58 @@ async fn api(
             }
             out
         }
-        _ => s
-            .board
-            .0
-            .execute(Priority::P1, move |db, a| {
-                let mut page = match resource {
-                    Facts | Events => db.operator_content(
-                        a,
-                        q.room
-                            .as_ref()
-                            .ok_or(ctxbus_core::Error::Invalid("room required"))?,
-                        matches!(resource, Events).then_some(q.after_seq.unwrap_or(0)),
-                        q.after_key.as_deref(),
-                    )?,
-                    Work => db.operator_work_page(
-                        a,
-                        q.room.as_ref(),
-                        q.before_seq,
-                        q.limit.unwrap_or(128),
-                    )?,
-                    Approvals | Patches => db.review_page(
-                        a,
-                        matches!(resource, Patches),
-                        q.before_seq,
-                        q.limit.unwrap_or(128),
-                    )?,
-                    Activity => {
-                        let mut items = db.activity_page(a, q.activity())?;
-                        // Core reverses for the chronological CLI. V1 presents keyset
-                        // order so the oldest (last) entry carries the exclusive cursor.
-                        items
-                            .as_array_mut()
-                            .ok_or(ctxbus_core::Error::Schema)?
-                            .reverse();
-                        let next = items
-                            .as_array()
-                            .and_then(|a| a.last())
-                            .and_then(|v| v.get("next_before_id"));
-                        json!({"next_before_id":next,"items":items})
+        _ => {
+            let result = s
+                .board
+                .0
+                .execute(Priority::P1, move |db, a| {
+                    if !guard() {
+                        return Err(ctxbus_core::Error::Denied);
                     }
-                    _ => unreachable!(),
-                };
-                page["recovery_incarnation"] = json!(db.recovery_incarnation()?);
-                Ok(page)
-            })
-            .await
-            .map_err(action_error)?,
+                    let mut page = match resource {
+                        Facts | Events => db.operator_content(
+                            a,
+                            q.room
+                                .as_ref()
+                                .ok_or(ctxbus_core::Error::Invalid("room required"))?,
+                            matches!(resource, Events).then_some(q.after_seq.unwrap_or(0)),
+                            q.after_key.as_deref(),
+                        )?,
+                        Work => db.operator_work_page(
+                            a,
+                            q.room.as_ref(),
+                            q.before_seq,
+                            q.limit.unwrap_or(128),
+                        )?,
+                        Approvals | Patches => db.review_page(
+                            a,
+                            matches!(resource, Patches),
+                            q.before_seq,
+                            q.limit.unwrap_or(128),
+                        )?,
+                        Activity => {
+                            let mut items = db.activity_page(a, q.activity())?;
+                            // Core reverses for the chronological CLI. V1 presents keyset
+                            // order so the oldest (last) entry carries the exclusive cursor.
+                            items
+                                .as_array_mut()
+                                .ok_or(ctxbus_core::Error::Schema)?
+                                .reverse();
+                            let next = items
+                                .as_array()
+                                .and_then(|a| a.last())
+                                .and_then(|v| v.get("next_before_id"));
+                            json!({"next_before_id":next,"items":items})
+                        }
+                        _ => unreachable!(),
+                    };
+                    page["recovery_incarnation"] = json!(db.recovery_incarnation()?);
+                    Ok(page)
+                })
+                .await;
+            s.check(&h, false).map_err(session_error)?;
+            result.map_err(action_error)?
+        }
     };
     if matches!(resource, Facts) {
         fact_strings(&mut result);
@@ -424,6 +477,7 @@ async fn api(
     let Some(Value::String(recovery_incarnation)) = fields.remove("recovery_incarnation") else {
         return Err(session_error(StatusCode::SERVICE_UNAVAILABLE));
     };
+    s.check(&h, false).map_err(session_error)?;
     Ok(Json(OperatorPage {
         recovery_incarnation,
         fields,
@@ -435,8 +489,10 @@ async fn action(
     h: HeaderMap,
     Json(input): Json<Action>,
 ) -> Result<Json<Value>, ApiError> {
+    let guard = s.admission(&h, true).map_err(session_error)?;
+    let result = s.board.apply_checked(input, guard).await;
     s.check(&h, true).map_err(session_error)?;
-    s.board.apply(input).await.map(Json).map_err(action_error)
+    result.map(Json).map_err(action_error)
 }
 fn action_error(e: Fault) -> ApiError {
     use ctxbus_core::Error;
@@ -499,11 +555,21 @@ struct Invalidation<'a> {
     recovery_incarnation: &'a str,
     head_seq: String,
     work_revision: String,
+    recovery_interlock: bool,
     domains: Vec<&'static str>,
     room_ids: Vec<&'a str>,
 }
 fn invalidation<'a>(old: &Value, v: &'a Value) -> Invalidation<'a> {
     let reset = old["recovery_incarnation"] != v["recovery_incarnation"];
+    let recovery_changed = [
+        "recovery_interlock",
+        "recovery_cutoff_seq",
+        "pending_context_count",
+        "quarantined_approval_count",
+        "receiver_pending",
+    ]
+    .iter()
+    .any(|k| old[*k] != v[*k]);
     let mut domains = vec!["overview"];
     let prior: BTreeMap<_, _> = list(old, "rooms")
         .iter()
@@ -534,6 +600,7 @@ fn invalidation<'a>(old: &Value, v: &'a Value) -> Invalidation<'a> {
         domains.push("health")
     }
     if reset
+        || recovery_changed
         || old["archive_seq"] != v["archive_seq"]
         || old["epoch"] != v["epoch"]
         || old["execution_counts"] != v["execution_counts"]
@@ -544,7 +611,8 @@ fn invalidation<'a>(old: &Value, v: &'a Value) -> Invalidation<'a> {
         domains.extend(["activity", "approvals", "patches"]);
     }
     if !domains.contains(&"work")
-        && (old["work_revision"] != v["work_revision"]
+        && (recovery_changed
+            || old["work_revision"] != v["work_revision"]
             || old["execution_counts"] != v["execution_counts"]
             || old["journal_id"] != v["journal_id"])
     {
@@ -554,6 +622,7 @@ fn invalidation<'a>(old: &Value, v: &'a Value) -> Invalidation<'a> {
         recovery_incarnation: txt(v, "recovery_incarnation"),
         head_seq: v["head_seq"].to_string(),
         work_revision: v["work_revision"].to_string(),
+        recovery_interlock: v["recovery_interlock"] == true,
         domains,
         room_ids,
     }
@@ -571,7 +640,7 @@ async fn subscribe(
         .map_err(|_| StatusCode::UNAUTHORIZED)?
         .lifetime
         .subscribe();
-    s.check(&h, false)?;
+    let admission = s.admission(&h, false)?;
     let _resume = h
         .get("last-event-id")
         .map(|v| {
@@ -587,7 +656,7 @@ async fn subscribe(
     let deadline = Duration::from_secs(10);
     let initial = tokio::select! {
         _ = revoked.changed() => return Err(StatusCode::UNAUTHORIZED),
-        result = tokio::time::timeout(deadline, s.board.view(0)) => {
+        result = tokio::time::timeout(deadline, s.board.0.operator_view_checked(0,admission)) => {
             result.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.map_err(|e|action_error(e).0)?
         }
     };

@@ -171,14 +171,26 @@ pub async fn run(
             loop {
                 let mut stream = s.subscribe(selected.clone(), after);
                 stream
-                    .drain(|u| {
-                        if h.json {
-                            println!("{}", serde_json::to_string(u)?);
-                        } else {
-                            output::update(&serde_json::to_value(u)?);
-                        }
-                        Ok(())
-                    })
+                    .drain_with_diagnostics(
+                        |u| {
+                            if h.json {
+                                println!("{}", serde_json::to_string(u)?);
+                            } else {
+                                output::update(&serde_json::to_value(u)?);
+                            }
+                            Ok(())
+                        },
+                        |u| {
+                            if let Ok(value) = serde_json::to_value(u) {
+                                if h.json {
+                                    println!("{value}")
+                                } else {
+                                    output::update(&value)
+                                }
+                            }
+                            eprintln!("Watch incomplete. Cursor stopped before omitted content.");
+                        },
+                    )
                     .await?;
                 after = stream.after_seq();
                 tokio::select! {_=tokio::signal::ctrl_c()=>break,_=tokio::time::sleep(std::time::Duration::from_secs(1))=>{}}

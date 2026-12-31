@@ -673,7 +673,8 @@ async fn versioned_metadata_room_pages_and_stream() {
     assert_eq!(v["head_seq"], "4");
     assert_eq!(v["recovery_incarnation"], overview["recovery_incarnation"]);
     assert_eq!(list(&v, "room_ids").len(), 2);
-    assert_eq!(v.as_object().unwrap().len(), 5);
+    assert_eq!(v.as_object().unwrap().len(), 6);
+    assert_eq!(v["recovery_interlock"], false);
     assert_eq!(v["work_revision"], "0");
     assert_eq!(overview["work_revision"], "0");
     let mut next = overview.clone();
@@ -861,4 +862,123 @@ fn raw_fact_digits_survive_wire_encoding() {
         "-9223372036854775808"
     );
     assert_eq!(f["conflict_set"][0]["conflict_id"], "opaque");
+}
+
+#[tokio::test]
+async fn recovery_release_invalidates_without_work_or_history_change() {
+    let (_dir, s, _) = setup();
+    s.board
+        .0
+        .execute(Priority::P0, |db, a| {
+            db.rotate_recovery_incarnation(a.now_ms)
+        })
+        .await
+        .unwrap();
+    let old = s.board.view(0).await.unwrap();
+    let recovery = get_json(&s, "/api/v1/recovery").await;
+    assert_eq!(recovery["recovery_interlock"], true);
+    assert_eq!(recovery["receiver_pending"], true);
+    assert!(recovery["recovery_cutoff_seq"].is_string());
+    assert!(recovery["fenced_counts"].is_object());
+    assert_eq!(recovery["pending_context_count"], 4);
+    s.board
+        .0
+        .execute(Priority::P0, |db, a| db.release_recovery(a, true))
+        .await
+        .unwrap();
+    let new = s.board.view(0).await.unwrap();
+    for key in ["head_seq", "work_revision", "journal_id"] {
+        assert_eq!(old[key], new[key]);
+    }
+    let frame = invalidation(&old, &new);
+    assert!(!frame.recovery_interlock);
+    for domain in ["work", "recovery"] {
+        assert!(frame.domains.contains(&domain));
+    }
+    assert_eq!(
+        get_json(&s, "/api/v1/recovery").await["recovery_interlock"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn rotation_fences_queued_content_and_action() {
+    let (_dir, s, _) = setup();
+    let (start, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let w = s.board.0.clone();
+    let blocker = tokio::spawn(async move {
+        w.execute(Priority::P1, move |_, _| {
+            start.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap()
+    });
+    started.await.unwrap();
+    let hold = action(
+        State(s.clone()),
+        headers(&s),
+        Json(Action::Hold {
+            room: None,
+            on: true,
+        }),
+    );
+    let facts = api(
+        State(s.clone()),
+        headers(&s),
+        Path(Resource::Facts),
+        Query(Filters {
+            room: Some(RoomId::parse("A:a").unwrap()),
+            ..Default::default()
+        }),
+    );
+    tokio::pin!(hold, facts);
+    tokio::select! {
+        biased;
+        _=&mut hold=>panic!("action did not queue"),
+        _=&mut facts=>panic!("content did not queue"),
+        _=tokio::task::yield_now()=>{}
+    }
+    s.rotate().unwrap();
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    assert_eq!(hold.await.err().unwrap().0, StatusCode::UNAUTHORIZED);
+    assert_eq!(facts.await.err().unwrap().0, StatusCode::UNAUTHORIZED);
+    assert_eq!(s.board.view(0).await.unwrap()["global_hold"], false);
+}
+
+#[tokio::test]
+async fn unclaimed_cancel_requires_reconciliation_on_all_pages() {
+    use store::{RoomRequest, WorkAction};
+    let (_dir, s, _) = setup();
+    s.board
+        .0
+        .execute(Priority::P1, |db, a| {
+            let seq = db.commit(a, &work_event(a)?, |_, _, _| true)?.seq;
+            for action in [WorkAction::Mark, WorkAction::Cancel] {
+                db.room_request(
+                    a,
+                    RoomRequest::Work {
+                        action,
+                        seq: Some(seq),
+                        token: None,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let recovery = get_json(&s, "/api/v1/recovery").await;
+    assert_eq!(recovery["reconciliation_required"], 1);
+    assert_eq!(
+        get_json(&s, "/api/v1/work").await["summary"]["reconciliation_required"],
+        1
+    );
+    assert_eq!(
+        get_json(&s, "/api/v1/overview").await["execution_counts"]["reconciliation_required"],
+        1
+    );
 }

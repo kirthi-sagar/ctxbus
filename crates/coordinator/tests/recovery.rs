@@ -140,6 +140,21 @@ async fn disk_pressure_reserves_control_and_resolution() {
     let row = db.merge_offline_edit(&b, offline(&b, "x", "two")).unwrap();
     let w = Writer::start(db, root.peer_id).unwrap();
     w.disk_sample(1000);
+    let diagnostic = w.clone();
+    tokio::task::spawn_blocking(move || {
+        use ctxbus_transport::StoreBackend;
+        let operator = PeerId::new("T0").unwrap();
+        diagnostic
+            .dashboard_authorized(operator.clone(), [b'T'; 32])
+            .unwrap();
+        assert!(diagnostic.dashboard_authorized(operator, [0; 32]).is_err());
+        assert!(matches!(
+            diagnostic.execute_store(Box::new(|_| panic!("mutation admitted"))),
+            Err(ctxbus_transport::Failure::Busy)
+        ));
+    })
+    .await
+    .unwrap();
     assert!(matches!(
         w.execute(Priority::P2, |db, a| db
             .put_fact(a, fact("ordinary", "blocked", 0)))

@@ -332,6 +332,9 @@ impl Store {
     // Hash ordered, table-tagged canonical records inside the checkpoint read transaction.
     // Exclude volatile peer telemetry and never serialize individual records into the export.
     fn state_digest(&self, scope: DigestScope) -> Result<String> {
+        self.covered_digest(scope, 2)
+    }
+    fn covered_digest(&self, scope: DigestScope, coverage: u64) -> Result<String> {
         let mut hash = Sha256::new();
         hash.update(match scope {
             DigestScope::Legacy => "ctxbus-operational-state-v1\n",
@@ -401,6 +404,9 @@ impl Store {
             ),
             ("cluster_meta", "meta_key,meta_value", "meta_key"),
         ] {
+            if coverage == 1 && table == "enrollment_tokens" {
+                continue;
+            }
             let policy = matches!(table, "peers" | "rooms" | "room_acl" | "enrollment_tokens");
             if table != "cluster_meta"
                 && match scope {
@@ -425,6 +431,12 @@ impl Store {
                 match scope {
                     DigestScope::Legacy => {
                         "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','archive_anchor_seq','archive_anchor_hash','active_node_id','node_role')"
+                    }
+                    DigestScope::Policy if coverage == 1 => {
+                        "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','active_node_id','node_role')"
+                    }
+                    DigestScope::Operations if coverage == 1 => {
+                        "WHERE meta_key GLOB 'budget:*' OR meta_key GLOB 'execution:*' OR meta_key GLOB 'taint_vis:*' OR meta_key GLOB 'exchange:*' OR meta_key GLOB 'turn:*' OR meta_key GLOB 'turn_floor:*' OR meta_key GLOB 'exchange_floor:*' OR meta_key GLOB 'paused:*'"
                     }
                     DigestScope::Policy => {
                         "WHERE meta_key GLOB 'context_pending:*' OR meta_key GLOB 'execution_binding:*' OR meta_key GLOB 'approval_quarantine:*' OR meta_key IN ('receiver_floor','receiver_incarnation','context_generation') OR meta_key GLOB 'invite:*' OR meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','active_node_id','node_role','recovery_interlock','recovery_cutoff_seq')"
@@ -459,7 +471,7 @@ impl Store {
         let anchor = self.archive_anchor()?;
         let exported_at_ms = wall_time_ms()?;
         Ok(
-            object!({"format_version":3,"policy_sha256":self.state_digest(DigestScope::Policy)?,"operational_sha256":self.state_digest(DigestScope::Operations)?,"workspace_id":self.workspace,"schema_version":Self::SCHEMA_VERSION,
+            object!({"format_version":3,"digest_coverage":2,"policy_sha256":self.state_digest(DigestScope::Policy)?,"operational_sha256":self.state_digest(DigestScope::Operations)?,"workspace_id":self.workspace,"schema_version":Self::SCHEMA_VERSION,
           "coordinator_epoch":self.epoch()?,"head_seq":head.seq,"head_hash":head.hash,
           "archive_anchor_seq":anchor.seq,"archive_anchor_hash":anchor.hash,"exported_at_ms":exported_at_ms}),
         )
@@ -482,16 +494,29 @@ impl Store {
             Ok(())
         })?;
         let version = cp["format_version"].as_u64().ok_or(Error::Schema)?;
+        let coverage = match cp.get("digest_coverage") {
+            None => 1,
+            Some(n) if n == 1 || n == 2 => n.as_u64().ok_or(Error::Schema)?,
+            _ => return Err(Error::Schema),
+        };
+        // Some unmarked v3 exporters already included invites and uncertainty.
+        // Never try a different algorithm for a signed, explicit coverage ID.
+        let matches_digest = |field: &str, scope| -> Result<bool> {
+            Ok(cp[field] == self.covered_digest(scope, coverage)?
+                || (cp.get("digest_coverage").is_none()
+                    && cp[field] == self.covered_digest(scope, 2)?))
+        };
         let operational = match version {
             1 => false,
             2 => cp["operational_sha256"] == self.state_digest(DigestScope::Legacy)?,
-            3 => cp["operational_sha256"] == self.state_digest(DigestScope::Operations)?,
+            3 => matches_digest("operational_sha256", DigestScope::Operations)?,
             _ => return Err(Error::Schema),
         };
         Ok(
             object!({"history_verified":history && boundary && anchor<=seq && head.seq>=seq && cp["workspace_id"]==self.workspace.as_str(),
             "epoch_valid":Some(self.epoch()?)>=cp["coordinator_epoch"].as_u64(),
-            "policy_match":version==3 && cp["policy_sha256"]==self.state_digest(DigestScope::Policy)?,
+            "legacy_coverage":version==3 && coverage==1,
+            "policy_match":version==3 && matches_digest("policy_sha256",DigestScope::Policy)?,
             "operational_match":operational}),
         )
     }
@@ -1216,10 +1241,32 @@ fn one_snapshot_walk_per_archive_checkpoint_and_live_comparison() {
         },
     })
     .unwrap();
+    db.issue_scoped_token(
+        &a,
+        EnrollmentRole::Peer,
+        &[3; 32],
+        500,
+        Some(&RoomId::parse("A:a").unwrap()),
+    )
+    .unwrap();
     let seq = db.operator_hold(&a, None, true).unwrap();
     WALKS.set(0);
     let mut cp = db.checkpoint().unwrap();
     assert_eq!(WALKS.replace(0), 1);
+    assert_eq!(cp["digest_coverage"], 2);
+    let mut old = cp.clone();
+    old.as_object_mut().unwrap().remove("digest_coverage");
+    assert_eq!(db.compare_checkpoint(&old).unwrap()["policy_match"], true);
+    old["policy_sha256"] = object!(db.covered_digest(DigestScope::Policy, 1).unwrap());
+    old["operational_sha256"] = object!(db.covered_digest(DigestScope::Operations, 1).unwrap());
+    assert_ne!(old["policy_sha256"], cp["policy_sha256"]);
+    for (fixture, legacy) in [(&old, true), (&cp, false)] {
+        let result = db.compare_checkpoint(fixture).unwrap();
+        assert_eq!(result["legacy_coverage"], legacy);
+        assert_eq!(result["policy_match"], true);
+        assert_eq!(result["operational_match"], true);
+    }
+    WALKS.set(0);
     db.archive(&a, seq).unwrap();
     assert_eq!(WALKS.replace(0), 1);
     assert_eq!(

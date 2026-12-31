@@ -60,6 +60,21 @@ pub type StoreJob = Box<dyn FnOnce(&mut Store) + Send>;
 /// Synchronous bridge used only from the blocking dispatch path.
 pub trait StoreBackend: Send + Sync {
     fn execute_store(&self, job: StoreJob) -> Result<()>;
+    /// Fixed read-only lookup. No arbitrary StoreJob may bypass disk preflight.
+    fn dashboard_authorized(&self, operator: PeerId, key: [u8; 32]) -> Result<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.execute_store(Box::new(move |db| {
+            let _ = tx.send(
+                db.registered_peer(&operator, &key)
+                    .is_ok_and(|p| p.tier == AccessTier::Admin),
+            );
+        }))?;
+        if rx.recv().map_err(|_| Failure::Offline)? {
+            Ok(())
+        } else {
+            Err(Failure::Auth)
+        }
+    }
     fn execute_control(&self, job: StoreJob) -> Result<()> {
         self.execute_store(job)
     }
@@ -1088,14 +1103,8 @@ impl DashboardPeer {
         let check = tokio::task::spawn_blocking(move || {
             let operator = hub.operator.clone();
             let ca = hub.ca.clone();
-            hub.access(move |db| {
-                ca.check_leaf(&cert, &key)?;
-                let peer = db.registered_peer(&operator, &key)?;
-                if peer.tier != AccessTier::Admin {
-                    return Err(Failure::Auth);
-                }
-                Ok(())
-            })
+            ca.check_leaf(&cert, &key)?;
+            hub.db.dashboard_authorized(operator, key)
         });
         matches!(
             tokio::time::timeout(Duration::from_secs(2), check).await,

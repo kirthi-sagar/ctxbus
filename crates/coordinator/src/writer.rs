@@ -649,11 +649,19 @@ impl Writer {
 impl Writer {
     /// Observing a dashboard must never append a replication record.
     pub async fn operator_view(&self, after: u64) -> Result<serde_json::Value> {
+        self.operator_view_checked(after, || true).await
+    }
+    pub async fn operator_view_checked(
+        &self,
+        after: u64,
+        authorized: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<serde_json::Value> {
         let (tx, rx) = oneshot::channel();
         let writer = self.clone();
         self.tx.send(Box::new(move|db,backend|{
             let result=(||{
                 writer.check(Priority::P0)?;
+                if !authorized(){return Err(core::Error::Denied.into())}
                 let mut view=db.operator_view(&writer.auth(),after)?;
                 let health=match backend{
                     Backend::Single=>serde_json::json!({}),
@@ -676,22 +684,43 @@ impl Writer {
 // executing an opaque transport operation directly on a replicated store.
 impl ctxbus_transport::StoreBackend for Writer {
     fn execute_store(&self, job: ctxbus_transport::StoreJob) -> ctxbus_transport::Result<()> {
-        self.enqueue_store(false, job)
+        self.enqueue_store(Priority::P2, job)
+    }
+    fn dashboard_authorized(
+        &self,
+        operator: PeerId,
+        key: [u8; 32],
+    ) -> ctxbus_transport::Result<()> {
+        use ctxbus_transport::Failure;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.enqueue_store(
+            Priority::P1,
+            Box::new(move |db| {
+                let _ = tx.send(
+                    db.registered_peer(&operator, &key)
+                        .is_ok_and(|p| p.tier == core::AccessTier::Admin),
+                );
+            }),
+        )?;
+        if rx.recv().map_err(|_| Failure::Offline)? {
+            Ok(())
+        } else {
+            Err(Failure::Auth)
+        }
     }
     fn execute_control(&self, job: ctxbus_transport::StoreJob) -> ctxbus_transport::Result<()> {
-        self.enqueue_store(true, job)
+        self.enqueue_store(Priority::P0, job)
     }
 }
 impl Writer {
     fn enqueue_store(
         &self,
-        control: bool,
+        priority: Priority,
         job: ctxbus_transport::StoreJob,
     ) -> ctxbus_transport::Result<()> {
         use ctxbus_transport::Failure;
         let writer = self.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        let priority = if control { Priority::P0 } else { Priority::P2 };
         self.lane(priority)
             .try_send(Box::new(move |db, backend| {
                 let result = (|| {

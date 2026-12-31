@@ -2660,3 +2660,97 @@ fn runner_page_skips_terminal_history_and_revisits_expired_leases() {
     );
     db.room_request(&worker, claim(67)).unwrap();
 }
+
+#[test]
+fn unowned_cancellations_include_private_and_legacy_work() {
+    let (_d, mut db, root) = fixture();
+    let a = join(&mut db, &root, "A", "A:a");
+    let b = join(&mut db, &root, "B", "A:a");
+    let dm = db.ensure_dm(&a, &b.peer_id).unwrap();
+    let work = |action, seq| R::Work {
+        action,
+        seq: Some(seq),
+        token: None,
+    };
+    let seq = submit(&mut db, &root, &message()).unwrap().seq;
+    db.room_request(&root, work(WorkAction::Mark, seq)).unwrap();
+    db.room_request(&root, work(WorkAction::Cancel, seq))
+        .unwrap();
+    let mut req = intent("read_only", "runner");
+    if let R::Submit { envelope, .. } = &mut req {
+        envelope.origin_peer_id = a.peer_id.clone();
+        envelope.to_room = dm.clone();
+        envelope.access_tier = AccessTier::Member;
+    }
+    let scope = |r| R::InChannel {
+        channel: Some(dm.clone()),
+        request: Box::new(r),
+    };
+    let hidden = db
+        .room_request_verified(&a, scope(req), |_, _, _| true)
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    db.room_request(&a, scope(work(WorkAction::Cancel, hidden)))
+        .unwrap();
+    assert_eq!(
+        db.room_request(&root, R::Explain { seq }).unwrap()["work"]["state"],
+        "reconciliation_required"
+    );
+    assert_eq!(
+        db.status_metadata(&root, true).unwrap()["cancellation_requested"]["reconciliation_required"]
+            ["count"],
+        2
+    );
+    let view = db.operator_overview(&root).unwrap();
+    let page = db.operator_work_page(&root, None, None, 10).unwrap();
+    assert_eq!(page["items"][0]["state"], "reconciliation_required");
+    for counts in [&view["execution_counts"], &page["summary"]] {
+        assert_eq!(counts["reconciliation_required"], 2);
+        assert_eq!(counts["inaccessible_reconciliation_required"], 1);
+    }
+    assert!(!view.to_string().contains(&dm.canonical()));
+    assert!(!page.to_string().contains(&dm.canonical()));
+}
+
+#[test]
+fn concurrent_operator_pages_have_one_revision() {
+    let (dir, mut db, a) = fixture();
+    let mut other = reopen(&dir);
+    let seqs = (0..24)
+        .map(|_| submit(&mut db, &a, &message()).unwrap().seq)
+        .collect::<Vec<_>>();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        let auth = &a;
+        let gate = &start;
+        s.spawn(move || {
+            gate.wait();
+            for seq in seqs {
+                other
+                    .room_request(
+                        auth,
+                        R::Work {
+                            action: WorkAction::Mark,
+                            seq: Some(seq),
+                            token: None,
+                        },
+                    )
+                    .unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..32 {
+            let page = db.operator_work_page(&a, None, None, 128).unwrap();
+            assert_eq!(page["summary"]["work_items"], page["work_revision"]);
+            assert_eq!(
+                page["work_revision"],
+                page["items"].as_array().unwrap().len()
+            );
+        }
+    });
+    assert_eq!(
+        db.operator_work_page(&a, None, None, 128).unwrap()["work_revision"],
+        24
+    );
+}

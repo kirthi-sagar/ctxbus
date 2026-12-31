@@ -28,17 +28,29 @@ impl Board {
         self.0.operator_view(cursor).await
     }
     pub async fn apply(&self, action: Action) -> Result<Value, Fault> {
+        self.apply_checked(action, || true).await
+    }
+    async fn apply_checked(
+        &self,
+        action: Action,
+        authorized: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<Value, Fault> {
         self.0
-            .execute(Priority::P0, move |db, a| match action {
-                Action::Hold { room, on } => {
-                    Ok(json!({"seq":db.operator_hold(a,room.as_ref(),on)?,"held":on}))
+            .execute(Priority::P0, move |db, a| {
+                if !authorized() {
+                    return Err(ctxbus_core::Error::Denied);
                 }
-                Action::Resolve {
-                    room,
-                    key,
-                    expect,
-                    keep,
-                } => Ok(json!(db.select_sibling(a, &room, &key, &expect, keep)?)),
+                match action {
+                    Action::Hold { room, on } => {
+                        Ok(json!({"seq":db.operator_hold(a,room.as_ref(),on)?,"held":on}))
+                    }
+                    Action::Resolve {
+                        room,
+                        key,
+                        expect,
+                        keep,
+                    } => Ok(json!(db.select_sibling(a, &room, &key, &expect, keep)?)),
+                }
             })
             .await
     }

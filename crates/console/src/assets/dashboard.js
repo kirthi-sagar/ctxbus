@@ -343,11 +343,19 @@ function chrome(){
  $('#tools').replaceChildren(div('local',icon('server'),div('roomInfo',el('strong','','Operator console'),muted(state.mode))));
  topbar();
 }
+function recoveryBanner(v){
+ if(!v.recovery_interlock)return null;
+ const banner=div('notice red',icon('alert'),'Recovery interlock active through sequence '+v.recovery_cutoff_seq+'. Inspect restored work before release. ',code('ctxbus --operator recovery list'));
+ banner.setAttribute('role','alert');
+ return banner;
+}
 function render(){
  const ticket=++revision;
  document.title='ctxbus · '+view;
  chrome();
  main.replaceChildren(band(el('h1','',view),view==='Overview'?div('privacy',icon('shield'),'Metadata only'):button('Refresh',()=>refresh().catch(problem),'outline')));
+ const banner=recoveryBanner(state);
+ if(banner)main.append(banner);
  if(state.global_hold&&view!=='Overview')main.append(div('notice red',icon('pause'),'Global HOLD active'));
  ({Overview:overview,Assistants:directory,Conversations:readView,Knowledge:readView,Work:work,Reviews:reviews,Operations:operations})[view](ticket);
 }
@@ -364,7 +372,7 @@ async function refresh(change){
  if(selected&&!state.rooms.some(r=>r.id===selected)){go(view);return}
  const domains={Assistants:['peers'],Reviews:['approvals','patches'],Work:['work'],Operations:['activity']};
  if(!old||!change||old.recovery_incarnation!==next.recovery_incarnation||view==='Overview'||
-   old.global_hold!==next.global_hold||domains[view]?.some(k=>change.domains.includes(k))||
+   old.recovery_interlock!==next.recovery_interlock||old.global_hold!==next.global_hold||domains[view]?.some(k=>change.domains.includes(k))||
    (!domains[view]&&(!selected||change.room_ids.includes(selected)||old.archive_anchor_seq!==next.archive_anchor_seq)))render();
  else {
   chrome();
@@ -408,7 +416,7 @@ const roomName=r=>r.room_label?r.room_label+' · '+r.id:r.id;
 function hazardNotice(counts){
  const {uncertain_effects:u,reconciliation_required:r,inaccessible_uncertain_effects:x,inaccessible_reconciliation_required:y}=counts;
  if(![u,r,x,y].every(Number.isSafeInteger))return div('notice amber','Workspace risk counts unavailable');
- if(!u&&!r)return div('notice green',icon('shield'),'No uncertain effects or required reconciliations');
+ if(!u&&!r&&!x&&!y)return div('notice green',icon('shield'),'No uncertain effects or required reconciliations');
  return div('notice red',icon('alert'),'Inspect before retrying. Accessible: '+(u-x)+' uncertain effects, '+(r-y)+' requiring reconciliation. Outside access: '+x+' uncertain effects, '+y+' requiring reconciliation.');
 }
 function alerts(){

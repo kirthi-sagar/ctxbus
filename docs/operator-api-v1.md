@@ -30,14 +30,14 @@ Treat sequence fields, journal IDs, page cursors, epochs, generations and policy
 | patches | before_seq, limit | Staging metadata including generation, base_commit_sha, patch_sha256, patch_bytes, state, reviewer and numeric ready. Paths may be null. No diff bytes. |
 | activity | room, kind, before_seq, before_id, limit | Journal items newest ID first. kind matches mode, phase or retained event kind. before_seq filters by event sequence. Page using next_before_id as before_id, preserving other filters. A sequence may have many phases. Nonmember details are empty with metadata_only true. |
 | health | none | mode, active, wal_bytes, pending_frames and peer_summary with head and epoch. |
-| recovery | none | Archive anchor sequence and hash, head, epoch and uncertain_effects. This does not inspect local recovery files. |
+| recovery | none | Archive anchor sequence and hash, head, epoch and uncertain_effects. Includes recovery_interlock, recovery_cutoff_seq (decimal string), fenced_counts, pending_context_count, quarantined_approval_count and receiver_pending. This does not inspect local recovery files. |
 | stream | after_seq, default 0, or Last-Event-ID header | Authenticated SSE invalidations, described below. |
 
 The facts and events aliases accept `facts?room=...` and `events?room=...` with the same cursors. Do not supply room twice. Work, approvals and patches return descending sequences with exclusive next_before_seq for before_seq. All four lists supporting limit accept 1–128 and default to 128. A null continuation ends the list. V1 activity copies the final row's next_before_id to the page. Legacy `/api/activity` remains a chronological array with numeric IDs and its marker on the first row.
 
 Alerts are stateless, sorted current conditions. A waiting, stuck or held peer appears once per overview, as does a nonzero unresolved conflict count. Disappearing conditions drop out immediately. These are neither historical notifications nor ten-second batches. Inbox counts include retained terminal records. Work and intent counts overlap, and pending approvals, staged patches and uncertain effects describe subsets. Never sum them as independent jobs.
 
-Workspace overview, unfiltered work summary and recovery report workspace-wide `uncertain_effects` and `reconciliation_required`. The latter counts expired or fenced leases with an uncertain effect, a claimed external approval or a started runner. These counts can overlap. Subtract the corresponding `inaccessible_uncertain_effects` and `inaccessible_reconciliation_required` to obtain readable counts. Inaccessible hazards add no room, actor or content fields. Room summaries remain scoped to readable rows.
+Workspace overview, unfiltered work summary and recovery report workspace-wide `uncertain_effects` and `reconciliation_required`. The latter includes unowned cancellations, cancelled work without a live lease, and expired or fenced leases with an uncertain effect, a claimed external approval or a started runner. These counts can overlap. Subtract the corresponding `inaccessible_uncertain_effects` and `inaccessible_reconciliation_required` to obtain readable counts. Inaccessible hazards add no room, actor or content fields. Room summaries remain scoped to readable rows.
 
 Facts and conflict siblings include `value_raw_json` alongside `value_json`. Display this string directly as text to preserve integer digits. It represents the stored JSON value and does not preserve original input whitespace. The canonical write protocol still requires decimal strings for numbers outside its safe range. Select siblings by conflict ID.
 
@@ -48,13 +48,13 @@ Use fetch with an Authorization header and a streaming UTF-8 decoder. A syntheti
 ```text
 id: 42
 event: invalidate
-data: {"recovery_incarnation":"demo-incarnation-A","head_seq":"42","work_revision":"8","domains":["overview","rooms","work","facts","events"],"room_ids":["demo:studio:paint"]}
+data: {"recovery_incarnation":"demo-incarnation-A","head_seq":"42","work_revision":"8","recovery_interlock":false,"domains":["overview","rooms","work","facts","events"],"room_ids":["demo:studio:paint"]}
 
 ```
 
 A blank line dispatches a frame. Ignore comments, join data lines with newlines and retain the last event ID for reconnect. The header takes precedence over after_seq. IDs are head sequences and can repeat. The server polls metadata roughly every two seconds, coalesces changes and invalidates on reconnect even for an unchanged head. This is not a replay log. Refresh overview and affected domains, dropping inaccessible rooms. Fetch content only for the selected room. Domains may also include peers, activity, approvals, patches, health and recovery.
 
-Overview, work pages and invalidations carry a decimal string `work_revision`. Compare it within one recovery incarnation. Lease and decision changes can advance it without moving the head. Expiry alone can change hazard counts without moving either counter. Honor the work domain in both cases.
+Overview, work pages and invalidations carry a decimal string `work_revision`. Compare it within one recovery incarnation. Interlock transitions invalidate recovery and work even at the same revision. Lease and decision changes can advance it without moving the head. Expiry alone can change hazard counts without moving either counter. Honor the work domain in both cases.
 
 Clear sensitive views on disconnect and show the last successful sync while reconnecting. Rotation closes existing streams. A new request with the old token returns 401. On 401, 403 or 410 discard the tab credential, clear rendered data and stop retries.
 

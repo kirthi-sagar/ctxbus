@@ -228,7 +228,6 @@ impl Drop for Stage {
                     .args(["worktree", "remove", "--force"])
                     .arg(git_path(&self.path)?),
             )?;
-            read_git(git(&self.repo)?.args(["worktree", "prune"]))?;
             Ok(())
         };
         if let Err(e) = remove() {
@@ -427,27 +426,113 @@ fn tracked_diff(repo: &Path, base: &str) -> Result<String> {
     ]))
 }
 
-// Plain git apply leaves additions untracked. Include them without staging
-// anything in the operator's index or writing their contents to the object store.
-fn recovered_diff(repo: &Path, base: &str, home: &Path) -> Result<String> {
+// Derive the affected path set from the two Git trees, never from status
+// or a scan of the working directory. Renames become delete/add pairs.
+fn matches_patch(repo: &Path, base: &str, home: &Path, diff: &[u8], applied: bool) -> Result<bool> {
     let scratch = backup::Stage::new(home)?;
-    let index = git_path(&scratch.0.canonicalize()?.join("index"))?;
+    let dir = scratch.0.canonicalize()?;
+    let index = git_path(&dir.join("index"))?;
+    // Cached apply writes blobs. Keep them out of the operator's object store.
+    let objects = git_path(&dir.join("objects"))?;
+    fs::create_dir(&objects)?;
+    let source = read_git(git(repo)?.args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "objects",
+    ]))?;
+    let source = git_path(Path::new(source.trim_end_matches(['\r', '\n'])))?;
+    let alternates = std::env::join_paths([source])?;
     let isolated = || -> Result<Git> {
         let mut cmd = git(repo)?;
-        cmd.env("GIT_INDEX_FILE", &index);
+        cmd.env("GIT_INDEX_FILE", &index)
+            .env("GIT_OBJECT_DIRECTORY", &objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alternates);
         Ok(cmd)
     };
     read_git(isolated()?.args(["read-tree", base]))?;
-    read_git(isolated()?.args(["add", "--intent-to-add", "--", "."]))?;
-    read_git(isolated()?.args([
-        "diff",
-        "--binary",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--ita-invisible-in-index",
+    run_git(
+        isolated()?.args(["apply", "--cached", "--whitespace=nowarn", "-"]),
+        Some(diff),
+        GIT_TIMEOUT,
+    )?;
+    let records = read_git(isolated()?.args([
+        "diff-index",
+        "--cached",
+        "--raw",
+        "--no-renames",
+        "--no-abbrev",
+        "-z",
         base,
         "--",
-    ]))
+    ]))?;
+    if records.is_empty() {
+        return Ok(false);
+    }
+    let mut fields = records.split_terminator('\0');
+    while let Some(header) = fields.next() {
+        let parts = header
+            .strip_prefix(':')
+            .ok_or("invalid Git record")?
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>();
+        let [old, new, before, after, _] = parts.as_slice() else {
+            return Err("invalid Git metadata".into());
+        };
+        let (mode, oid) = if applied {
+            (*new, *after)
+        } else {
+            (*old, *before)
+        };
+        let name = Path::new(fields.next().ok_or("missing Git path")?);
+        if name.as_os_str().is_empty()
+            || name
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err("invalid Git path".into());
+        }
+        let path = repo.join(name);
+        check(path.parent().ok_or("missing parent")?)?;
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && mode == "000000" => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            other => other?,
+        };
+        let actual = match mode {
+            "120000" if meta.is_symlink() => {
+                let link = fs::read_link(&path)?;
+                run_git(
+                    git(repo)?.args(["hash-object", "--stdin"]),
+                    Some(link.as_os_str().as_encoded_bytes()),
+                    GIT_TIMEOUT,
+                )?
+            }
+            "100644" | "100755" if meta.is_file() => {
+                check(&path)?;
+                #[cfg(unix)]
+                let executable = {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o100 != 0
+                };
+                #[cfg(not(unix))]
+                let executable = false;
+                if executable != (mode == "100755") {
+                    return Ok(false);
+                }
+                read_git(
+                    git(repo)?
+                        .args(["hash-object", "--no-filters", "--"])
+                        .arg(git_path(&path)?),
+                )?
+            }
+            _ => return Ok(false),
+        };
+        if actual.trim() != oid {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 // Only the private local apply journal supplies the target, including imported patches.
@@ -479,15 +564,22 @@ fn verify_recovery(journal: &Path, row: &Value, outcome: &str) -> Result<()> {
     }
     let expected = row["base_commit_sha"].as_str().ok_or("missing base")?;
     let verified = match outcome {
-        "applied" => {
+        "applied" | "rejected" => {
+            let home = journal.parent().ok_or("missing workspace")?;
+            let path = v["source_patch"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    home.join("patches")
+                        .join(format!("{}-{}.patch", row["seq"], row["generation"]))
+                });
+            let diff = file(&path)?;
+            if canonical::digest(&diff) != row["patch_sha256"] || row["patch_bytes"] != diff.len() {
+                return Err("patch digest or size mismatch".into());
+            }
             read_git(git(repo)?.args(["rev-parse", "--verify", "HEAD"]))?.trim() == expected
-                && canonical::digest(recovered_diff(
-                    repo,
-                    expected,
-                    journal.parent().ok_or("missing workspace")?,
-                )?) == row["patch_sha256"]
+                && matches_patch(repo, expected, home, &diff, outcome == "applied")?
         }
-        "rejected" => base(repo)? == expected,
         "stale" => base(repo)? != expected,
         _ => false,
     };
@@ -607,7 +699,7 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
     // Explicit operator apply overrides HOLD, which fences automated execution.
     let intent = json!({
         "seq": seq, "generation": row["generation"], "repo_path": target,
-        "base_commit_sha": expected, "patch_sha256": sha, "phase": "applying"
+        "base_commit_sha": expected, "patch_sha256": sha, "phase": "applying", "source_patch":path.canonicalize()?
     });
     backup::publish(&journal, &serde_json::to_vec(&intent)?)?;
     if repo.canonicalize()? != Path::new(intent["repo_path"].as_str().ok_or("invalid path")?)
@@ -642,4 +734,77 @@ pub fn approvals(h: &Home, cmd: Approvals) -> Result<()> {
         }
     };
     h.emit(output::review, value)
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_ignored_paths_modes_links_and_partial_apply() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let d = tempfile::tempdir()?;
+    let home = d.path().canonicalize()?;
+    let repo = home.join("repo");
+    fs::create_dir(&repo)?;
+    let run = |args: &[&str]| read_git(git(&repo)?.args(args));
+    run(&["init", "--object-format=sha1"])?;
+    fs::write(repo.join(".gitignore"), "*.ignored\n")?;
+    fs::write(repo.join("old"), "old\n")?;
+    fs::write(repo.join("script"), "script\n")?;
+    run(&["add", "."])?;
+    run(&[
+        "-c",
+        "user.name=A",
+        "-c",
+        "user.email=a@example.org",
+        "commit",
+        "--no-gpg-sign",
+        "-m",
+        "base",
+    ])?;
+    let head = base(&repo)?;
+    let stale = home.join("unrelated");
+    read_git(
+        git(&repo)?
+            .args(["worktree", "add", "--detach"])
+            .arg(git_path(&stale)?),
+    )?;
+    fs::remove_dir_all(&stale)?;
+    run(&["config", "gc.worktreePruneExpire", "now"])?;
+    let before = run(&["worktree", "list", "--porcelain"])?;
+    drop(Stage::new(&home, &repo, 1, 1)?);
+    assert_eq!(before, run(&["worktree", "list", "--porcelain"])?);
+    let new = repo.join("new.ignored");
+    let renamed = repo.join("renamed.ignored");
+    let script = repo.join("script");
+    fs::rename(repo.join("old"), &renamed)?;
+    fs::write(&new, "added\n")?;
+    symlink("script", repo.join("link"))?;
+    run(&["add", "-f", "."])?;
+    run(&["update-index", "--chmod=+x", "script"])?;
+    let patch = run(&["diff", "--cached", "-M", "--binary"])?;
+    assert!(patch.contains("rename to renamed.ignored"));
+    run(&["reset", "--hard", "HEAD"])?;
+    let index = repo.join(".git/index");
+    let original = fs::read(&index)?;
+    let verify = |applied| matches_patch(&repo, &head, &home, patch.as_bytes(), applied);
+    assert!(verify(false)?);
+    fs::write(&new, "added\n")?;
+    assert!(!verify(false)? && !verify(true)?);
+    fs::remove_file(&new)?;
+    apply(&repo, patch.as_bytes(), false)?;
+    for setting in ["false", "true"] {
+        run(&["config", "diff.renames", setting])?;
+        assert!(verify(true)? && !verify(false)?);
+    }
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o644))?;
+    assert!(!verify(true)?);
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    fs::remove_file(repo.join("link"))?;
+    symlink("old", repo.join("link"))?;
+    assert!(!verify(true)?);
+    fs::remove_file(repo.join("link"))?;
+    symlink("script", repo.join("link"))?;
+    fs::write(renamed, "wrong")?;
+    assert!(!verify(true)?);
+    assert_eq!(original, fs::read(index)?);
+    Ok(())
 }

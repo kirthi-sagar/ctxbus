@@ -35,13 +35,13 @@ struct ExecutionCounts {
 
 // These sets overlap. A lost effect is immediately uncertain and can also
 // require reconciliation once the lease expires or its epoch is fenced.
-const HAZARDS: &str = "count(*) FILTER(WHERE i.attempt_state='effect_uncertain'),
-    count(*) FILTER(WHERE w.state IN ('claimed','running','cancellation_requested')
-        AND w.owner IS NOT NULL AND (w.epoch IS NOT :epoch OR coalesce(w.until_ms,0)<=:now)
+// Keep in step with work::Item::state, including cancellations without a lease.
+const RECONCILE: &str = "(w.state='cancellation_requested' AND
+    (w.owner IS NULL OR w.epoch IS NOT :epoch OR coalesce(w.until_ms,0)<=:now))
+    OR (w.state IN ('claimed','running') AND (w.epoch IS NOT :epoch OR coalesce(w.until_ms,0)<=:now)
         AND (i.attempt_state='effect_uncertain'
              OR (i.effect_class='external_approval' AND w.generation>0)
-             OR (i.delivery_mode='runner' AND i.process_state!='none')))";
-
+             OR (i.delivery_mode='runner' AND i.process_state IS NOT 'none')))";
 impl Store {
     /// Local operator directory without fetching notebook contents or tainting a session.
     pub fn active_labels(&self, a: &CommitAuthority) -> Result<Vec<(PeerId, Option<String>)>> {
@@ -183,7 +183,21 @@ impl Store {
         if !(1..=128).contains(&limit) {
             return Err(Error::Invalid("work limit"));
         }
-        let view = self.operator_overview(a)?;
+        let tx = self.db.unchecked_transaction()?;
+        let page = self.work_page_in(&tx, a, room, before, limit)?;
+        self.finish_read(tx)?;
+        Ok(page)
+    }
+
+    fn work_page_in(
+        &self,
+        tx: &Transaction<'_>,
+        a: &CommitAuthority,
+        room: Option<&RoomId>,
+        before: Option<Seq>,
+        limit: usize,
+    ) -> Result<Value> {
+        let view = self.overview_in(tx, a)?;
         let scope = if let Some(room) = room {
             let name = room.canonical();
             view["rooms"]
@@ -193,21 +207,19 @@ impl Store {
         } else {
             &view
         };
-        let mut stmt=self.db.prepare(
-            "SELECT w.seq,w.room_id,w.state,w.generation,i.delivery_mode,i.effect_class,i.attempt_state,i.process_state
+        let mut stmt=tx.prepare(&format!(
+            "SELECT w.seq,w.room_id,CASE WHEN {RECONCILE} THEN 'reconciliation_required' ELSE w.state END,w.generation,i.delivery_mode,i.effect_class,i.attempt_state,i.process_state
              FROM work_items w JOIN room_acl a USING(workspace_id,room_id)
              LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
-             WHERE w.workspace_id=?1 AND a.peer_id=?2 AND a.revoked_at_ms IS NULL
+             WHERE w.workspace_id=:ws AND a.peer_id=:peer AND a.revoked_at_ms IS NULL
              AND json_extract(a.capabilities_json,'$.read') AND w.seq>a.joined_seq AND w.visibility>=a.access_tier
-             AND (?3 IS NULL OR w.room_id=?3) AND (?4 IS NULL OR w.seq<?4)
-             ORDER BY w.seq DESC LIMIT ?5")?;
-        let mut rows = stmt.query(params![
-            self.workspace.as_str(),
-            a.peer_id.as_str(),
-            room.map(RoomId::canonical),
-            before,
-            limit + 1
-        ])?;
+             AND (:room IS NULL OR w.room_id=:room) AND (:before IS NULL OR w.seq<:before)
+             ORDER BY w.seq DESC LIMIT :limit"))?;
+        let mut rows = stmt.query(rusqlite::named_params! {
+            ":ws":self.workspace.as_str(),":peer":a.peer_id.as_str(),
+            ":room":room.map(RoomId::canonical),":before":before,":limit":limit+1,
+            ":epoch":a.coordinator_epoch,":now":a.now_ms
+        })?;
         let mut items: Vec<Value> = vec![];
         let mut next = None;
         while let Some(row) = rows.next()? {
@@ -235,12 +247,20 @@ impl Store {
 
     pub fn operator_overview(&self, a: &CommitAuthority) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
-        let p = principal(&tx, &a.peer_id)?;
+        let mut view = self.overview_in(&tx, a)?;
+        self.finish_read(tx)?;
+        let wal = self.wal_stats()?;
+        view["wal_bytes"] = object!(wal.wal_bytes);
+        view["pending_frames"] = object!(wal.pending_frames);
+        Ok(view)
+    }
+    fn overview_in(&self, tx: &Transaction<'_>, a: &CommitAuthority) -> Result<Value> {
+        let p = principal(tx, &a.peer_id)?;
         admin(&p)?;
         if self.epoch()? != a.coordinator_epoch {
             return Err(Error::StaleEpoch);
         }
-        let rooms = Self::channel_directory(&tx, &p, false)?;
+        let rooms = Self::channel_directory(tx, &p, false)?;
         let head = self.head()?;
         let anchor = self.archive_anchor()?;
         let mut notebooks = vec![];
@@ -250,19 +270,22 @@ impl Store {
             [self.workspace.as_str()],
             |r| r.get(0),
         )?;
-        let work_revision = events::count(&tx, "work_revision")?;
+        let work_revision = events::count(tx, "work_revision")?;
+        let hazards = format!(
+            "count(*) FILTER(WHERE i.attempt_state='effect_uncertain'),count(*) FILTER(WHERE {RECONCILE})"
+        );
         let mut totals = ExecutionCounts::default();
         let mut changes = vec![];
         for channel in rooms {
             let room = channel.room_id;
             let name = room.canonical();
-            let (acl, seq, floor, version) = blackboard::snapshot_scope(&tx, &p.peer_id, &room)?;
+            let (acl, seq, floor, version) = blackboard::snapshot_scope(tx, &p.peer_id, &room)?;
             let journal:u64=tx.query_row("SELECT coalesce(max(id),0) FROM delivery_journal WHERE workspace_id=?1 AND room_id=?2",params![self.workspace.as_str(),name],|r|r.get(0))?;
             let args = params![self.workspace.as_str(), name, floor, acl.tier as u8];
             let count:u64=tx.query_row("SELECT count(*) FROM shared_blackboard WHERE workspace_id=?1 AND room_id=?2 AND updated_by_seq>?3 AND visibility_tier>=?4 AND status='conflicted'",args,|r|r.get(0))?;
             conflicts += count;
             let inbox_messages=tx.query_row("SELECT count(*) FROM inbox_messages WHERE workspace_id=?1 AND target_room_id=?2 AND created_seq>?3",params![self.workspace.as_str(),name,floor],|r|r.get(0))?;
-            let counts=tx.query_row(&format!("SELECT count(*),count(i.seq),count(*) FILTER(WHERE d.state='pending'),count(*) FILTER(WHERE s.state='staged'),{HAZARDS}
+            let counts=tx.query_row(&format!("SELECT count(*),count(i.seq),count(*) FILTER(WHERE d.state='pending'),count(*) FILTER(WHERE s.state='staged'),{hazards}
               FROM work_items w LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
               LEFT JOIN approval_decisions d USING(workspace_id,room_id,seq)
               LEFT JOIN staged_patches s USING(workspace_id,room_id,seq)
@@ -280,14 +303,14 @@ impl Store {
             if pending > 0 {
                 changes.push(object!({"room":name,"pending":pending}));
             }
-            notebooks.push(object!({"id":name,"room_label":display_label(&channel.label),"channel_kind":channel.channel_kind,"member_count":channel.member_count,"seq":seq,"policy_version":version,"journal_id":journal,"conflicts":count,"execution_counts":counts,"held":held(&tx,&name)?,"room_hold":meta(&tx,&format!("hold:{name}")).is_ok_and(|s|s=="1")}));
+            notebooks.push(object!({"id":name,"room_label":display_label(&channel.label),"channel_kind":channel.channel_kind,"member_count":channel.member_count,"seq":seq,"policy_version":version,"journal_id":journal,"conflicts":count,"execution_counts":counts,"held":held(tx,&name)?,"room_hold":meta(tx,&format!("hold:{name}")).is_ok_and(|s|s=="1")}));
         }
         // Only scalar hazard totals cross the room ACL boundary. Subtract the
         // visible rows (including join and visibility checks) in this snapshot.
         let (uncertain, reconcile): (u64, u64) = tx.query_row(
-            &format!("SELECT {HAZARDS} FROM execution_intents i
-                LEFT JOIN work_items w USING(workspace_id,room_id,seq)
-                WHERE i.workspace_id=:ws"),
+            &format!("SELECT {hazards} FROM work_items w
+                LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
+                WHERE w.workspace_id=:ws"),
             rusqlite::named_params!{":ws":self.workspace.as_str(),":epoch":a.coordinator_epoch,":now":a.now_ms},
             |r| Ok((r.get(0)?,r.get(1)?)),
         )?;
@@ -299,12 +322,12 @@ impl Store {
             .ok_or(Error::Schema)?;
         totals.uncertain_effects = uncertain;
         totals.reconciliation_required = reconcile;
-        let summary = counts(&tx, &p, None)?;
+        let summary = counts(tx, &p, None)?;
         let mut tasks = vec![];
         let mut q=tx.prepare(&format!("SELECT i.message_id,i.target_room_id,i.target_peer_id,i.origin_peer_id,i.state,i.updated_at_ms,i.created_seq{ACTIVE} AND a.room_id=?3 ORDER BY i.created_seq LIMIT {TASK_PAGE}"))?;
         for notebook in &mut notebooks {
             let name = notebook["id"].as_str().ok_or(Error::Schema)?;
-            let totals = counts(&tx, &p, Some(name))?;
+            let totals = counts(tx, &p, Some(name))?;
             let mut room_tasks = vec![];
             let mut rows = q.query(params![self.workspace.as_str(), p.peer_id.as_str(), name])?;
             while let Some(r) = rows.next()? {
@@ -372,19 +395,24 @@ impl Store {
         }
         drop(rows);
         drop(q);
-        let recovery = maintenance::recovery_status(&tx)?;
+        let recovery = maintenance::recovery_status(tx)?;
         let incarnation = self.recovery_incarnation()?;
-        let global_hold = held(&tx, "*")?;
+        let global_hold = held(tx, "*")?;
         let healthy = peers.iter().filter(|v| v["healthy"] == true).count();
         let journal_id: u64 = self.db.query_row(
             "SELECT coalesce(max(id),0) FROM delivery_journal",
             [],
             |r| r.get(0),
         )?;
-        let mode = meta(&tx, "node_role")?;
-        let active = meta(&tx, "active_node_id")?;
-        self.finish_read(tx)?;
-        let wal = self.wal_stats()?;
+        let mode = meta(tx, "node_role")?;
+        let active = meta(tx, "active_node_id")?;
+        let (pending, quarantined): (u64, u64) = tx.query_row(
+            "SELECT
+            (SELECT count(*) FROM cluster_meta WHERE meta_key GLOB 'context_pending:*'),
+            (SELECT count(*) FROM cluster_meta WHERE meta_key GLOB 'approval_quarantine:*')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         Ok(object!({
             "workspace":self.workspace,"workspace_id":self.workspace,"recovery_incarnation":incarnation,
             "recovery_interlock":recovery["recovery_interlock"],"recovery_cutoff_seq":recovery["recovery_cutoff_seq"],"fenced_counts":recovery["fenced_counts"],
@@ -393,8 +421,8 @@ impl Store {
             "execution_counts":totals,"peer_summary":{"active":peers.len(),"healthy":healthy},
             "journal_id":journal_id,"mode":mode,"active":active,"global_hold":global_hold,
             "rooms":notebooks,"peers":peers,"task_summary":summary,"tasks":tasks,
-            "changelog":changes,"conflicts":conflicts,"wal_bytes":wal.wal_bytes,
-            "pending_frames":wal.pending_frames,"archive_seq":anchor.seq,"archive_hash":anchor.hash
+            "changelog":changes,"conflicts":conflicts,"pending_context_count":pending,"quarantined_approval_count":quarantined,
+            "receiver_pending":maintenance::receiver_pending(tx)?,"archive_seq":anchor.seq,"archive_hash":anchor.hash
         }))
     }
 }
