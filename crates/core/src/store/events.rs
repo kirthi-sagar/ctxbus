@@ -476,6 +476,20 @@ impl Store {
             .events_with_scope(id, room, after, limit, None, None)?
             .0)
     }
+    /// Same byte limit and stop-before-marker rule as room history.
+    pub fn delivery_page(
+        &self,
+        id: &PeerId,
+        room: &RoomId,
+        after: Seq,
+        limit: usize,
+    ) -> Result<(EventPage, Option<Value>)> {
+        let mut markers = Vec::new();
+        let page = self
+            .events_with_scope(id, room, after, limit, Some(&mut markers), None)?
+            .0;
+        Ok((page, markers.pop()))
+    }
     pub(super) fn events_with_scope(
         &self,
         id: &PeerId,

@@ -194,7 +194,51 @@ impl Delivery {
     }
     // Room cursor progress retires message metadata. Work invitations can appear
     // out of sequence and must retain their exact generation, never a cursor.
+    // Policy refusals happened before paste and can be evaluated again.
+    // Never evict ambiguous paste attempts or submitted work to make room.
+    fn trim_pauses(&mut self, keep: usize) -> usize {
+        let mut pauses: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                matches!(
+                    phase_of(e),
+                    "paused_taint" | "paused_untrusted_peer" | "paused_slash"
+                )
+            })
+            .map(|(id, e)| (e.1.last().map(|p| p.1), id.clone()))
+            .collect();
+        let count = pauses.len().saturating_sub(keep);
+        if count > 0 {
+            pauses.sort_unstable();
+            for (_, id) in pauses.into_iter().take(count) {
+                self.entries.remove(&id);
+                self.attempted.remove(&id);
+            }
+            eprintln!(
+                "Direct compacted {count} policy pauses. Review trust, taint and slash policy before retrying."
+            );
+        }
+        count
+    }
+    fn reserve_entry(&mut self) -> Result<()> {
+        if self.entries.len() >= MAX_ENTRIES - HISTORY {
+            self.compact();
+            self.trim_pauses(0);
+            let count = self.entries.len();
+            if count >= MAX_ENTRIES - HISTORY {
+                eprintln!(
+                    "Direct journal {count}/{MAX_ENTRIES}. Inspect pending pastes and reconcile outstanding work in the operator CLI."
+                );
+            }
+            if count >= MAX_ENTRIES {
+                return Err(format!("Direct journal full ({count}/{MAX_ENTRIES}). Inspect outstanding invitations and pending pastes before restarting.").into());
+            }
+        }
+        Ok(())
+    }
     fn compact(&mut self) -> bool {
+        let trimmed = self.trim_pauses(HISTORY);
         let mut completed = Vec::new();
         for (id, entry) in &self.entries {
             if matches!(phase_of(entry), "acknowledged" | "room_progress_observed")
@@ -208,7 +252,7 @@ impl Delivery {
         }
         let count = completed.len().saturating_sub(HISTORY);
         if count == 0 {
-            return false;
+            return trimmed > 0;
         }
         completed.sort_unstable();
         for (_, id) in completed.into_iter().take(count) {
@@ -406,8 +450,8 @@ impl Delivery {
         phase: &str,
     ) -> Result<()> {
         let seq = b.seq;
-        if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key(room, b)) {
-            return Err("Direct journal full. Inspect outstanding invitations and paused deliveries before restarting. No pending state was discarded.".into());
+        if !self.entries.contains_key(&key(room, b)) {
+            self.reserve_entry()?;
         }
         self.attempted.insert(key(room, b));
         let entry = self
@@ -732,7 +776,7 @@ fn confirm(d: &dyn TerminalDriver, o: &Relay, before: &str, payload: &str) -> Re
             && !s.contains('\n')
             && !s[..s.len() - 1].contains(']')
     });
-    if after == before || blocked(&after, o) || !(echoed || collapsed) {
+    if after == before || blocked(&after, o) || !(echoed || (!o.strict_echo && collapsed)) {
         return Err("unconfirmed paste or changed prompt; Enter withheld".into());
     }
     d.inject(None)

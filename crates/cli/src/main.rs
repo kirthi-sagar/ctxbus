@@ -670,7 +670,14 @@ async fn run(mut o: Options) -> Result<()> {
             let mut after = view["recent"]["through_seq"]
                 .as_u64()
                 .ok_or("invalid cursor")?;
+            let blocked = output::watch_blocked(&view);
             h.emit(output::watch, view)?;
+            if blocked && !once {
+                return Err(
+                    "Watch incomplete. Inspect the reported oversized items before resuming."
+                        .into(),
+                );
+            }
             if !once {
                 loop {
                     let mut page = db.room_request(&a, scoped(R::Events { after, limit: 32 }))?;
@@ -683,13 +690,24 @@ async fn run(mut o: Options) -> Result<()> {
                         snap["gap_through_seq"] = json!(anchor);
                         snap["snapshot_seq"] = snap["seq"].clone();
                         snap["seq"] = json!(anchor);
+                        let incomplete = snap["incomplete"] == true;
                         h.emit(output::update, json!({"Snapshot":snap}))?;
+                        if incomplete {
+                            return Err(
+                                "Watch incomplete. Inspect omitted facts before resuming.".into()
+                            );
+                        }
                     }
                     for e in page["events"].as_array_mut().ok_or("invalid page")? {
                         h.emit(output::update, json!({"Event":e}))?;
                     }
                     for item in page["oversized"].as_array().ok_or("invalid page")? {
                         h.emit(output::update, json!({"Oversized":item}))?;
+                    }
+                    if page["oversized"].get(0).is_some() {
+                        return Err(
+                            "Watch incomplete. Inspect the oversized event before resuming.".into(),
+                        );
                     }
                     after = page["through_seq"].as_u64().ok_or("invalid cursor")?;
                     if !page["next_after_seq"].is_null() {

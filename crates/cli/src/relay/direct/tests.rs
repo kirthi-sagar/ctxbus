@@ -135,6 +135,12 @@ fn ambiguous_echo_and_human_input_never_submit() {
     d.tail.replace("> [Pasted text #1 +4 lines]".into());
     confirm(&d, &o, ">", "hello").unwrap();
     assert_eq!(d.enters.get(), 1);
+    let strict = options(&["--strict-echo"]);
+    assert!(confirm(&d, &strict, ">", "hello").is_err());
+    assert_eq!(d.enters.get(), 1);
+    d.tail.replace("> hello".into());
+    confirm(&d, &strict, ">", "hello").unwrap();
+    assert_eq!(d.enters.get(), 2);
 }
 
 fn member(db: &mut Store, root: &CommitAuthority, name: &str) -> (Arc<Identity>, CommitAuthority) {
@@ -750,4 +756,33 @@ fn work_compaction_requires_positive_evidence_and_preserves_ambiguity() {
         open(&h, &root(), &cleared).unwrap().scan.get(&room),
         Some(&6)
     );
+}
+
+#[test]
+fn policy_pauses_cannot_exhaust_paste_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = fixtures::room();
+    let mut d = open(&home(dir.path()), &root(), &options(&[])).unwrap();
+    let protected = ["prepared", "pasted", "paused_ambiguous"];
+    for n in 0..MAX_ENTRIES + 100 {
+        d.reserve_entry().unwrap();
+        let phase = protected
+            .get(n)
+            .copied()
+            .unwrap_or(["paused_taint", "paused_slash", "paused_untrusted_peer"][n % 3]);
+        let id = key(&room, Bell::message(n as u64 + 1));
+        d.attempted.insert(id.clone());
+        d.entries
+            .insert(id, (room.clone(), vec![(phase.into(), n as i64)]));
+    }
+    d.reserve_entry().unwrap();
+    assert!(d.entries.len() < MAX_ENTRIES);
+    assert_eq!(d.attempted.len(), d.entries.len());
+    for (n, phase) in protected.iter().enumerate() {
+        assert_eq!(
+            phase_of(&d.entries[&key(&room, Bell::message(n as u64 + 1))]),
+            *phase
+        );
+    }
+    assert!(!d.seen(&room, Bell::message(9999)));
 }

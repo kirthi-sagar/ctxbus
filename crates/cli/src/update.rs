@@ -125,10 +125,7 @@ fn check_workspaces(base: &Path, (min, max): (u32, u32)) -> Result<()> {
 
 // Manifest v1 has no schema field. Use known release boundaries for explicit
 // rollbacks and refuse to guess compatibility with databases newer than us.
-fn schema_guard(path: &Path, to: Option<&str>, check: bool) -> Result<Option<&'static str>> {
-    if check {
-        return Ok(None);
-    }
+fn schema_guard(path: &Path, to: Option<&str>) -> Result<Option<&'static str>> {
     let rollback = to.is_some_and(|tag| version(tag) < version(CURRENT));
     if path.try_exists()? {
         let local = Store::file_version(path)?;
@@ -476,6 +473,11 @@ async fn apply(
     signed: Option<&[(&str, &str)]>,
     mut download: impl AsyncFnMut(&str, usize) -> Result<Vec<u8>>,
 ) -> Result<Outcome> {
+    let _guard = if check {
+        None
+    } else {
+        Some(install_lock(dest)?)
+    };
     let base = to.map_or_else(|| "latest/download".to_owned(), |v| format!("download/{v}"));
     let (release, verified, range) = if let Some(keys) = signed {
         let manifest = download(&format!("{base}/RELEASE_MANIFEST.json"), 1 << 20).await?;
@@ -517,7 +519,7 @@ async fn apply(
         if !check && to.is_some_and(|tag| version(tag) < version(CURRENT)) {
             eprintln!("Warning: a binary rollback does not roll back workspace data.");
         }
-    } else if let Some(warning) = schema_guard(&workspace.join("bus.db"), to, check)? {
+    } else if let Some(warning) = schema_guard(&workspace.join("bus.db"), to)? {
         eprintln!("{warning}");
     }
     let change = available(CURRENT, &release.tag, to.is_some())?;
@@ -532,7 +534,6 @@ async fn apply(
             )
             .await?
         };
-        let _guard = install_lock(dest)?;
         #[cfg(windows)]
         sweep(dest)?;
         install(dest, &release, &bytes)?;
@@ -609,7 +610,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing/bus.db");
         assert!(
-            schema_guard(&path, Some("v0.8.4"), false)
+            schema_guard(&path, Some("v0.8.4"))
                 .unwrap()
                 .unwrap()
                 .contains("rollback")
@@ -618,15 +619,10 @@ mod tests {
         let path = dir.path().join("bus.db");
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch("PRAGMA user_version=7").unwrap();
-        assert!(schema_guard(&path, Some("v0.7.0"), false).is_err());
-        assert!(schema_guard(&path, Some("v0.7.0"), true).is_ok());
-        assert!(
-            schema_guard(&path, Some("v0.8.4"), false)
-                .unwrap()
-                .is_some()
-        );
+        assert!(schema_guard(&path, Some("v0.7.0")).is_err());
+        assert!(schema_guard(&path, Some("v0.8.4")).unwrap().is_some());
         db.execute_batch("PRAGMA user_version=8").unwrap();
-        assert!(schema_guard(&path, None, false).is_err());
+        assert!(schema_guard(&path, None).is_err());
         assert_eq!(Store::file_version(&path).unwrap(), 8);
     }
 
@@ -703,6 +699,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn install_contention_precedes_release_and_schema_checks() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("ctxbus");
+        let _lock = install_lock(&dest).unwrap();
+        let err = apply(&dest, d.path(), LINUX, false, None, None, async |_, _| {
+            panic!("download before lock")
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("in progress"));
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
     async fn pinned_check_authenticates_download_and_rejects_tampering() {
         let d = tempfile::tempdir().unwrap();
         let dest = d.path().join("ctxbus");
@@ -721,6 +732,28 @@ mod tests {
             assert!(releases::manifest_index(bad.to_string().as_bytes()).is_err());
         }
         let sig = releases::sign_manifest(&seed, manifest.as_bytes()).unwrap();
+        let local = d.path().join("local");
+        fs::create_dir(&local).unwrap();
+        let db = rusqlite::Connection::open(local.join("bus.db")).unwrap();
+        db.execute_batch("PRAGMA user_version=8").unwrap();
+        let err = apply(
+            &dest,
+            &local,
+            LINUX,
+            true,
+            None,
+            Some(&keys),
+            async |path, _| match path {
+                "latest/download/RELEASE_MANIFEST.json" => Ok(manifest.as_bytes().to_vec()),
+                "download/v99.0.0/RELEASE_MANIFEST.sig" => Ok(sig.as_bytes().to_vec()),
+                _ => Ok(b"abc".to_vec()),
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("workspace schema 8"));
+        db.execute_batch("PRAGMA user_version=7").unwrap();
         for check in [true, false] {
             let result = apply(
                 &dest,
@@ -832,7 +865,12 @@ mod tests {
                 error.contains("older") && error.contains("newer"),
                 "{error}"
             );
-            assert!(!dest.exists() && !d.path().join(".ctxbus-install.lock").exists());
+            assert!(!dest.exists());
+            assert_eq!(d.path().join(".ctxbus-install.lock").is_file(), !check);
+            if !check {
+                // Refusal must release the stable lock without unlinking it.
+                drop(install_lock(&dest).unwrap());
+            }
         }
     }
 

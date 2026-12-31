@@ -900,7 +900,8 @@ impl EventStream<'_> {
     pub fn after_seq(&self) -> Seq {
         self.after_seq
     }
-    /// The callback must commit the update and its cursor atomically before success.
+    /// Commit complete updates and cursors atomically. Oversized markers and
+    /// incomplete snapshots are diagnostics only: never commit their cursor.
     pub async fn drain(
         &mut self,
         mut durable_apply: impl FnMut(&Update) -> Result<()>,
@@ -930,6 +931,7 @@ impl EventStream<'_> {
                     policy_version,
                     next_after_key,
                     facts,
+                    incomplete,
                     oversized,
                     ..
                 } = &mut item
@@ -951,6 +953,7 @@ impl EventStream<'_> {
                         if v["seq"] != *snapshot_seq || v["policy_version"] != *policy_version {
                             return Err(Failure::Store(ctxbus_core::Error::StaleVersion));
                         }
+                        *incomplete |= v["incomplete"] == true;
                         facts.append(&mut serde_json::from_value(v["facts"].take())?);
                         oversized.append(&mut serde_json::from_value(v["oversized"].take())?);
                         *next_after_key = serde_json::from_value(v["next_after_key"].take())?;
@@ -958,12 +961,20 @@ impl EventStream<'_> {
                             return Err(Failure::Protocol);
                         }
                     }
+                    *incomplete |= !oversized.is_empty();
                 }
                 if item.seq() <= self.after_seq {
                     return Err(Failure::Protocol);
                 }
                 durable_apply(&item)?;
-                if matches!(item, Update::Oversized { .. }) {
+                if matches!(
+                    item,
+                    Update::Oversized { .. }
+                        | Update::Snapshot {
+                            incomplete: true,
+                            ..
+                        }
+                ) {
                     return Err(Failure::TooLarge);
                 }
                 self.after_seq = item.seq();
@@ -1257,7 +1268,14 @@ fn replayable(request: &store::RoomRequest) -> bool {
 fn mutation_id(request: &store::RoomRequest) -> Option<String> {
     use store::RoomRequest::*;
     match request {
-        Work { action, .. } if *action != store::WorkAction::List => Some("work transition".into()),
+        Work { action, .. }
+            if !matches!(
+                action,
+                store::WorkAction::List | store::WorkAction::RunnerList
+            ) =>
+        {
+            Some("work transition".into())
+        }
         Submit { client_op_id, .. } => Some(client_op_id.clone()),
         ClaimOp { claim_op_id, .. } => Some(claim_op_id.clone()),
         StagePatch { .. } | RunnerState { .. } | RunnerFinish { .. } | RecordPhase { .. } => {
@@ -1366,6 +1384,7 @@ mod tests {
                     gap_through_seq,
                     snapshot_seq,
                     facts: rows,
+                    incomplete: true,
                     oversized,
                     ..
                 } => {
@@ -1377,15 +1396,18 @@ mod tests {
                 _ => Err(Failure::Offline),
             })
             .await;
-        assert!(failure.is_err());
+        assert!(matches!(failure, Err(Failure::TooLarge)));
         assert_eq!(facts, 8);
-        assert_eq!(stream.after_seq(), 9);
+        assert_eq!(stream.after_seq(), 0);
+        // Only an explicit restart after inspecting the gap may resume here.
+        let mut stream = session.subscribe(fixtures::room(), 9);
+        let mut marker = None;
         let mut delivered = vec![];
         stream
             .drain(|u| {
                 assert!(encode(u)?.len() < MAX / 2);
                 if let Update::Oversized { seq, .. } = u {
-                    assert_eq!(*seq, 14)
+                    marker = Some(*seq)
                 } else {
                     delivered.push(u.seq())
                 }
@@ -1393,6 +1415,7 @@ mod tests {
             })
             .await
             .unwrap_err();
+        assert_eq!(marker, Some(14));
         assert_eq!(delivered, (10..14).collect::<Vec<_>>());
         assert_eq!(stream.after_seq(), 13);
     }

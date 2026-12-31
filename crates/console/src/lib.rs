@@ -91,3 +91,15 @@ fn list<'a>(v: &'a Value, k: &str) -> &'a [Value] {
 fn txt<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
+
+/// Plain-text omissions shared by CLI watch and the terminal board.
+pub fn delivery_alerts(page: &Value) -> Vec<String> {
+    let mut alerts = Vec::new();
+    if page["incomplete"] == true {
+        alerts.push(format!("ALERT incomplete snapshot at seq {}", page["seq"]));
+    }
+    for marker in list(page, "oversized") {
+        alerts.push(format!("ALERT oversized item omitted: {marker}"));
+    }
+    alerts
+}

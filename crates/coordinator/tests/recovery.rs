@@ -136,6 +136,12 @@ async fn disk_pressure_reserves_control_and_resolution() {
     let w = Writer::start(db, root.peer_id).unwrap();
     w.disk_sample(1000);
     assert!(matches!(
+        w.execute(Priority::P2, |db, a| db
+            .put_fact(a, fact("ordinary", "blocked", 0)))
+            .await,
+        Err(Fault::Pressure)
+    ));
+    assert!(matches!(
         w.execute(Priority::P3, |db, _| db.head()).await,
         Err(Fault::Pressure)
     ));

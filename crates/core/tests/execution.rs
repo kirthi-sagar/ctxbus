@@ -2572,3 +2572,42 @@ fn private_hazards_only_contribute_aggregate_counts() {
     assert_eq!(after["execution_counts"]["uncertain_effects"], 0);
     assert_eq!(after["execution_counts"]["reconciliation_required"], 0);
 }
+
+#[test]
+fn runner_page_skips_terminal_history_and_revisits_expired_leases() {
+    let (dir, mut db, root) = fixture();
+    let mut worker = join(&mut db, &root, "B", "A:a");
+    for i in 1..=67 {
+        let mut req = intent("read_only", "runner");
+        if let R::Submit { client_op_id, .. } = &mut req {
+            *client_op_id = format!("job-{i}");
+        }
+        db.room_request_verified(&root, req, |_, _, _| true)
+            .unwrap();
+    }
+    raw(&dir).execute_batch("UPDATE work_items SET state=CASE WHEN seq%2=0 THEN 'completed' ELSE 'failed' END WHERE seq<=65;
+    UPDATE execution_intents SET attempt_state=(SELECT state FROM work_items WHERE work_items.seq=execution_intents.seq) WHERE seq<=65").unwrap();
+    let list = || R::Work {
+        action: WorkAction::RunnerList,
+        seq: None,
+        token: None,
+    };
+    let claim = |seq| R::Work {
+        action: WorkAction::Claim,
+        seq: Some(seq),
+        token: None,
+    };
+    let page = db.room_request(&worker, list()).unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["items"][0]["seq"], 66);
+    assert!(page["next_after_seq"].is_null());
+    db.room_request(&worker, claim(66)).unwrap();
+    worker.now_ms += 61000;
+    let page = db.room_request(&worker, list()).unwrap();
+    assert_eq!(page["items"][0]["claimable"], true);
+    assert_eq!(
+        db.room_request(&worker, claim(66)).unwrap()["generation"],
+        2
+    );
+    db.room_request(&worker, claim(67)).unwrap();
+}

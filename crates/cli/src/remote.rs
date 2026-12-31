@@ -156,9 +156,15 @@ pub async fn run(
             let recent =
                 collect_pages(async |r| Ok(s.room_request(epoch, scoped(r)).await?), None).await?;
             let mut after = recent["through_seq"].as_u64().ok_or("invalid cursor")?;
-            h.emit(output::watch,
-                json!({"snapshot":snap,"recent":recent,"peers":if selected==room{s.room_request(epoch,R::Directory).await?}else{json!([])},"status":status}),
-            )?;
+            let view = json!({"snapshot":snap,"recent":recent,"peers":if selected==room{s.room_request(epoch,R::Directory).await?}else{json!([])},"status":status});
+            let blocked = output::watch_blocked(&view);
+            h.emit(output::watch, view)?;
+            if blocked && !once {
+                return Err(
+                    "Watch incomplete. Inspect the reported oversized items before resuming."
+                        .into(),
+                );
+            }
             if once {
                 return Ok(());
             }

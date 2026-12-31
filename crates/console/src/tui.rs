@@ -106,10 +106,33 @@ pub async fn watch(
             loaded.clone_from(&room);
         }
         let channel = RoomId::parse(&room)?;
-        let (facts, page) = board
+        let (notebook, page) = board
             .0
             .execute(Priority::P1, move |db, a| {
-                let facts = db.snapshot(&a.peer_id, &channel)?;
+                let mut facts = db.operator_content(a, &channel, None, None)?;
+                while let Some(key) = facts["next_after_key"].as_str() {
+                    let mut next = db.operator_content(a, &channel, None, Some(key))?;
+                    if next["seq"] != facts["seq"]
+                        || next["policy_version"] != facts["policy_version"]
+                        || next["next_after_key"].as_str().is_some_and(|k| k <= key)
+                    {
+                        return Err(ctxbus_core::Error::StaleVersion);
+                    }
+                    for field in ["facts", "oversized"] {
+                        facts[field]
+                            .as_array_mut()
+                            .ok_or(ctxbus_core::Error::Schema)?
+                            .append(
+                                next[field]
+                                    .as_array_mut()
+                                    .ok_or(ctxbus_core::Error::Schema)?,
+                            );
+                    }
+                    if next["incomplete"] == true {
+                        facts["incomplete"] = json!(true);
+                    }
+                    facts["next_after_key"] = next["next_after_key"].take();
+                }
                 Ok((facts, db.operator_content(a, &channel, Some(cursor), None)?))
             })
             .await?;
@@ -118,7 +141,6 @@ pub async fn watch(
             history.push_front(e.clone());
             history.truncate(256)
         }
-        let notebook = json!({"facts":facts.facts.values().map(|f|f.as_ref()).collect::<Vec<_>>()});
         let mut lines = vec![
             Line::styled(
                 format!(
@@ -147,6 +169,7 @@ pub async fn watch(
                     .join(" / ")
             ))),
         ];
+        lines.extend(alert_lines(&notebook, &page));
         lines.push(Line::from(format!(
             "Standby {} • witness {}",
             v["standby"], v["witness"]
@@ -301,4 +324,23 @@ fn label_row_preserves_identity_and_escapes_controls() {
     assert!(row.starts_with("T2 (review) | codex | kitty | work[0m | Checkout API | idle"));
     assert_eq!(room_name(&json!({}), "local:shared:general"), "general");
     assert_eq!(row.split(" | ").count(), PEER_HEADERS.split(" | ").count());
+}
+
+fn alert_lines(snapshot: &Value, page: &Value) -> Vec<Line<'static>> {
+    [snapshot, page]
+        .into_iter()
+        .flat_map(delivery_alerts)
+        .map(|s| Line::styled(clean(s), Style::default().fg(Color::Yellow)))
+        .collect()
+}
+#[test]
+fn tui_exposes_incomplete_facts_and_oversized_events() {
+    let lines = alert_lines(
+        &json!({"seq":7,"incomplete":true,"oversized":[{"fact_key":"large"}]}),
+        &json!({"oversized":[{"seq":11}]}),
+    );
+    assert_eq!(lines.len(), 3);
+    for (line, needle) in lines.iter().zip(["incomplete", "large", "11"]) {
+        assert!(line.spans[0].content.contains(needle));
+    }
 }

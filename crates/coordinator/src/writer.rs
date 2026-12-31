@@ -355,6 +355,16 @@ impl Writer {
         }
         Ok(())
     }
+    fn single_preflight(&self, db: &mut Store, auth: &CommitAuthority) -> Result<()> {
+        if self.pressure.load(SeqCst) >= 2 {
+            return Err(Fault::Pressure);
+        }
+        // Standalone commits do not stage database images. Reserve space for
+        // an inline batch and its WAL, independently of the control reserve.
+        let stats = db.wal_stats()?;
+        let temp = (core::store::PAGE_BYTES as u64).saturating_mul(2);
+        preflight(db, auth, temp, &stats)
+    }
     pub fn disk_sample(&self, available: u64) {
         let state = match available {
             0 => 3,
@@ -397,7 +407,12 @@ impl Writer {
                         return Err(Fault::Fenced);
                     }
                     match backend {
-                        Backend::Single => return f(db, &auth),
+                        Backend::Single => {
+                            if p == Priority::P2 {
+                                writer.single_preflight(db, &auth)?;
+                            }
+                            return f(db, &auth);
+                        }
                         Backend::Pair { connected, .. } if !connected.load(SeqCst) => {
                             return Err(Fault::Fenced);
                         }
@@ -684,6 +699,11 @@ impl Writer {
                         Fault::Pressure => Failure::Busy,
                         _ => Failure::StaleEpoch,
                     })?;
+                    if priority == Priority::P2 {
+                        writer
+                            .single_preflight(db, &writer.auth())
+                            .map_err(|_| Failure::Busy)?;
+                    }
                     job(db);
                     Ok(())
                 })();

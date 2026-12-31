@@ -595,6 +595,24 @@ pub fn changelog(v: &Value) {
         );
     }
 }
+pub fn watch_blocked(v: &Value) -> bool {
+    [&v["snapshot"], &v["recent"]]
+        .iter()
+        .any(|page| page["incomplete"] == true || page["oversized"].get(0).is_some())
+}
+
+#[test]
+fn watch_marks_incomplete_and_names_omissions() {
+    let view = json!({"snapshot":{"incomplete":true,"seq":3,"oversized":[{"fact_key":"large"}]},"recent":{"oversized":[{"seq":42}]}});
+    assert!(watch_blocked(&view));
+    assert!(watch_blocked(&json!({"recent":view["recent"]})));
+    assert!(watch_blocked(&json!({"snapshot":{"incomplete":true}})));
+    assert!(!watch_blocked(
+        &json!({"snapshot":{"incomplete":false},"recent":{"oversized":[]}})
+    ));
+    assert!(ctxbus_console::delivery_alerts(&view["recent"])[0].contains("42"));
+    assert!(ctxbus_console::delivery_alerts(&view["snapshot"])[1].contains("large"));
+}
 pub fn watch(v: &Value) {
     for page in [&v["snapshot"], &v["recent"]] {
         if !page["next_after_key"].is_null() || !page["next_after_seq"].is_null() {
@@ -602,8 +620,8 @@ pub fn watch(v: &Value) {
                 "Partial page. Continue with ctxbus_snapshot or ctxbus_poll using the JSON cursor."
             );
         }
-        for item in rows(&page["oversized"]) {
-            eprintln!("Oversized item omitted: {item}");
+        for alert in ctxbus_console::delivery_alerts(page) {
+            eprintln!("{alert}");
         }
     }
     status(&v["status"]);
@@ -626,18 +644,21 @@ pub fn watch(v: &Value) {
 }
 pub fn update(v: &Value) {
     if let Some(e) = v.get("Oversized") {
-        eprintln!("Oversized event omitted at seq {}", e["seq"]);
+        eprintln!(
+            "ALERT oversized event at seq {}. Cursor blocked. {e}",
+            e["seq"]
+        );
     }
     if let Some(e) = v.get("Event") {
         event(e);
     }
     if let Some(s) = v.get("Snapshot") {
         println!(
-            "History gap through {}. Fact snapshot at {}. Resuming retained events.",
+            "History gap through {}. Fact snapshot at {}.",
             s["gap_through_seq"], s["snapshot_seq"]
         );
-        for item in rows(&s["oversized"]) {
-            eprintln!("Oversized fact omitted: {item}");
+        for alert in ctxbus_console::delivery_alerts(s) {
+            eprintln!("{alert}");
         }
         for f in rows(&s["facts"]) {
             fact(f);

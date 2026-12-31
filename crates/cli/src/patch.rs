@@ -7,7 +7,7 @@ use std::process::{Command as Git, Stdio};
 use uninstall::check;
 const LIMIT: u64 = 1 << 20;
 
-fn git(repo: &Path) -> Git {
+fn git(repo: &Path) -> Result<Git> {
     let mut cmd = Git::new("git");
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
@@ -15,7 +15,7 @@ fn git(repo: &Path) -> Git {
         }
     }
     cmd.arg("-C")
-        .arg(repo)
+        .arg(git_path(repo)?)
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -23,7 +23,7 @@ fn git(repo: &Path) -> Git {
             "core.fsmonitor=false",
         ])
         .stdin(Stdio::null());
-    cmd
+    Ok(cmd)
 }
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -113,16 +113,16 @@ pub fn base(repo: &Path) -> Result<String> {
     if !repo.is_dir() {
         return Err("expected repository directory".into());
     }
-    if !read_git(git(repo).args(["rev-parse", "--show-prefix"]))?
+    if !read_git(git(repo)?.args(["rev-parse", "--show-prefix"]))?
         .trim()
         .is_empty()
     {
         return Err("specify repository root".into());
     }
-    if !read_git(git(repo).args(["status", "--porcelain", "--untracked-files=all"]))?.is_empty() {
+    if !read_git(git(repo)?.args(["status", "--porcelain", "--untracked-files=all"]))?.is_empty() {
         return Err("dirty repository; commit or stash changes first".into());
     }
-    let sha = read_git(git(repo).args(["rev-parse", "--verify", "HEAD"]))?;
+    let sha = read_git(git(repo)?.args(["rev-parse", "--verify", "HEAD"]))?;
     let sha = sha.trim();
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("expected 40-hex Git HEAD".into());
@@ -160,9 +160,9 @@ impl Stage {
             }
         }
         read_git(
-            git(&repo)
+            git(&repo)?
                 .args(["worktree", "add", "--detach"])
-                .arg(&path)
+                .arg(git_path(&path)?)
                 .arg(&base),
         )?;
         Ok(Self {
@@ -178,7 +178,8 @@ impl Stage {
         check(&self.path)?;
         check(&self.path.join(".git"))?;
         let diff = tracked_diff(&self.path, &self.base)?;
-        let names = read_git(git(&self.path).args(["ls-files", "--others", "--exclude-standard"]))?;
+        let names =
+            read_git(git(&self.path)?.args(["ls-files", "--others", "--exclude-standard"]))?;
         let names = scrub::SecretScrubber.scrub_text(&names);
         if !names.is_empty() {
             eprintln!(
@@ -221,16 +222,18 @@ impl Stage {
 }
 impl Drop for Stage {
     fn drop(&mut self) {
-        if read_git(
-            git(&self.repo)
-                .args(["worktree", "remove", "--force"])
-                .arg(&self.path),
-        )
-        .is_err()
-        {
-            eprintln!("Inspect leftover worktree at {}", self.path.display());
+        let remove = || -> Result<()> {
+            read_git(
+                git(&self.repo)?
+                    .args(["worktree", "remove", "--force"])
+                    .arg(git_path(&self.path)?),
+            )?;
+            read_git(git(&self.repo)?.args(["worktree", "prune"]))?;
+            Ok(())
+        };
+        if let Err(e) = remove() {
+            eprintln!("Inspect worktree at {}: {e}", self.path.display());
         }
-        let _ = read_git(git(&self.repo).args(["worktree", "prune"]));
     }
 }
 fn file(path: &Path) -> Result<Vec<u8>> {
@@ -248,7 +251,7 @@ fn file(path: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 fn apply(repo: &Path, diff: &[u8], preview: bool) -> Result<()> {
-    let mut cmd = git(repo);
+    let mut cmd = git(repo)?;
     cmd.arg("apply");
     if preview {
         cmd.arg("--check");
@@ -274,6 +277,18 @@ fn git_path(path: &Path) -> Result<PathBuf> {
         path.to_str().ok_or("Git path is not valid Unicode")?,
     )?);
     Ok(path.to_path_buf())
+}
+
+#[test]
+fn git_command_normalizes_drive_paths() -> Result<()> {
+    let path = r"\\?\D:\work tree";
+    let drive = strip_windows_verbatim_drive(path)?;
+    let command = git(Path::new(if cfg!(windows) { path } else { drive }))?;
+    assert_eq!(command.get_args().nth(1).unwrap(), r"D:\work tree");
+    assert!(strip_windows_verbatim_drive(r"\\?\UNC\host\repo").is_err());
+    #[cfg(windows)]
+    assert!(git(Path::new(r"\\?\UNC\host\repo")).is_err());
+    Ok(())
 }
 
 #[test]
@@ -319,9 +334,9 @@ fn verify_isolated(home: &Path, repo: &Path, expected: &str, diff: &[u8]) -> Res
     // Even an interrupted checkout can register a worktree. Target only our
     // own entry, never prune unrelated worktrees belonging to the operator.
     let result = read_git(
-        git(&repo)
+        git(&repo)?
             .args(["worktree", "add", "--detach"])
-            .arg(&path)
+            .arg(git_path(&path)?)
             .arg(expected),
     )
     .and_then(|_| {
@@ -331,9 +346,9 @@ fn verify_isolated(home: &Path, repo: &Path, expected: &str, diff: &[u8]) -> Res
         apply(&path, diff, false)
     });
     if let Err(cleanup) = read_git(
-        git(&repo)
+        git(&repo)?
             .args(["worktree", "remove", "--force"])
-            .arg(&path),
+            .arg(git_path(&path)?),
     ) {
         let verification = match &result {
             Ok(()) => "Verification succeeded".to_owned(),
@@ -354,11 +369,11 @@ fn isolated_apply_cleans_up_success_and_conflict() -> Result<()> {
     let home = tmp.path().canonicalize()?;
     let repo = git_path(&home.join("repo"))?;
     fs::create_dir(&repo)?;
-    read_git(git(&repo).args(["init", "--object-format=sha1"]))?;
+    read_git(git(&repo)?.args(["init", "--object-format=sha1"]))?;
     let tracked = repo.join("tracked");
     fs::write(&tracked, "base\n")?;
-    read_git(git(&repo).args(["add", "tracked"]))?;
-    read_git(git(&repo).args([
+    read_git(git(&repo)?.args(["add", "tracked"]))?;
+    read_git(git(&repo)?.args([
         "-c",
         "user.name=Tester",
         "-c",
@@ -370,7 +385,7 @@ fn isolated_apply_cleans_up_success_and_conflict() -> Result<()> {
         "base",
     ]))?;
     let head = base(&repo)?;
-    let registrations = || read_git(git(&repo).args(["worktree", "list", "--porcelain"]));
+    let registrations = || read_git(git(&repo)?.args(["worktree", "list", "--porcelain"]));
     let before = registrations()?;
     for old in ["base", "conflict"] {
         let diff = format!("--- a/tracked\n+++ b/tracked\n@@ -1 +1 @@\n-{old}\n+changed\n");
@@ -402,7 +417,7 @@ fn list(
 }
 
 fn tracked_diff(repo: &Path, base: &str) -> Result<String> {
-    read_git(git(repo).args([
+    read_git(git(repo)?.args([
         "diff",
         "--binary",
         "--no-ext-diff",
@@ -417,14 +432,14 @@ fn tracked_diff(repo: &Path, base: &str) -> Result<String> {
 fn recovered_diff(repo: &Path, base: &str, home: &Path) -> Result<String> {
     let scratch = backup::Stage::new(home)?;
     let index = git_path(&scratch.0.canonicalize()?.join("index"))?;
-    let isolated = || {
-        let mut cmd = git(repo);
+    let isolated = || -> Result<Git> {
+        let mut cmd = git(repo)?;
         cmd.env("GIT_INDEX_FILE", &index);
-        cmd
+        Ok(cmd)
     };
-    read_git(isolated().args(["read-tree", base]))?;
-    read_git(isolated().args(["add", "--intent-to-add", "--", "."]))?;
-    read_git(isolated().args([
+    read_git(isolated()?.args(["read-tree", base]))?;
+    read_git(isolated()?.args(["add", "--intent-to-add", "--", "."]))?;
+    read_git(isolated()?.args([
         "diff",
         "--binary",
         "--no-ext-diff",
@@ -456,7 +471,7 @@ fn verify_recovery(journal: &Path, row: &Value, outcome: &str) -> Result<()> {
     }
     let normalized = git_path(repo)?;
     let repo = normalized.as_path();
-    if !read_git(git(repo).args(["rev-parse", "--show-prefix"]))?
+    if !read_git(git(repo)?.args(["rev-parse", "--show-prefix"]))?
         .trim()
         .is_empty()
     {
@@ -465,7 +480,7 @@ fn verify_recovery(journal: &Path, row: &Value, outcome: &str) -> Result<()> {
     let expected = row["base_commit_sha"].as_str().ok_or("missing base")?;
     let verified = match outcome {
         "applied" => {
-            read_git(git(repo).args(["rev-parse", "--verify", "HEAD"]))?.trim() == expected
+            read_git(git(repo)?.args(["rev-parse", "--verify", "HEAD"]))?.trim() == expected
                 && canonical::digest(recovered_diff(
                     repo,
                     expected,

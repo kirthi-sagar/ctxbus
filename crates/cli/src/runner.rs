@@ -194,7 +194,12 @@ pub async fn run(h: &Home, id: Arc<transport::Identity>, o: Runner) -> Result<()
                 .scoped(
                     Some(room.clone()),
                     R::Work {
-                        action: W::List,
+                        // Recovery must still see terminal rows for lost claims.
+                        action: if pending.is_some() {
+                            W::List
+                        } else {
+                            W::RunnerList
+                        },
                         seq: after,
                         token: None,
                     },

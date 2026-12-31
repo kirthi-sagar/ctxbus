@@ -622,11 +622,12 @@ impl Hub {
                         snapshot_seq: snap["seq"].as_u64().ok_or(Failure::Protocol)?,
                         policy_version: snap["policy_version"].as_u64().ok_or(Failure::Protocol)?,
                         next_after_key: serde_json::from_value(snap["next_after_key"].take())?,
+                        incomplete: snap["incomplete"] == true,
                         oversized: serde_json::from_value(snap["oversized"].take())?,
                         facts: serde_json::from_value(snap["facts"].take())?,
                     }]));
                 }
-                let page = db.events_after(&b.peer, &room, after, 32)?;
+                let (page, marker) = db.delivery_page(&b.peer, &room, after, 32)?;
                 let mut updates = Vec::new();
                 let mut size = 0;
                 for ev in page.events {
@@ -641,6 +642,13 @@ impl Hub {
                         return Ok(Reply::Page(updates));
                     }
                     updates.push(Update::Event(Box::new(ev)));
+                }
+                if let Some(item) = marker {
+                    updates.push(Update::Oversized {
+                        seq: serde_json::from_value(item["seq"].clone())?,
+                        bytes: serde_json::from_value(item["bytes"].clone())?,
+                    });
+                    return Ok(Reply::Page(updates));
                 }
                 let through = if page.through_seq == after {
                     head
@@ -1220,7 +1228,7 @@ pub(crate) fn pageable(r: &store::RoomRequest) -> bool {
         | Events { .. }
         | Status { state: None }
         | Work {
-            action: store::WorkAction::List,
+            action: store::WorkAction::List | store::WorkAction::RunnerList,
             ..
         } => true,
         _ => false,

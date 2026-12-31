@@ -6,6 +6,7 @@ use super::*;
 pub enum WorkAction {
     Mark,
     List,
+    RunnerList,
     Claim,
     Renew,
     Complete,
@@ -175,7 +176,8 @@ fn transition(
     let id = p.peer_id.as_str();
     let floor = channels::joined(tx, &p.peer_id, room)?;
     let n = seq.unwrap_or_default();
-    if action != List && n <= floor {
+    let listing = matches!(action, List | RunnerList);
+    if !listing && n <= floor {
         return Err(Error::Denied);
     }
     if action == Mark {
@@ -201,19 +203,22 @@ fn transition(
             {}
             FROM work_items w LEFT JOIN execution_intents i USING(workspace_id,room_id,seq)
             WHERE workspace_id=?1 AND room_id=?2 AND seq>?3 AND visibility>=?4 AND (recipient IS NULL OR recipient=?5 OR w.origin=?5)
-            AND (?6 OR seq=?7) ORDER BY seq LIMIT 65",claim_sql("w","?8","?9")))?;
+            AND (?6 OR seq=?7)
+            AND (NOT ?10 OR (w.state NOT IN ('completed','failed') AND i.delivery_mode='runner'))
+            ORDER BY seq LIMIT 65",claim_sql("w","?8","?9")))?;
     let mut items = stmt
         .query_map(
             params![
                 ws,
                 name,
-                if action == List { floor.max(n) } else { floor },
+                if listing { floor.max(n) } else { floor },
                 access.tier as u8,
                 id,
-                action == List,
+                listing,
                 n,
                 a.coordinator_epoch,
-                a.now_ms
+                a.now_ms,
+                action == RunnerList
             ],
             |r| {
                 Ok(Item {
@@ -233,7 +238,7 @@ fn transition(
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
-    if action == List {
+    if listing {
         let mut next = None;
         let held = operator::held(tx, &name)?;
         let mut rows = Vec::new();
@@ -356,7 +361,7 @@ fn transition(
                 w.until = None;
             }
         }
-        List => return Err(Error::Invalid("work action")),
+        List | RunnerList => return Err(Error::Invalid("work action")),
     }
     tx.execute("UPDATE work_items SET state=?1,owner=?2,generation=?3,token_hash=?4,until_ms=?5,epoch=?6 WHERE seq=?7",params![w.state,w.owner,w.generation,w.hash,w.until,w.epoch,n])?;
     if matches!(

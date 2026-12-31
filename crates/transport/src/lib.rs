@@ -209,6 +209,8 @@ pub enum Update {
         policy_version: u64,
         epoch: u64,
         next_after_key: Option<String>,
+        #[serde(default)]
+        incomplete: bool,
         oversized: Vec<serde_json::Value>,
     },
     Oversized {

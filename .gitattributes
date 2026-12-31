@@ -1,1 +1,3 @@
 crates/core/migrations/*.sql text eol=lf
+crates/console/src/assets/* text eol=lf
+*.sh text eol=lf
