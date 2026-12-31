@@ -1,5 +1,17 @@
 use super::*;
 use std::cell::{Cell, RefCell};
+// Tests reopen private journals immediately, including after a rejected open.
+// Explicitly unlock the shared file description before close: another test's
+// child can still hold a forked descriptor until exec. Production stays fail-fast.
+#[cfg(unix)]
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if let Some(lock) = &self._lock {
+            lock.unlock().expect("unlock test Direct journal");
+        }
+    }
+}
+
 fn options(extra: &[&str]) -> Relay {
     let Command::Relay(o) = Options::parse_from(
         ["ctxbus", "relay", "--pane", "%0"]
@@ -86,7 +98,8 @@ fn private_spool_and_inspected_recovery() {
     )
     .unwrap();
     drop(d);
-    assert!(open(&h, &root(), &o).is_err());
+    let err = open(&h, &root(), &o).err().unwrap();
+    assert!(err.to_string().contains("Legacy Direct journal"), "{err}");
     o.clear_pending_paste = true;
     assert!(!open(&h, &root(), &o).unwrap().seen(&room, Bell::message(7)));
 }

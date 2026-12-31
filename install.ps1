@@ -4,9 +4,15 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 function Test-BootstrapPolicy {
-    $openssl = Get-Command openssl -CommandType Application -ErrorAction SilentlyContinue
-    if ($openssl -and ((& $openssl.Source version) -cmatch '^OpenSSL ([3-9]|[1-9][0-9]+)\.')) {
-        return $openssl.Source
+    foreach ($openssl in (Get-Command openssl -CommandType Application -All -ErrorAction SilentlyContinue)) {
+        try {
+            $version = & $openssl.Source version
+            if ($LASTEXITCODE -eq 0 -and $version -cmatch '^OpenSSL ([3-9]|[1-9][0-9]+)\.') {
+                return $openssl.Source
+            }
+        } catch {
+            continue
+        }
     }
     if (!$AllowUnverifiedBootstrap) {
         throw 'OpenSSL 3+ required for Ed25519 verification. -AllowUnverifiedBootstrap accepts unauthenticated checksums only.'

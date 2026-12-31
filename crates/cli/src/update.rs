@@ -264,15 +264,26 @@ fn verify_stage_with_timeout(path: &Path, tag: &str, timeout: std::time::Duratio
     }
     let expected = format!("ctxbus {}", tag.strip_prefix('v').ok_or("invalid version")?);
     let deadline = Instant::now() + timeout;
-    let mut child = Process::new(path)
+    let mut probe = Process::new(path);
+    probe
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            format!("cannot run staged {expected} ({e}). Check OS and runtime compatibility. Existing binary unchanged")
-        })?;
+        .stderr(Stdio::piped());
+    // A concurrent fork can retain the stage's write descriptor until exec,
+    // even after we close it. Retry only a refused spawn, never a started probe.
+    let mut retries = 5;
+    let mut child = loop {
+        match probe.spawn() {
+            Ok(child) => break child,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                && retries > 0 && Instant::now() + Duration::from_millis(10) < deadline => {
+                retries -= 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("cannot run staged {expected} ({e}). Check OS and runtime compatibility. Existing binary unchanged").into()),
+        }
+    };
     let stdout = drain(child.stdout.take().expect("piped stdout"));
     let stderr = drain(child.stderr.take().expect("piped stderr"));
     let timeout_error = "staged --version timed out. Existing binary unchanged";
@@ -701,7 +712,7 @@ mod tests {
     #[tokio::test]
     async fn install_contention_precedes_release_and_schema_checks() {
         let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("ctxbus");
+        let dest = d.path().canonicalize().unwrap().join("ctxbus");
         let _lock = install_lock(&dest).unwrap();
         let err = apply(&dest, d.path(), LINUX, false, None, None, async |_, _| {
             panic!("download before lock")
@@ -716,7 +727,7 @@ mod tests {
     #[tokio::test]
     async fn pinned_check_authenticates_download_and_rejects_tampering() {
         let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("ctxbus");
+        let dest = d.path().canonicalize().unwrap().join("ctxbus");
         fs::write(&dest, b"old").unwrap();
         let (seed, pin) = releases::generate_release_key().unwrap();
         let id = releases::key_id(&releases::public_key(&pin).unwrap());
@@ -786,7 +797,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let base = d.path().canonicalize().unwrap().join("workspaces");
         let local = base.join("local");
-        let dest = d.path().join("ctxbus");
+        let dest = d.path().canonicalize().unwrap().join("ctxbus");
         let (seed, pin) = releases::generate_release_key().unwrap();
         let id = releases::key_id(&releases::public_key(&pin).unwrap());
         let keys = [(id.as_str(), pin.as_str())];
@@ -877,7 +888,7 @@ mod tests {
     #[tokio::test]
     async fn required_manifest_missing_never_falls_back() {
         let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("ctxbus");
+        let dest = d.path().canonicalize().unwrap().join("ctxbus");
         fs::write(&dest, b"old").unwrap();
         let opts = Options::try_parse_from(["ctxbus", "update", "--require-signed"]).unwrap();
         assert!(matches!(
@@ -909,7 +920,7 @@ mod tests {
     #[tokio::test]
     async fn check_and_current_only_fetch_manifest() {
         let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("ctxbus");
+        let dest = d.path().canonicalize().unwrap().join("ctxbus");
         for (v, check, expected) in [
             (CURRENT, false, false),
             ("v99.0.0", true, true),
@@ -1057,7 +1068,7 @@ mod tests {
             time::{Duration, Instant},
         };
         let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("ctxbus");
+        let dest = dir.path().canonicalize().unwrap().join("ctxbus");
         let stage = dir.path().join("stage");
         fs::write(&dest, "old").unwrap();
         fs::write(&stage, "#!/bin/sh\nexec sleep 60\n").unwrap();
@@ -1074,7 +1085,7 @@ mod tests {
     fn failed_stage_or_incorrect_version_preserves_install() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("ctxbus");
+        let dest = d.path().canonicalize().unwrap().join("ctxbus");
         fs::write(&dest, "old").unwrap();
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o700)).unwrap();
         let name = format!("ctxbus-v0.0.1-{LINUX}");
@@ -1095,12 +1106,8 @@ mod tests {
             );
             let bytes = fs::read(d.path().join("test.tar.gz")).unwrap();
             let release = select(&manifest("v0.0.1", &bytes), LINUX, Some("v0.0.1")).unwrap();
-            assert!(
-                install(&dest, &release, &bytes)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("failed --version")
-            );
+            let err = install(&dest, &release, &bytes).unwrap_err();
+            assert!(err.to_string().contains("failed --version"), "{err}");
             assert_eq!(fs::read(&dest).unwrap(), b"old");
         }
     }
@@ -1152,7 +1159,7 @@ mod tests {
         );
         let bytes = fs::read(d.path().join("bad.tar.gz")).unwrap();
         let release = select(&manifest("v1", &bytes), LINUX, None).unwrap();
-        let dest = d.path().join("ctxbus");
+        let dest = d.path().canonicalize().unwrap().join("ctxbus");
         fs::write(&dest, b"old").unwrap();
         assert!(install(&dest, &release, &bytes).is_err());
         assert_eq!(fs::read(dest).unwrap(), b"old");
