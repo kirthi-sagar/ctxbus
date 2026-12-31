@@ -659,6 +659,18 @@ fn instance_name(name: &str) -> Result<String, String> {
 
 #[derive(Subcommand)]
 pub enum Recovery {
+    /// Confirm reset of all retained assistant contexts for this peer.
+    ReconcileContext {
+        peer: String,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Confirm a global upper bound on all outstanding and observed resource tokens.
+    ReconcileFences {
+        watermark: u64,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
     List,
     /// Inspect all recovery metadata or a single workspace journal filename.
     Inspect {

@@ -20,6 +20,19 @@ pub(super) fn recovery_floor(db: &Connection) -> Result<Seq> {
     Ok(db.query_row(RECOVERY_FLOOR, [], |r| r.get(0))?)
 }
 
+// A watermark attestation is valid for exactly one recovery incarnation.
+// Old snapshots cannot carry a valid attestation into a new installation.
+pub(super) fn receiver_pending(db: &Connection) -> Result<bool> {
+    Ok(db
+        .prepare(
+            "SELECT 1 FROM cluster_meta r WHERE r.meta_key='recovery_incarnation'
+        AND EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='recovery_cutoff_seq')
+        AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='receiver_incarnation'
+                       AND meta_value=r.meta_value)",
+        )?
+        .exists([])?)
+}
+
 pub(super) fn interlocked(db: &Connection) -> Result<bool> {
     Ok(db
         .prepare(
@@ -213,7 +226,13 @@ impl Store {
         tx.execute("DELETE FROM cluster_meta WHERE meta_key IN (SELECT 'invite:'||token_hash FROM enrollment_tokens WHERE used_at_ms IS NULL)", [])?;
         let invites = tx.execute("DELETE FROM enrollment_tokens WHERE used_at_ms IS NULL", [])?;
         let counts = object!({"work_items":work,"work_leases":leases,"resource_leases":resources,"unused_invites":invites});
-        set_meta(&tx, "recovery_incarnation", Uuid::now_v7(), now)?;
+        let incarnation = Uuid::now_v7().to_string();
+        set_meta(&tx, "recovery_incarnation", &incarnation, now)?;
+        set_meta(&tx, "context_generation", &incarnation, now)?;
+        tx.execute("INSERT OR REPLACE INTO cluster_meta SELECT 'context_pending:'||peer_id,?1,?2 FROM peers WHERE revoked_at_ms IS NULL",params![incarnation,now])?;
+        tx.execute("INSERT OR REPLACE INTO cluster_meta SELECT 'approval_quarantine:'||w.seq,d.state,?1
+            FROM work_items w JOIN execution_intents i USING(seq) JOIN approval_decisions d USING(seq)
+            WHERE w.state='accepted' AND w.generation=0 AND i.effect_class='external_approval' AND d.state='approved'",[now])?;
         set_meta(&tx, "recovery_cutoff_seq", cutoff, now)?;
         set_meta(&tx, "recovery_interlock", 1, now)?;
         set_meta(&tx, "recovery_fenced_counts", counts, now)?;
@@ -224,6 +243,71 @@ impl Store {
     pub fn recovery_status(&self) -> Result<Value> {
         let tx = self.db.unchecked_transaction()?;
         recovery_status(&tx)
+    }
+
+    /// T0 attests all retained model contexts for this peer have been reset.
+    pub fn reconcile_context(
+        &mut self,
+        a: &CommitAuthority,
+        peer: &PeerId,
+        confirm: bool,
+    ) -> Result<Value> {
+        self.write(a, |tx, p| {
+            admin(p)?;
+            if p.peer_id.as_str() != "T0" || !confirm {
+                return Err(Error::Denied);
+            }
+            let incarnation = meta(tx, "recovery_incarnation")?;
+            if tx.execute(
+                "DELETE FROM cluster_meta WHERE meta_key='context_pending:'||?1 AND meta_value=?2",
+                params![peer.as_str(), incarnation],
+            )? != 1
+            {
+                return Err(Error::Conflict);
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO cluster_meta
+                 SELECT 'execution_binding:'||substr(meta_key,length('execution:')+1),?1,?2
+                 FROM cluster_meta WHERE meta_key GLOB 'execution:*' AND meta_value=?3",
+                params![incarnation, a.now_ms, peer.as_str()],
+            )?;
+            Ok(object!({"reconciled_peer":peer,"recovery_incarnation":incarnation}))
+        })
+    }
+
+    /// The external watermark must cover even tokens issued after the snapshot.
+    pub fn reconcile_fences(
+        &mut self,
+        a: &CommitAuthority,
+        watermark: u64,
+        confirm: bool,
+    ) -> Result<Value> {
+        self.write(a, |tx, p| {
+            admin(p)?;
+            if p.peer_id.as_str() != "T0" || !confirm {
+                return Err(Error::Denied);
+            }
+            let known: u64 = tx.query_row(
+                "SELECT max(coalesce((SELECT max(fencing_token) FROM resource_leases),0),
+                            coalesce((SELECT max(highest_token) FROM receiver_fences),0))",
+                [],
+                |r| r.get(0),
+            )?;
+            if !receiver_pending(tx)?
+                || watermark < known.max(events::count(tx, "receiver_floor")?)
+                || watermark >= i64::MAX as u64
+            {
+                return Err(Error::Conflict);
+            }
+            set_meta(tx, "receiver_floor", watermark, a.now_ms)?;
+            set_meta(
+                tx,
+                "receiver_incarnation",
+                meta(tx, "recovery_incarnation")?,
+                a.now_ms,
+            )?;
+            Ok(object!({"receiver_floor":watermark}))
+        })
     }
 
     pub fn release_recovery(&mut self, a: &CommitAuthority, confirm: bool) -> Result<Value> {
@@ -343,7 +427,7 @@ impl Store {
                         "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','archive_anchor_seq','archive_anchor_hash','active_node_id','node_role')"
                     }
                     DigestScope::Policy => {
-                        "WHERE meta_key GLOB 'invite:*' OR meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','active_node_id','node_role','recovery_interlock','recovery_cutoff_seq')"
+                        "WHERE meta_key GLOB 'context_pending:*' OR meta_key GLOB 'execution_binding:*' OR meta_key GLOB 'approval_quarantine:*' OR meta_key IN ('receiver_floor','receiver_incarnation','context_generation') OR meta_key GLOB 'invite:*' OR meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','active_node_id','node_role','recovery_interlock','recovery_cutoff_seq')"
                     }
                     DigestScope::Operations => {
                         "WHERE meta_key GLOB 'uncertain_report:*' OR meta_key GLOB 'budget:*' OR meta_key GLOB 'execution:*' OR meta_key GLOB 'taint_vis:*' OR meta_key GLOB 'exchange:*' OR meta_key GLOB 'turn:*' OR meta_key GLOB 'turn_floor:*' OR meta_key GLOB 'exchange_floor:*' OR meta_key GLOB 'paused:*'"
@@ -565,7 +649,17 @@ impl Store {
         inventory["workspace"] = object!(self.workspace);
         inventory["installation"] = object!(canonical::digest(meta(&tx, "cluster_id")?));
         inventory["recovery_incarnation"] = object!(self.recovery_incarnation()?);
+        inventory["receiver_pending"] = object!(receiver_pending(&tx)?);
+        inventory["receiver_floor"] = object!(events::count(&tx, "receiver_floor")?);
         for (field, sql) in [
+            (
+                "pending_contexts",
+                "SELECT json_quote(substr(meta_key,length('context_pending:')+1)) FROM cluster_meta WHERE meta_key GLOB 'context_pending:*' ORDER BY meta_key",
+            ),
+            (
+                "quarantined_approvals",
+                "SELECT json_object('seq',CAST(substr(meta_key,length('approval_quarantine:')+1) AS INTEGER),'prior_state',meta_value) FROM cluster_meta WHERE meta_key GLOB 'approval_quarantine:*' ORDER BY meta_key",
+            ),
             (
                 "leases_to_inspect",
                 "SELECT json_object('seq',seq,'room',room_id,'owner',owner,'generation',generation,'until_ms',until_ms,'state',state) FROM work_items WHERE state IN ('claimed','running','cancellation_requested') ORDER BY seq",

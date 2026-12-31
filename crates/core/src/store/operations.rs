@@ -350,12 +350,13 @@ impl Store {
             if !policy(tx, p, &p.room)?.capabilities.write {
                 return Err(Error::Denied);
             }
+            let floor = resource_floor(tx)?;
             let mut tokens = BTreeMap::new();
             let seq = counter(tx, "head_seq")? + 1;
             let mut claim = tx.prepare_cached(
-                "INSERT INTO resource_leases VALUES(?1,?2,?3,?4,1,?5,?6,?7)
+                "INSERT INTO resource_leases VALUES(?1,?2,?3,?4,?9+1,?5,?6,?7)
                  ON CONFLICT DO UPDATE SET holder_peer_id=excluded.holder_peer_id,
-                     holder_msg_id=excluded.holder_msg_id, fencing_token=fencing_token+1,
+                     holder_msg_id=excluded.holder_msg_id, fencing_token=max(fencing_token,?9)+1,
                      acquired_seq=excluded.acquired_seq, expires_at_ms=excluded.expires_at_ms,
                      coordinator_epoch=excluded.coordinator_epoch
                  WHERE expires_at_ms<=?8 OR coordinator_epoch<?7 RETURNING fencing_token",
@@ -369,7 +370,8 @@ impl Store {
                     seq,
                     expires,
                     auth.coordinator_epoch,
-                    auth.now_ms
+                    auth.now_ms,
+                    floor
                 ];
                 let t: u64 = claim
                     .query_row(args, |r| r.get(0))
@@ -404,7 +406,11 @@ impl Store {
             if !policy(tx, p, &p.room)?.capabilities.write {
                 return Err(Error::Denied);
             }
+            let floor = resource_floor(tx)?;
             for (key, t) in tokens {
+                if *t <= floor {
+                    return Err(Error::Conflict);
+                }
                 let changed = tx.execute(
                     "UPDATE resource_leases SET expires_at_ms=max(expires_at_ms,?1)
                      WHERE workspace_id=?2 AND resource_key=?3 AND holder_peer_id=?4
@@ -480,6 +486,12 @@ impl Store {
             Ok(())
         })
     }
+    pub fn check_resource_fence(&self, token: FencingToken) -> Result<()> {
+        if token <= resource_floor(&self.db)? {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
     pub fn accept_receiver_fence(
         &mut self,
         auth: &CommitAuthority,
@@ -489,6 +501,9 @@ impl Store {
     ) -> Result<FenceOutcome> {
         SecretScrubber.safe_identifier(key)?;
         self.write(auth, |tx, p| {
+            if token <= resource_floor(tx)? {
+                return Ok(FenceOutcome::Superseded);
+            }
             let previous: Option<(u64, u64, String)> = tx
                 .query_row(
                     "SELECT highest_epoch, highest_token, last_delivery_id
@@ -546,6 +561,9 @@ impl Store {
             }
             session.guard(tx, auth, &intent.target, None)?;
             if let Some((k, t)) = &intent.lease {
+                if *t <= resource_floor(tx)? {
+                    return Err(Error::Conflict);
+                }
                 let valid: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1
                     FROM resource_leases
@@ -809,12 +827,20 @@ impl Store {
         Ok((s.parse()?, seq))
     }
     pub fn claim_message(&mut self, auth: &CommitAuthority, id: MessageId) -> Result<Seq> {
+        self.claim_scheduled(auth, id).map(|(seq, _)| seq)
+    }
+    /// Read committed provenance in the transaction that admits the callback.
+    pub fn claim_scheduled(
+        &mut self,
+        auth: &CommitAuthority,
+        id: MessageId,
+    ) -> Result<(Seq, bool)> {
         self.write(auth, |tx, p| {
             admin(p)?;
-            let (room, priority, seq): (String, u8, Seq) = tx.query_row(
-                "SELECT target_room_id,priority,created_seq FROM inbox_messages WHERE message_id=?1",
+            let (room, priority, seq, allowed): (String, u8, Seq, bool) = tx.query_row(
+                "SELECT target_room_id,priority,created_seq,auto_reply_allowed FROM inbox_messages WHERE message_id=?1",
                 [id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
             if seq <= maintenance::recovery_floor(tx)? || (priority > 0 && operator::held(tx, &room)?) {
                 return Err(Error::Held);
@@ -827,7 +853,7 @@ impl Store {
             {
                 return Err(Error::Busy);
             }
-            counter(tx, "head_seq")
+            Ok((counter(tx, "head_seq")?, allowed))
         })
     }
     /// Internal worker failure. No successful completion sequence is invented.
@@ -937,4 +963,11 @@ impl Store {
             |r| r.get(0),
         )?)
     }
+}
+
+fn resource_floor(db: &Connection) -> Result<u64> {
+    if maintenance::receiver_pending(db)? {
+        return Err(Error::Held);
+    }
+    events::count(db, "receiver_floor")
 }

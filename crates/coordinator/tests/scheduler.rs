@@ -590,3 +590,27 @@ async fn queued_hold_runs_before_earlier_bulk_read() {
     assert!(seq > 0);
     assert_eq!(bulk.await.unwrap(), seq);
 }
+
+#[tokio::test]
+async fn inherited_external_provenance_suppresses_callback() {
+    let (_d, id, s, _, peers) = setup();
+    let mut parent = message();
+    parent.taint_level = TaintLevel::UntrustedExternal;
+    id.sign_envelope(&mut parent).unwrap();
+    let target_msg_id = parent.message_id;
+    s.submit(parent, 0, &peers, fast)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let follow = signed(&id, Some(MessageRelation::FollowUp { target_msg_id }));
+    s.submit(follow, 0, &peers, |_| async {
+        panic!("automatic callback")
+    })
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+}

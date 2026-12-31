@@ -2148,6 +2148,21 @@ fn approved_external_action_has_only_one_claim_generation() {
             claim_op_id: op.into(),
             token_hash: canonical::digest("lease"),
         };
+        let snapshot = db.image().unwrap();
+        db.install_image(&snapshot).unwrap();
+        db.release_recovery(&a, true).unwrap();
+        db.reconcile_context(&a, &a.peer_id, true).unwrap();
+        let quarantine = &db.recovery_inventory().unwrap()["quarantined_approvals"][0];
+        assert_eq!(quarantine["seq"], seq);
+        assert_eq!(quarantine["prior_state"], "approved");
+        assert!(db.room_request(&b, claim("blocked")).is_err());
+        db.decide_approval(
+            &a,
+            seq,
+            Some(review["payload_digest"].as_str().unwrap()),
+            "fresh review",
+        )
+        .unwrap();
         for _ in 0..2 {
             assert_eq!(
                 db.room_request(&b, claim("first")).unwrap()["generation"],
@@ -2202,6 +2217,39 @@ fn uncertain_is_absorbing_for_worker_reports() {
         detail: detail.into(),
     };
     db.room_request(&b, report("running", "alive", "")).unwrap();
+    assert!(db.room_request(&b, report("failed", "lost", "")).is_err());
+    assert!(
+        db.room_request(
+            &b,
+            R::Work {
+                action: WorkAction::Fail,
+                seq: Some(seq),
+                token: Some(token.into())
+            }
+        )
+        .is_err()
+    );
+    assert!(db.room_request(&b, report("failed", "none", "")).is_err());
+    let mut reply = message();
+    reply.origin_peer_id = b.peer_id.clone();
+    reply.access_tier = AccessTier::Member;
+    reply.target_peer_id = Some(a.peer_id.clone());
+    reply.set_reply_parent(seq).unwrap();
+    assert!(matches!(
+        db.room_request_verified(
+            &b,
+            R::RunnerFinish {
+                seq,
+                token: token.into(),
+                generation: 1,
+                success: false,
+                process_state: Some("lost".into()),
+                envelope: Box::new(reply)
+            },
+            |_, _, _| true
+        ),
+        Err(Error::Invalid(_))
+    ));
     let uncertain = || report("effect_uncertain", "lost", "inspect");
     let first = db.room_request(&b, uncertain()).unwrap();
     for time in [b.now_ms, b.now_ms + 61000] {
@@ -2336,6 +2384,7 @@ fn installed_image_fences_leases_work_and_unused_invites() {
     );
     assert!(db.release_recovery(&b, true).is_err());
     assert!(db.release_recovery(&a, false).is_err());
+    db.reconcile_context(&a, &a.peer_id, true).unwrap();
     // New work is outside the restored snapshot.
     let fresh = submit(&mut db, &a, &message()).unwrap().seq;
     db.room_request(&a, work(WorkAction::Mark, fresh, None))

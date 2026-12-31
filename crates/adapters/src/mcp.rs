@@ -264,6 +264,7 @@ enum Backend {
     Local(Terminal),
     Remote {
         session: Arc<Mutex<(Session, u64)>>,
+        incarnation: String,
         identity: Arc<Identity>,
         actor: Principal,
     },
@@ -366,7 +367,10 @@ impl Server {
         let status = session
             .session_request(&mut epoch, R::Status { state: None })
             .await?;
-        if status["room"] != room.canonical() || status["peer_id"] != identity.peer.as_str() {
+        if status["context_pending"] == true
+            || status["room"] != room.canonical()
+            || status["peer_id"] != identity.peer.as_str()
+        {
             return Err(Error::Denied.into());
         }
         let actor = Principal {
@@ -378,17 +382,38 @@ impl Server {
         Ok(Self(
             Backend::Remote {
                 session: Arc::new(Mutex::new((session, epoch))),
+                incarnation: status["recovery_incarnation"]
+                    .as_str()
+                    .ok_or(Error::Denied)?
+                    .to_owned(),
                 identity,
                 actor,
             },
             Default::default(),
         ))
     }
+    async fn check_incarnation(
+        (client, epoch): &mut (Session, u64),
+        expected: &str,
+    ) -> BusResult<()> {
+        let status = client
+            .session_request(epoch, R::Status { state: None })
+            .await?;
+        if status["context_pending"] == true || status["recovery_incarnation"] != expected {
+            return Err(Error::Denied.into());
+        }
+        Ok(())
+    }
     async fn request(&self, r: R) -> BusResult<Value> {
         match &self.0 {
             Backend::Local(t) => t.request(r).await,
-            Backend::Remote { session, .. } => {
+            Backend::Remote {
+                session,
+                incarnation,
+                ..
+            } => {
                 let mut guard = session.lock().await;
+                Self::check_incarnation(&mut guard, incarnation).await?;
                 let (client, epoch) = &mut *guard;
                 Ok(client.session_request(epoch, r).await?)
             }
@@ -409,6 +434,7 @@ impl Server {
                 actor,
                 identity,
                 session,
+                ..
             } => Terminal::signed(actor, identity, session.lock().await.1, h, kind)?,
         };
         Ok(e)
@@ -437,8 +463,10 @@ impl Server {
                 session,
                 identity,
                 actor,
+                incarnation,
             } => {
                 let mut guard = session.lock().await;
+                Self::check_incarnation(&mut guard, incarnation).await?;
                 let e = Terminal::signed(actor, identity, guard.1, h, kind)?;
                 let v = json!(guard.0.send(&e).await?);
                 (e, v)

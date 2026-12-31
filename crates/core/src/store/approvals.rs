@@ -370,7 +370,7 @@ impl Store {
     ) -> Result<Value> {
         let session = self.session;
         const PENDING:&str="SELECT d.room_id,d.payload_digest,w.visibility FROM approval_decisions d JOIN work_items w USING(seq)
-                WHERE d.workspace_id=?1 AND seq=?2 AND d.state='pending' AND (w.state='accepted' OR (?3 AND w.state='cancellation_requested'))";
+                WHERE d.workspace_id=?1 AND seq=?2 AND (d.state='pending' OR (d.state='approved' AND EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='approval_quarantine:'||d.seq))) AND (w.state='accepted' OR (?3 AND w.state='cancellation_requested'))";
         const FAIL_WORK: &str = "UPDATE work_items SET state='failed' WHERE seq=?1";
         const CANCEL_INTENT: &str =
             "UPDATE execution_intents SET attempt_state='cancelled',updated_at_ms=?2 WHERE seq=?1";
@@ -410,6 +410,10 @@ impl Store {
                 tx.execute(CANCEL_INTENT, params![seq, a.now_ms])?;
                 "denied"
             };
+            tx.execute(
+                "DELETE FROM cluster_meta WHERE meta_key='approval_quarantine:'||?1",
+                [seq],
+            )?;
             tx.execute(
                 DECIDE,
                 params![seq, state, p.peer_id.as_str(), note, a.now_ms],

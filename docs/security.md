@@ -83,6 +83,32 @@ Use one single-use peer invite per assistant. Run `thread register --token-stdin
 
 Disconnect with `ctxbus --as-peer ID thread leave`. Remote members retain local credentials until acknowledgement. If a device is lost or retirement is uncertain, run `ctxbus --operator peer revoke <PEER_ID>` on the hub for each affected ID. The hub revokes membership and ACLs before removing live state and invalidating certificates for that public key. Repeat the command if certificate cleanup was interrupted. Hash-chained history remains. Admission is authenticated and per-event signatures are not archived. Remove stale MCP configuration separately.
 
+## Restoring assistant and external state
+
+Run `ctxbus --operator recovery list` after restoring a snapshot. Global
+`recovery release --confirm` leaves three independent safeguards in place.
+
+- **Assistant memory.** A model may retain protected content read after the
+  backup even though the restored database has no record of that read.
+  Terminate or reset every retained assistant conversation for each pending
+  peer, including T0, before running
+  `ctxbus --operator recovery reconcile-context PEER --confirm`. This authorizes
+  the default context and all surviving execution UUIDs for that peer together.
+  Existing database restrictions remain. Restart remote MCP sessions after
+  rotation. Reissue UUIDs absent from the snapshot only for clean contexts.
+- **External approvals.** Inspect each quarantined sequence with
+  `ctxbus --operator approvals show SEQ`. Check the external system using the
+  original operation reference. Deny the request or explicitly approve the
+  reviewed digest again only if safe. Do not resubmit it under a new ID.
+- **Resource leases.** Stop old producers. Establish a global upper bound N
+  across every receiver watermark and every issued token, including operations
+  in flight and tokens issued since the backup. Fence older deliveries at
+  external receivers before running
+  `ctxbus --operator recovery reconcile-fences N --confirm`. The hub refuses
+  lower bounds than its stored evidence and starts new leases above N.
+  It cannot infer lost external state. If the bound cannot be established,
+  leave resource dispatch fenced.
+
 ## External execution and recovery
 
 Live read-only runners require Linux `/usr/bin/bwrap` and working namespaces by default. Read-only mounts still expose readable secrets and filesystem sockets. On Unix, `--allow-unsandboxed-read-only` permits account-level writes. Use [separate accounts](os-isolation.md).

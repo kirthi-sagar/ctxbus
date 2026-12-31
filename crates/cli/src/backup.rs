@@ -905,11 +905,28 @@ pub fn recovery(h: &Home, cmd: args::Recovery) -> Result<()> {
     // A half-installed database must never be opened, even for inspection.
     let blocked = marker.try_exists()?;
     let _guard = h.activity(blocked)?;
-    if let args::Recovery::Release { confirm } = cmd {
+    if matches!(
+        cmd,
+        args::Recovery::Release { .. }
+            | args::Recovery::ReconcileContext { .. }
+            | args::Recovery::ReconcileFences { .. }
+    ) {
         h.check_restore()?;
         regular(&h.path())?;
         let (mut db, a) = channels::local_operator(h, h.key(root(), false)?.as_ref())?;
-        return h.emit(output::attestation, db.release_recovery(&a, confirm)?);
+        return h.emit(
+            output::attestation,
+            match cmd {
+                args::Recovery::Release { confirm } => db.release_recovery(&a, confirm)?,
+                args::Recovery::ReconcileContext { peer, confirm } => {
+                    db.reconcile_context(&a, &PeerId::new(&peer)?, confirm)?
+                }
+                args::Recovery::ReconcileFences { watermark, confirm } => {
+                    db.reconcile_fences(&a, watermark, confirm)?
+                }
+                _ => unreachable!(),
+            },
+        );
     }
     let db = if blocked {
         h.key(root(), false)?;

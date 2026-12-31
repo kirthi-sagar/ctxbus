@@ -40,6 +40,7 @@ pub(super) fn claim_sql(w: &str, epoch: &str, now: &str) -> String {
     format!("({w}.state='accepted' OR ({w}.state IN ('claimed','running') AND
         ({w}.epoch IS NOT {epoch} OR coalesce({w}.until_ms,0)<={now})))
         AND {w}.seq > ({})
+        AND NOT EXISTS(SELECT 1 FROM cluster_meta WHERE meta_key='approval_quarantine:'||{w}.seq)
         AND NOT EXISTS(SELECT 1 FROM execution_intents i LEFT JOIN approval_decisions d USING(seq)
           WHERE i.seq={w}.seq AND (i.attempt_state='effect_uncertain'
           OR (i.delivery_mode='runner' AND (i.process_state!='none' OR i.effect_class='external_approval'))
@@ -338,7 +339,10 @@ fn transition(
                 return Err(Error::Denied);
             }
             // RunnerFinish verifies the causal reply and any required staged artifact.
-            if w.intent[0].as_deref() == Some("runner") && action == Complete {
+            if w.intent[0].as_deref() == Some("runner")
+                && (action == Complete
+                    || (action == Fail && w.intent[3].as_deref() != Some("none")))
+            {
                 return Err(Error::Conflict);
             }
             if action == Renew {
@@ -419,6 +423,7 @@ impl Store {
             }
             tx.execute("UPDATE execution_intents SET attempt_state='failed',updated_at_ms=?1 WHERE seq=?2", params![a.now_ms,seq])?;
             tx.execute("DELETE FROM cluster_meta WHERE meta_key=?1", [format!("uncertain_report:{seq}")])?;
+            tx.execute("DELETE FROM cluster_meta WHERE meta_key='approval_quarantine:'||?1",[seq])?;
             let reason = "cancelled before operator decision";
             let denied: Option<String> = tx.query_row(
                 "UPDATE approval_decisions SET state='denied',approver=?1,reason=?2,decided_at_ms=?3

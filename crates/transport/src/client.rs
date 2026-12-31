@@ -1706,6 +1706,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ipc_restore_blocks_retained_contexts() {
+        use store::RoomRequest as R;
+        let (dir, mut db, admin) = fixture();
+        let other = join(&mut db, &admin, "other", "B:a");
+        let mut reg = fixtures::peer("owner", "A:a", AccessTier::Member);
+        let id = Arc::new(Identity::generate(reg.id.clone()).unwrap());
+        reg.public_key = id.public();
+        db.register_peer(&admin, &reg).unwrap();
+        let actor = fixtures::auth(&reg);
+        let dm = db.ensure_dm(&actor, &other.peer_id).unwrap();
+        let publish = |key: &str| R::Publish {
+            key: key.into(),
+            value: serde_json::json!("value"),
+            version: 0,
+            intent: None,
+            diff_ref: None,
+        };
+        db.room_request(
+            &other,
+            R::InChannel {
+                channel: Some(dm.clone()),
+                request: Box::new(publish("private")),
+            },
+        )
+        .unwrap();
+        let session = db.issue_execution(&admin, &reg.id).unwrap();
+        let snapshot = db.image().unwrap();
+        db.events_after(&reg.id, &dm, 0, 10).unwrap();
+        db.with_execution(&reg.id, &session, |db| db.events_after(&reg.id, &dm, 0, 10))
+            .unwrap()
+            .unwrap();
+        db.install_image(&snapshot).unwrap();
+        let hub = Hub::new(
+            db,
+            Authority::initialize(&dir.path().join("ca")).unwrap(),
+            admin.peer_id.clone(),
+        );
+        let open = || {
+            let mut client = Transport::default()
+                .local(dir.path().join("hub.sock"), id.clone())
+                .ipc_workspace(&dir.path().join("workspace"));
+            client.local_mock = Some((hub.clone(), None));
+            client
+        };
+        assert!(open().local_actor(Some(session.clone())).await.is_err());
+        assert!(open().room_request(1, publish("public")).await.is_err());
+        fixtures::reopen(&dir)
+            .reconcile_context(&admin, &reg.id, true)
+            .unwrap();
+        open().room_request(1, publish("public")).await.unwrap();
+        open().local_actor(Some(session)).await.unwrap();
+    }
+    #[tokio::test]
     async fn ipc_group_reuses_durable_id_after_lost_reply() {
         let (dir, mut db, admin) = fixture();
         let other = join(&mut db, &admin, "other", "A:a");

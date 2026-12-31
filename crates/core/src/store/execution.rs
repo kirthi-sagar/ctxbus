@@ -383,10 +383,10 @@ impl Runner<'_> {
         }
         // A late stop report can only describe the same generation. Never
         // overwrite a replacement owner's intent using a historic claim.
-        let (live, state, origin, mode, effect, prior, tier) = tx
+        let (live, state, origin, mode, effect, prior, tier, process) = tx
             .query_row(
                 "SELECT coalesce(w.epoch=?8 AND w.until_ms>?9,0),w.state,w.origin,
-                    i.delivery_mode,i.effect_class,i.attempt_state,w.visibility
+                    i.delivery_mode,i.effect_class,i.attempt_state,w.visibility,i.process_state
              FROM work_items w JOIN execution_intents i USING(workspace_id,room_id,seq)
              WHERE w.workspace_id=?1 AND w.room_id=?2 AND w.seq=?3 AND w.owner=?4
                AND w.generation=?5 AND w.token_hash=?6 AND w.visibility>=?7
@@ -411,6 +411,7 @@ impl Runner<'_> {
                         r.get::<_, String>(4)?,
                         r.get::<_, String>(5)?,
                         r.get::<_, u8>(6)?,
+                        r.get::<_, String>(7)?,
                     ))
                 },
             )
@@ -455,12 +456,18 @@ impl Runner<'_> {
         if !matches!(
             (self.attempt, self.process),
             ("running", "starting" | "alive")
-                | ("failed", "none" | "lost" | "stopped" | "exited")
+                | ("failed", "none" | "stopped" | "exited")
                 | ("effect_uncertain", "none" | "lost" | "stopped" | "exited")
                 | ("completed", "exited")
         ) || (self.attempt == "completed" && reply.is_none())
         {
             return Err(Error::Invalid("runner transition"));
+        }
+        // An acknowledged live child cannot revert to a pre-spawn state.
+        if process == "alive"
+            && ((self.attempt == "failed" && self.process == "none") || self.process == "starting")
+        {
+            return Err(Error::Conflict);
         }
         if !stopping || reply.is_some() {
             if !live || !matches!(state.as_str(), "claimed" | "running") {

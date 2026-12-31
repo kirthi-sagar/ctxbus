@@ -960,3 +960,38 @@ fn same_group_summary_inherits_narrowest_read_after_reopen() {
             .any(|e| e.seq == private && e.visibility_tier == AccessTier::RoomOwner)
     );
 }
+
+#[test]
+fn restored_contexts_need_peer_specific_reset() {
+    let (_d, mut db, a) = fixture();
+    let b = join(&mut db, &a, "P2", "B:a");
+    let dm = db.ensure_dm(&a, &b.peer_id).unwrap();
+    write(&mut db, &b, &dm, "private").unwrap();
+    let id = db.issue_execution(&a, &a.peer_id).unwrap();
+    let image = db.image().unwrap();
+    let read = |db: &mut Store| {
+        assert_eq!(
+            db.events_after(&a.peer_id, &dm, 0, 10)
+                .unwrap()
+                .events
+                .len(),
+            1
+        )
+    };
+    read(&mut db);
+    db.with_execution(&a.peer_id, &id, read).unwrap();
+    db.install_image(&image).unwrap();
+    db.release_recovery(&a, true).unwrap();
+    assert!(db.reconcile_context(&b, &a.peer_id, true).is_err());
+    assert!(db.reconcile_context(&a, &a.peer_id, false).is_err());
+    assert!(matches!(
+        write(&mut db, &a, &room(), "public"),
+        Err(Error::Denied)
+    ));
+    assert!(db.resume_execution(&a.peer_id, &id).is_err());
+    db.reconcile_context(&a, &a.peer_id, true).unwrap();
+    write(&mut db, &a, &room(), "public").unwrap();
+    db.with_execution(&a.peer_id, &id, |db| write(db, &a, &room(), "safe"))
+        .unwrap()
+        .unwrap();
+}

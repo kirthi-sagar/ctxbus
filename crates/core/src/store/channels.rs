@@ -112,8 +112,24 @@ impl Store {
                 return Err(Error::Denied);
             }
             principal(tx, peer)?;
+            ChannelSession(Uuid::nil()).check_context(tx, peer)?;
             let id = ChannelSession::fresh().0.to_string();
             set_meta(tx, &format!("execution:{id}"), peer.as_str(), a.now_ms)?;
+            if let Some(incarnation) = tx
+                .query_row(
+                    "SELECT meta_value FROM cluster_meta WHERE meta_key='recovery_incarnation'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                set_meta(
+                    tx,
+                    &format!("execution_binding:{id}"),
+                    incarnation,
+                    a.now_ms,
+                )?;
+            }
             Ok(id)
         })
     }
@@ -129,6 +145,7 @@ impl Store {
             return Err(Error::Denied);
         }
         principal(&self.db, peer)?;
+        ChannelSession(session).check_context(&self.db, peer)?;
         self.bind_session(ChannelSession(session));
         Ok(())
     }
@@ -390,6 +407,25 @@ impl ChannelSession {
         self.guard_delivery(tx, a, target, approval, None)
     }
 
+    fn check_context(self, db: &Connection, peer: &PeerId) -> Result<()> {
+        if db
+            .prepare("SELECT 1 FROM cluster_meta WHERE meta_key='context_pending:'||?1")?
+            .exists([peer.as_str()])?
+        {
+            return Err(Error::Denied);
+        }
+        if !self.0.is_nil()
+            && db
+                .prepare("SELECT 1 FROM cluster_meta WHERE meta_key='context_generation'")?
+                .exists([])?
+            && meta(db, &format!("execution_binding:{}", self.0)).map_err(|_| Error::Denied)?
+                != meta(db, "recovery_incarnation")?
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
     // Pending changelogs recheck the original fact ACL and join floor
     // for every reader. They never copy it into destination history.
     pub(super) fn guard_delivery(
@@ -400,6 +436,7 @@ impl ChannelSession {
         approval: Option<&FlowApproval>,
         protected_source: Option<&RoomId>,
     ) -> Result<()> {
+        self.check_context(tx, &a.peer_id)?;
         // Every other ACL-scoped room can have a narrower historical audience.
         // Only outcome reuse can declassify content into a history-sharing topic.
         let history = kind(tx, target)? == ChannelKind::Topic;

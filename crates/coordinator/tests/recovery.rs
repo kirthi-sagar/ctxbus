@@ -28,6 +28,11 @@ async fn pair_stops_on_partition_and_requires_fence() {
         pair.active.check(Priority::P0),
         Err(Fault::Fenced)
     ));
+    next.execute(Priority::P0, |db, a| {
+        db.reconcile_context(a, &a.peer_id, true)
+    })
+    .await
+    .unwrap();
     next.execute(Priority::P2, |db, a| db.put_fact(a, fact("x", "two", 1)))
         .await
         .unwrap();

@@ -2856,6 +2856,23 @@ fn checkpoint_detects_rollback_fork_and_epoch_regression() {
         saved["path"].as_str().unwrap(),
     ]);
     assert!(!live(path));
+    assert!(
+        !h.raw(&["--as-peer", "T1", "send", "--to", "general", "blocked"])
+            .status
+            .success()
+    );
+    assert!(
+        !h.raw(&["--operator", "recovery", "reconcile-context", "T1"])
+            .status
+            .success()
+    );
+    h.ok(&[
+        "--operator",
+        "recovery",
+        "reconcile-context",
+        "T1",
+        "--confirm",
+    ]);
     send("fork");
     assert!(!live(path));
 }

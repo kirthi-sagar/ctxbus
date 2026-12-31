@@ -699,6 +699,7 @@ fn restored_history_past_old_head_cannot_reuse_direct_journal() {
     d.save().unwrap();
     drop(d);
     db.install_image(&image).unwrap();
+    db.reconcile_context(&a, &a.peer_id, true).unwrap();
     for _ in 0..2 {
         fixtures::submit(&mut db, &a, &fixtures::message()).unwrap();
     }

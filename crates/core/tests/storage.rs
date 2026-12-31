@@ -281,3 +281,38 @@ fn operator_queue_is_bounded_and_counted() {
     assert_eq!(s["running"], 1);
     assert_eq!(*s, db.status_metadata(&root, true).unwrap()["task_summary"]);
 }
+
+#[test]
+fn restored_sender_requires_external_receiver_watermark() {
+    let (_d, mut db, a) = fixture();
+    let (_r, mut receiver, r) = fixture();
+    let snapshot = db.image().unwrap();
+    let acquire = |s: &mut Store| s.acquire_leases(&a, MessageId::fresh(), &["git".into()], 1000);
+    let old = acquire(&mut db).unwrap()["git"];
+    assert_eq!(
+        receiver
+            .accept_receiver_fence(&r, "git", old, DeliveryId::fresh())
+            .unwrap(),
+        FenceOutcome::Applied
+    );
+    let (_s, mut restored, _) = fixture();
+    restored.install_image(&snapshot).unwrap();
+    restored.release_recovery(&a, true).unwrap();
+    assert!(acquire(&mut restored).is_err());
+    assert!(restored.reconcile_fences(&a, old, false).is_err());
+    restored.reconcile_fences(&a, old, true).unwrap();
+    let fresh = acquire(&mut restored).unwrap()["git"];
+    assert!(fresh > old);
+    assert_eq!(
+        receiver
+            .accept_receiver_fence(&r, "git", fresh, DeliveryId::fresh())
+            .unwrap(),
+        FenceOutcome::Applied
+    );
+    assert_eq!(
+        restored
+            .accept_receiver_fence(&a, "git", old, DeliveryId::fresh())
+            .unwrap(),
+        FenceOutcome::Superseded
+    );
+}

@@ -315,11 +315,11 @@ impl Scheduler {
             } else {
                 &scheduler.normal
             };
-            let (_permit, observed_seq) = loop {
+            let (_permit, (observed_seq, allowed)) = loop {
                 let permit = semaphore.acquire().await.map_err(|_| Fault::Closed)?;
                 match scheduler
                     .writer
-                    .execute(priority, move |db, a| db.claim_message(a, id))
+                    .execute(priority, move |db, a| db.claim_scheduled(a, id))
                     .await
                 {
                     Ok(seq) => break (permit, seq),
@@ -346,7 +346,11 @@ impl Scheduler {
                 disconnected: job.disconnect.clone(),
                 writer: scheduler.writer.clone(),
             };
-            let output = if manual || cancel_only && interrupted || step.checkpoint().is_err() {
+            let output = if manual
+                || (!control && !allowed)
+                || cancel_only && interrupted
+                || step.checkpoint().is_err()
+            {
                 Ok(Value::Null)
             } else {
                 tokio::spawn(async move { work(step).await })

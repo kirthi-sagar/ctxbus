@@ -615,6 +615,9 @@ impl Writer {
         let id = intent.id;
         let saved = intent.clone();
         self.execute(Priority::P0, move |db, a| {
+            if let Some((_, token)) = &saved.lease {
+                db.check_resource_fence(*token)?;
+            }
             db.record_outbound_intent(a, saved)
         })
         .await?;
