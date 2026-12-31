@@ -218,7 +218,7 @@ async fn invalid_dependencies_hops_and_epoch() {
     };
     assert!(matches!(
         s.submit(signed(&id, Some(unknown)), 0, &peers, fast).await,
-        Err(Fault::UnknownTarget)
+        Err(Fault::Storage(Error::Denied))
     ));
     assert!(matches!(
         s.submit(signed(&id, None), 4, &peers, fast).await,

@@ -754,7 +754,16 @@ impl Hub {
             .lock()
             .map_err(|_| Failure::Offline)?
             .remove(target);
-        self.ca.revoke_key(key)?;
+        if let Err(err) = self.ca.revoke_key(key) {
+            eprintln!(
+                "{} CA sweep error: {err}",
+                Failure::RevokedCleanupPending(target.clone())
+            );
+            // The existing JSON reply shape keeps the frame decodable by old peers.
+            return Ok(Reply::Room(
+                serde_json::json!({"revoked":true,"ca_cleanup_pending":true,"peer_id":target}),
+            ));
+        }
         Ok(Reply::Closed)
     }
     #[cfg(test)]

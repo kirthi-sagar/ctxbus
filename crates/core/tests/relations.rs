@@ -86,7 +86,7 @@ fn signed_control_is_authorized_and_cannot_revert_completed_work() {
     });
     assert!(matches!(
         submit(&mut db, &root, &follow),
-        Err(Error::Missing)
+        Err(Error::Denied)
     ));
     follow.relation = Some(MessageRelation::FollowUp {
         target_msg_id: follow.message_id,
@@ -162,4 +162,113 @@ fn cross_room_sender_keeps_same_identity_and_another_sender_has_its_own_limit() 
     });
     submit(&mut db, &b, &ordinary).unwrap();
     assert_eq!(db.head().unwrap(), 6);
+}
+
+fn follow(target_msg_id: MessageId) -> Envelope {
+    let mut e = message();
+    e.relation = Some(MessageRelation::FollowUp { target_msg_id });
+    e
+}
+
+#[test]
+fn relation_targets_require_same_room_read_and_join_floor() {
+    let (dir, mut db, root) = fixture();
+    let member = join(&mut db, &root, "member", "A:a");
+    let other = join(&mut db, &root, "other", "B:b");
+    let mut foreign = message();
+    foreign.origin_peer_id = other.peer_id.clone();
+    foreign.access_tier = AccessTier::Member;
+    foreign.from_room = "B:b".parse().unwrap();
+    foreign.to_room = foreign.from_room.clone();
+    submit(&mut db, &other, &foreign).unwrap();
+    grant(&mut db, &root, &root, &foreign.to_room);
+    let public = message();
+    let seq = submit(&mut db, &root, &public).unwrap().seq;
+    let mut secret = fact("private", "value", 0);
+    secret.visibility_tier = Some(AccessTier::RoomOwner);
+    db.put_fact(&root, secret).unwrap();
+    db.snapshot(&root.peer_id, &room()).unwrap();
+    let private = message();
+    submit(&mut db, &root, &private).unwrap();
+    raw(&dir)
+        .execute(
+            "UPDATE room_acl SET joined_seq=?1 WHERE peer_id='member'",
+            [seq],
+        )
+        .unwrap();
+    let head = db.head().unwrap();
+    for target in [
+        public.message_id,
+        private.message_id,
+        foreign.message_id,
+        MessageId::fresh(),
+    ] {
+        for mut e in [
+            follow(target),
+            control(target, false),
+            control(target, true),
+        ] {
+            e.origin_peer_id = member.peer_id.clone();
+            e.access_tier = AccessTier::Member;
+            assert!(matches!(submit(&mut db, &member, &e), Err(Error::Denied)));
+        }
+    }
+    assert!(matches!(
+        submit(&mut db, &root, &follow(foreign.message_id)),
+        Err(Error::Denied)
+    ));
+    assert_eq!(db.head().unwrap(), head);
+}
+
+#[test]
+fn relations_inherit_audience_provenance_correlation_and_hops() {
+    let (_dir, mut db, root) = fixture();
+    let member = join(&mut db, &root, "member", "A:a");
+    let mut secret = fact("secret", "hidden", 0);
+    secret.visibility_tier = Some(AccessTier::RoomOwner);
+    db.put_fact(&root, secret).unwrap();
+    db.snapshot(&root.peer_id, &room()).unwrap();
+    let mut parent = message();
+    parent.correlation_id = CorrelationId::new("source").unwrap();
+    parent.taint_level = TaintLevel::UntrustedExternal;
+    parent.hop_count = 1;
+    parent.max_hops = 2;
+    let anchor = submit(&mut db, &root, &parent).unwrap();
+    db.bind_session(store::ChannelSession::fresh());
+    let mut targeted = follow(parent.message_id);
+    targeted.target_peer_id = Some(member.peer_id);
+    assert!(matches!(
+        submit(&mut db, &root, &targeted),
+        Err(Error::Denied)
+    ));
+    let mut both = follow(parent.message_id);
+    both.set_reply_parent(anchor.seq).unwrap();
+    for e in [
+        follow(parent.message_id),
+        control(parent.message_id, false),
+        control(parent.message_id, true),
+        both,
+    ] {
+        let bytes = e.signing_bytes().unwrap();
+        let out = submit(&mut db, &root, &e).unwrap();
+        assert!(submit(&mut db, &root, &e).unwrap().duplicate);
+        assert_eq!(e.signing_bytes().unwrap(), bytes);
+        let page = db
+            .events_after(&root.peer_id, &room(), out.seq - 1, 1)
+            .unwrap();
+        let event = &page.events[0];
+        assert_eq!(event.visibility_tier, AccessTier::RoomOwner);
+        assert_eq!(event.taint_level, TaintLevel::UntrustedExternal);
+        assert_eq!(event.correlation_id.as_ref(), Some(&parent.correlation_id));
+        assert_eq!((event.hop_count, event.max_hops), (2, 2));
+        assert_eq!(event.causal_parents, vec![anchor.event_id]);
+        if e.event_kind == EventKind::UserInput {
+            assert!(matches!(
+                submit(&mut db, &root, &follow(e.message_id)),
+                Err(Error::HopLimit)
+            ));
+        }
+        db.bind_session(store::ChannelSession::fresh());
+    }
+    db.verify_chain().unwrap();
 }

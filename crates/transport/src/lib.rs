@@ -33,6 +33,10 @@ pub type Result<T> = std::result::Result<T, Failure>;
 pub enum Failure {
     #[error("authentication or authorization failed")]
     Auth,
+    #[error(
+        "Peer {0} revoked durably. CA cleanup pending. Repair CA storage and retry ctxbus --operator peer revoke {0} on the hub."
+    )]
+    RevokedCleanupPending(PeerId),
     #[error("hub temporarily overloaded, retry later")]
     Busy,
     #[error("coordinator epoch changed. Refresh the authenticated profile before retrying")]

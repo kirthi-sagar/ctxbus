@@ -707,15 +707,25 @@ impl Store {
             if let Some(r) = &receipt
                 && let Some(original) = r.replay_fact(tx, p)?
             {
-                return Ok(if original == before.updated_by_seq {
-                    FactWrite::Current(Box::new(before))
-                } else {
-                    FactWrite::Superseded(original)
-                });
+                if original != before.updated_by_seq {
+                    return Ok(FactWrite::Superseded(original));
+                }
+                session.record(
+                    tx,
+                    &p.peer_id,
+                    room,
+                    original,
+                    original,
+                    before.visibility_tier,
+                )?;
+                return Ok(FactWrite::Current(Box::new(before)));
             }
             if selection.is_none() {
                 session.check_visibility(tx, &p.peer_id, room, before.visibility_tier)?;
             }
+            // Siblings share the fact's visibility and hub revision. Their
+            // origin_seq values are offline peer clocks, not hub sequences.
+            let siblings_seq = before.updated_by_seq;
             let value = before.resolve(expected, choice)?;
             let mut row = before.clone();
             let entry = next_edit(&row, auth, value)?;
@@ -749,6 +759,14 @@ impl Store {
                     auth.now_ms,
                 )?;
             }
+            session.record(
+                tx,
+                &p.peer_id,
+                room,
+                siblings_seq,
+                saved.updated_by_seq,
+                saved.visibility_tier,
+            )?;
             Ok(FactWrite::Current(Box::new(saved)))
         })
     }

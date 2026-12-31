@@ -312,13 +312,23 @@ impl Home {
         Ok(())
     }
     pub fn lock(&self, name: &str) -> Result<fs::File> {
+        let path = self.dir.join(name);
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.dir.join(name))?;
-        file.try_lock().map_err(|_| "workspace already in use")?;
+            .open(&path)
+            .map_err(|e| format!("Cannot open lock {} ({:?}): {e}", path.display(), e.kind()))?;
+        file.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => format!(
+                "workspace already in use: lock {} is busy (WouldBlock)",
+                path.display()
+            ),
+            fs::TryLockError::Error(e) => {
+                format!("Cannot lock {} ({:?}): {e}", path.display(), e.kind())
+            }
+        })?;
         Ok(file)
     }
     pub fn register(
@@ -431,6 +441,19 @@ impl Home {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn busy_lock_identifies_path_and_kind() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Home {
+            dir: d.path().to_owned(),
+            ws: WorkspaceId::default(),
+            json: false,
+        };
+        let _held = h.lock("runner.lock").unwrap();
+        let message = h.lock("runner.lock").unwrap_err().to_string();
+        assert!(message.contains(&h.dir.join("runner.lock").display().to_string()));
+        assert!(message.contains("WouldBlock"));
+    }
     #[test]
     fn purge_lock_outlives_workspace_files() {
         let d = tempfile::tempdir().unwrap();

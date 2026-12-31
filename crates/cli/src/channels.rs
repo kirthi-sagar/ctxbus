@@ -25,7 +25,14 @@ pub async fn revoke(h: &Home, target: PeerId) -> Result<()> {
     let a = auth(&db)?;
     if let Ok(_offline) = h.lock("daemon.lock") {
         let key = db.revoke_peer(&a, &target)?;
-        h.ca()?.revoke_key(&key)?;
+        h.ca()
+            .and_then(|ca| Ok(ca.revoke_key(&key)?))
+            .map_err(|e| {
+                format!(
+                    "{} CA sweep error: {e}",
+                    transport::Failure::RevokedCleanupPending(target.clone())
+                )
+            })?;
     } else {
         transport::Transport::default()
             .local(h.socket(), h.key(root(), false)?)
@@ -142,9 +149,11 @@ pub async fn thread(h: &Home, action: Thread, choice: Option<String>) -> Result<
                     }
                     Err(e) => Err(e),
                 };
-                result.map_err(|e| format!(
-                    "Retirement not acknowledged for {peer}: {e}. Credentials retained. Retry --as-peer {peer} thread leave or contact the operator."
-                ))?;
+                match result {
+                    Ok(()) => {}
+                    Err(e @ transport::Failure::RevokedCleanupPending(_)) => eprintln!("WARNING: {e}"),
+                    Err(e) => return Err(format!("Retirement not acknowledged for {peer}: {e}. Credentials retained. Retry --as-peer {peer} thread leave or contact the operator.").into()),
+                }
                 private_write(&journal, &serde_json::to_vec(&record(true))?)?;
             }
             // Serialize deletion with background leaf renewal in other clients.

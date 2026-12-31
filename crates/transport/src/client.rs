@@ -21,7 +21,7 @@ pub enum TransportOutcome {
 
 pub fn transport_outcome<T>(result: &Result<T>) -> TransportOutcome {
     match result {
-        Ok(_) => TransportOutcome::Committed,
+        Ok(_) | Err(Failure::RevokedCleanupPending(_)) => TransportOutcome::Committed,
         Err(Failure::Offline | Failure::Busy) => TransportOutcome::NotAdmitted,
         Err(Failure::Uncertain(_) | Failure::TooLarge) => TransportOutcome::Uncertain,
         Err(_) => TransportOutcome::Rejected,
@@ -848,8 +848,19 @@ impl Session {
         }
     }
     async fn control(&mut self, op: Op) -> Result<()> {
+        let target = match &op {
+            Op::Revoke { target, .. } => Some(target.clone()),
+            Op::Retire { .. } => Some(self.id.peer.clone()),
+            _ => None,
+        };
         match self.call(op).await? {
             Reply::Closed => Ok(()),
+            Reply::Room(v) if v["revoked"] == true && v["ca_cleanup_pending"] == true => {
+                let peer = target
+                    .filter(|id| v["peer_id"] == id.as_str())
+                    .ok_or(Failure::Protocol)?;
+                Err(Failure::RevokedCleanupPending(peer))
+            }
             _ => Err(Failure::Protocol),
         }
     }
@@ -1612,6 +1623,65 @@ mod tests {
         hub.revoke(&cert).unwrap();
         assert!(matches!(session.profile().await, Err(Failure::Auth)));
     }
+    #[tokio::test]
+    async fn revoked_peer_with_failed_ca_sweep_is_committed_and_retryable() {
+        for retire in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = fixtures::reopen(&dir);
+            let mut reg = fixtures::peer("T0", "A:a", AccessTier::Admin);
+            let root = Arc::new(Identity::generate(reg.id.clone()).unwrap());
+            reg.public_key = root.public();
+            db.bootstrap_admin(&reg).unwrap();
+            let admin = fixtures::auth(&reg);
+            let mut member = fixtures::peer("member", "A:a", AccessTier::Member);
+            let id = Arc::new(Identity::generate(member.id.clone()).unwrap());
+            member.public_key = id.public();
+            db.register_peer(&admin, &member).unwrap();
+            let ca_path = dir.path().join("ca");
+            let ca = Authority::initialize(&ca_path).unwrap();
+            let cert = ca.issue(id.public()).unwrap();
+            let hub = Hub::new(db, ca, admin.peer_id);
+            let open = |who| {
+                let mut s = Transport::default().local(dir.path().join("hub.sock"), who);
+                s.local_mock = Some((hub.clone(), None));
+                s
+            };
+            // Move the CA aside so the sweep fails even when tests run as root.
+            let offline = dir.path().join("offline");
+            std::fs::rename(&ca_path, &offline).unwrap();
+            let mut operator = open(root);
+            let result = if retire {
+                open(id.clone()).retire(1).await
+            } else {
+                operator.revoke_peer(1, id.peer.clone()).await
+            };
+            assert_eq!(transport_outcome(&result), TransportOutcome::Committed);
+            let err = result.unwrap_err();
+            assert!(matches!(&err,Failure::RevokedCleanupPending(peer) if peer==&id.peer));
+            assert!(
+                err.to_string()
+                    .contains("revoked durably. CA cleanup pending")
+            );
+            assert!(
+                fixtures::reopen(&dir)
+                    .retired_key(&id.peer, &id.public())
+                    .unwrap()
+            );
+            assert!(matches!(
+                open(id.clone()).profile().await,
+                Err(Failure::Auth)
+            ));
+            std::fs::rename(offline, &ca_path).unwrap();
+            operator.revoke_peer(1, id.peer.clone()).await.unwrap();
+            assert!(
+                Authority::open(&ca_path)
+                    .unwrap()
+                    .check_leaf(&cert, &id.public())
+                    .is_err()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn ipc_group_reuses_durable_id_after_lost_reply() {
         let (dir, mut db, admin) = fixture();

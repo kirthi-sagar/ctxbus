@@ -2374,3 +2374,125 @@ fn installed_image_fences_leases_work_and_unused_invites() {
     }
     db.verify_chain().unwrap();
 }
+
+#[test]
+fn patch_staging_and_decisions_require_current_read_access_and_record_it() {
+    for state in ["applied", "stale", "rejected"] {
+        let (dir, mut db, a) = fixture();
+        let b = join(&mut db, &a, "B", "A:a");
+        let mut m = fact("scope", "internal", 0);
+        m.visibility_tier = Some(AccessTier::Member);
+        db.put_fact(&a, m).unwrap();
+        db.snapshot(&a.peer_id, &room()).unwrap();
+        let seq = db
+            .room_request_verified(&a, intent("staged_patch", "runner"), |_, _, _| true)
+            .unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        db.room_request(
+            &b,
+            R::ClaimOp {
+                seq,
+                claim_op_id: "claim".into(),
+                token_hash: canonical::digest("lease"),
+            },
+        )
+        .unwrap();
+        let sha = canonical::digest("diff");
+        let stage = R::StagePatch {
+            seq,
+            token: "lease".into(),
+            generation: 1,
+            repo_path: "/repo".into(),
+            base_commit_sha: sha[..40].into(),
+            patch_path: "/patch".into(),
+            patch_sha256: sha.clone(),
+            patch_bytes: 4,
+        };
+        let sql = raw(&dir);
+        db.bind_session(store::ChannelSession::fresh());
+        let access = |id: &str, tier: u8, floor: Seq| {
+            sql.execute(
+                "UPDATE room_acl SET access_tier=?2,joined_seq=?3 WHERE peer_id=?1",
+                (id, tier, floor),
+            )
+            .unwrap();
+        };
+        for (tier, floor) in [(3, 0), (2, seq)] {
+            access("B", tier, floor);
+            assert!(matches!(
+                db.room_request(&b, stage.clone()),
+                Err(Error::Denied)
+            ));
+        }
+        access("B", 2, 0);
+        db.room_request(&b, stage).unwrap();
+        assert!(matches!(
+            db.put_fact(&b, fact("wide", "leak", 0)),
+            Err(Error::FlowDenied { .. })
+        ));
+        sql.execute_batch("UPDATE work_items SET state='completed';UPDATE execution_intents SET attempt_state='completed'").unwrap();
+        for (tier, floor) in [(3, 0), (0, seq)] {
+            access("T0", tier, floor);
+            assert!(matches!(
+                db.decide_patch(&a, seq, &sha, state, ""),
+                Err(Error::Denied)
+            ));
+        }
+        access("T0", 0, 0);
+        db.decide_patch(&a, seq, &sha, state, "").unwrap();
+        assert!(matches!(
+            db.put_fact(&a, fact("wide", "leak", 0)),
+            Err(Error::FlowDenied { .. })
+        ));
+        for id in ["B", "T0"] {
+            assert!(
+                sql.prepare(
+                    "SELECT 1 FROM session_taint WHERE peer_id=?1 AND first_seq=?2 AND last_seq=?2"
+                )
+                .unwrap()
+                .exists((id, seq))
+                .unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn enrollment_and_scoped_invites_change_only_checkpoint_policy() {
+    let (dir, mut db, a) = fixture();
+    submit(&mut db, &a, &message()).unwrap();
+    let initial = db.checkpoint().unwrap();
+    let token = db
+        .issue_scoped_token(&a, EnrollmentRole::Peer, &[3; 32], 500, Some(&room()))
+        .unwrap();
+    let scoped = db.checkpoint().unwrap();
+    let sql = raw(&dir);
+    assert_eq!(
+        sql.execute(
+            "DELETE FROM cluster_meta WHERE meta_key GLOB 'invite:*'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    let unscoped = db.checkpoint().unwrap();
+    assert_eq!(sql.execute("DELETE FROM enrollment_tokens", []).unwrap(), 1);
+    let cleared = db.checkpoint().unwrap();
+    assert_eq!(initial["policy_sha256"], cleared["policy_sha256"]);
+    for (before, after) in [
+        (&initial, &scoped),
+        (&scoped, &unscoped),
+        (&unscoped, &cleared),
+    ] {
+        assert_ne!(before["policy_sha256"], after["policy_sha256"]);
+        assert_eq!(before["operational_sha256"], after["operational_sha256"]);
+        assert_eq!(before["head_hash"], after["head_hash"]);
+        assert!(
+            !after
+                .to_string()
+                .contains(&serde_json::json!(token.0).to_string())
+        );
+        assert!(!after.to_string().contains(&canonical::digest(token.0)));
+    }
+}

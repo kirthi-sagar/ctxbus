@@ -163,3 +163,63 @@ fn replay_returns_original_outcome_after_newer_writes_and_rotation() {
         Some(json!("two"))
     );
 }
+
+#[test]
+fn resolving_records_protected_siblings_and_result_for_both_paths() {
+    for operator in [false, true] {
+        let (dir, mut db, root) = fixture();
+        let owner = peer("owner", "A:a", AccessTier::RoomOwner);
+        db.register_peer(&root, &owner).unwrap();
+        let mut m = fact("choice", "one", 0);
+        m.visibility_tier = Some(AccessTier::RoomOwner);
+        db.put_fact(&root, m).unwrap();
+        let conflict = db
+            .merge_offline_edit(&auth(&owner), offline(&auth(&owner), "choice", "two"))
+            .unwrap();
+        let ids = conflict.conflict_ids();
+        assert_eq!(ids.len(), 2);
+        let keep = conflict.conflict_set[0].conflict_id;
+        let key = &conflict.fact_key;
+        let resolve = |db: &mut Store| {
+            if operator {
+                db.select_sibling(&root, &room(), key, &ids, keep)
+            } else {
+                db.resolve_conflict(&root, &room(), key, &ids, Resolution::Keep(keep))
+            }
+        };
+        let sql = raw(&dir);
+        sql.execute(
+            "UPDATE room_acl SET joined_seq=?1 WHERE peer_id='T0'",
+            [conflict.updated_by_seq],
+        )
+        .unwrap();
+        assert!(matches!(resolve(&mut db), Err(Error::Denied)));
+        sql.execute(
+            "UPDATE room_acl SET joined_seq=0,access_tier=2 WHERE peer_id='T0'",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(resolve(&mut db), Err(Error::Denied)));
+        sql.execute("UPDATE room_acl SET access_tier=0 WHERE peer_id='T0'", [])
+            .unwrap();
+        assert!(
+            !sql.prepare("SELECT 1 FROM session_taint WHERE peer_id='T0'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        let saved = resolve(&mut db).unwrap();
+        let range = sql
+            .query_row(
+                "SELECT first_seq,last_seq FROM session_taint WHERE peer_id='T0'",
+                [],
+                |r| Ok((r.get::<_, Seq>(0)?, r.get::<_, Seq>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(range, (conflict.updated_by_seq, saved.updated_by_seq));
+        assert!(matches!(
+            db.put_fact(&root, fact("public", "copy", 0)),
+            Err(Error::FlowDenied { .. })
+        ));
+    }
+}

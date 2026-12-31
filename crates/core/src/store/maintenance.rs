@@ -307,14 +307,23 @@ impl Store {
                 "event_id,idempotency_key,request_hash,committed_seq,result_json",
                 "committed_seq",
             ),
+            (
+                "enrollment_tokens",
+                "token_hash,workspace_id,role,expires_at_ms,used_at_ms,issued_by_peer,issued_at_ms,ca_fingerprint,consumed_by_peer",
+                "token_hash",
+            ),
             ("cluster_meta", "meta_key,meta_value", "meta_key"),
         ] {
-            let policy = matches!(table, "peers" | "rooms" | "room_acl");
+            let policy = matches!(table, "peers" | "rooms" | "room_acl" | "enrollment_tokens");
             if table != "cluster_meta"
                 && match scope {
                     DigestScope::Legacy => matches!(
                         table,
-                        "session_taint" | "sync_cursors" | "event_keys" | "shared_blackboard"
+                        "session_taint"
+                            | "sync_cursors"
+                            | "event_keys"
+                            | "shared_blackboard"
+                            | "enrollment_tokens"
                     ),
                     DigestScope::Policy => !policy,
                     DigestScope::Operations => policy,
@@ -331,7 +340,7 @@ impl Store {
                         "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','archive_anchor_seq','archive_anchor_hash','active_node_id','node_role')"
                     }
                     DigestScope::Policy => {
-                        "WHERE meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','active_node_id','node_role','recovery_interlock','recovery_cutoff_seq')"
+                        "WHERE meta_key GLOB 'invite:*' OR meta_key GLOB 'hold:*' OR meta_key IN ('coordinator_epoch','active_node_id','node_role','recovery_interlock','recovery_cutoff_seq')"
                     }
                     DigestScope::Operations => {
                         "WHERE meta_key GLOB 'uncertain_report:*' OR meta_key GLOB 'budget:*' OR meta_key GLOB 'execution:*' OR meta_key GLOB 'taint_vis:*' OR meta_key GLOB 'exchange:*' OR meta_key GLOB 'turn:*' OR meta_key GLOB 'turn_floor:*' OR meta_key GLOB 'exchange_floor:*' OR meta_key GLOB 'paused:*'"

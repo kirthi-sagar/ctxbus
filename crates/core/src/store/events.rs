@@ -128,10 +128,22 @@ fn inherit_reply(
     let seq = parent
         .parse::<Seq>()
         .map_err(|_| Error::Invalid("reply parent"))?;
-    if id != e.message_id.to_string()
-        || e.event_kind != EventKind::UserInput
-        || seq <= channels::joined(tx, &p.peer_id, &e.to_room)?
-    {
+    if id != e.message_id.to_string() || e.event_kind != EventKind::UserInput {
+        return Err(Error::Denied);
+    }
+    inherit_parent(tx, p, e, ev, seq)
+}
+
+// A relation and an explicit reply may name different parents. Apply both
+// restrictions before validating the final audience or charging turn budgets.
+fn inherit_parent(
+    tx: &Transaction<'_>,
+    p: &Principal,
+    e: &Envelope,
+    ev: &mut ContextEvent,
+    seq: Seq,
+) -> Result<()> {
+    if seq <= channels::joined(tx, &p.peer_id, &e.to_room)? {
         return Err(Error::Denied);
     }
     let access = policy(tx, p, &e.to_room)?;
@@ -155,7 +167,9 @@ fn inherit_reply(
     }
     ev.visibility_tier = ev.visibility_tier.min(tier);
     ev.taint_level = ev.taint_level.combine(taint.parse()?);
-    ev.hop_count = ev.hop_count.max(hops + 1);
+    ev.hop_count = ev
+        .hop_count
+        .max(hops.checked_add(1).ok_or(Error::HopLimit)?);
     ev.max_hops = ev.max_hops.min(limit);
     if ev.hop_count > ev.max_hops {
         return Err(Error::HopLimit);
@@ -317,18 +331,8 @@ fn append_event(
         prev_hash: meta(tx, "head_hash")?,
         event_hash: String::new(),
     };
-    if let Some(parent) = ev.relation.and_then(MessageRelation::target) {
-        let key: String = tx.query_row(
-            "SELECT k.event_id
-            FROM event_keys k JOIN inbox_messages i ON k.committed_seq=i.created_seq
-            WHERE i.message_id=?1",
-            [parent.to_string()],
-            |r| r.get(0),
-        )?;
-        ev.causal_parents
-            .push(EventId(Uuid::parse_str(&key).map_err(|_| Error::Schema)?));
-    }
     if let Some(e) = env {
+        inherit_relation(tx, auth, p, e, &mut ev)?;
         inherit_reply(tx, p, e, &mut ev)?;
         // Project effective policy without changing signed bytes or the retry hash.
         d.data["taint_level"] = object!(ev.taint_level);
@@ -721,7 +725,6 @@ impl Store {
                 }
                 allow_auto &= target.mode == DeliveryMode::Auto;
             }
-            authorize_relation(tx, auth, &access, e)?;
             let visibility = authorize_payload(tx, &access, e)?
                 .min(session.visibility(tx, &p.peer_id, &e.to_room)?);
             if !access.readable(&e.to_room, visibility) {
@@ -838,35 +841,37 @@ fn retry(
     }
     Ok(None)
 }
-fn authorize_relation(
+fn inherit_relation(
     tx: &Transaction<'_>,
     auth: &CommitAuthority,
-    access: &AccessPolicy,
+    p: &Principal,
     e: &Envelope,
+    ev: &mut ContextEvent,
 ) -> Result<()> {
     let Some(id) = e.relation.and_then(MessageRelation::target) else {
         return Ok(());
     };
-    let (sender, room, destination, created): (String, String, String, Seq) = tx
+    let (sender, room, created): (String, String, Seq) = tx
         .query_row(
-            "SELECT origin_peer_id,from_room,target_room_id,created_seq FROM inbox_messages
-         WHERE workspace_id=?1 AND message_id=?2",
-            params![e.workspace_id.as_str(), id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            "SELECT i.origin_peer_id,i.from_room,c.seq FROM inbox_messages i
+             JOIN context_events c ON c.workspace_id=i.workspace_id AND c.room_id=i.target_room_id
+                  AND c.seq=i.created_seq AND c.message_id=i.message_id
+             WHERE c.workspace_id=?1 AND c.room_id=?2 AND i.message_id=?3",
+            params![
+                e.workspace_id.as_str(),
+                e.to_room.canonical(),
+                id.to_string()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
-        .ok_or(Error::Missing)?;
-    if destination != e.to_room.canonical()
-        || created <= channels::joined(tx, &auth.peer_id, &e.to_room)?
-    {
-        return Err(Error::Denied);
-    }
+        .ok_or(Error::Denied)?;
+    inherit_parent(tx, p, e, ev, created)?;
     let sender = principal(tx, &PeerId::new(&sender)?)?;
     if e.relation.is_some_and(MessageRelation::control) {
+        let access = policy(tx, p, &e.to_room)?;
         access.check_control(&sender.peer_id, &room.parse()?, sender.tier, e.taint_level)?;
         operations::rate_limit(tx, &access.principal, auth.now_ms)?;
-    } else if sender.peer_id != auth.peer_id && !access.capabilities.read {
-        return Err(Error::Denied);
     }
     Ok(())
 }

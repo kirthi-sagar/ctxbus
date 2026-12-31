@@ -117,9 +117,9 @@ impl Store {
             return Err(Error::Invalid("patch metadata"));
         }
         let session = self.session;
-        const LEASE:&str="SELECT 1 FROM work_items w JOIN execution_intents i USING(workspace_id,room_id,seq)
+        const LEASE:&str="SELECT w.visibility FROM work_items w JOIN execution_intents i USING(workspace_id,room_id,seq)
                 WHERE w.workspace_id=?1 AND w.room_id=?2 AND w.seq=?3 AND w.owner=?4 AND w.generation=?5
-                AND w.token_hash=?6 AND w.epoch=?7 AND w.until_ms>?8 AND w.visibility>=?9
+                AND w.token_hash=?6 AND w.epoch=?7 AND w.until_ms>?8
                 AND (w.recipient IS NULL OR w.recipient=w.owner) AND w.state IN ('claimed','running')
                 AND i.delivery_mode='runner' AND i.effect_class='staged_patch' AND i.attempt_state IN ('claimed','running')";
         const INSERT_PATCH:&str="INSERT INTO staged_patches(seq,workspace_id,room_id,generation,repo_path,base_commit_sha,patch_path,patch_sha256,patch_bytes,state,created_at_ms)
@@ -129,21 +129,28 @@ impl Store {
             let name = room.canonical();
             let ws = room.workspace().as_str();
             let id = p.peer_id.as_str();
+            let tier: u8 = tx
+                .query_row(
+                    LEASE,
+                    params![
+                        ws,
+                        name,
+                        seq,
+                        id,
+                        generation,
+                        canonical::digest(token),
+                        a.coordinator_epoch,
+                        a.now_ms
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(Error::Denied)?;
+            let tier = AccessTier::try_from(tier)?;
             if p.mode != DeliveryMode::Auto
-                || !access.capabilities.read
                 || !access.capabilities.send
+                || !access.readable(room, tier)
                 || seq <= channels::joined(tx, &p.peer_id, room)?
-                || !tx.prepare(LEASE)?.exists(params![
-                    ws,
-                    name,
-                    seq,
-                    id,
-                    generation,
-                    canonical::digest(token),
-                    a.coordinator_epoch,
-                    a.now_ms,
-                    access.tier as u8
-                ])?
             {
                 return Err(Error::Denied);
             }
@@ -151,6 +158,7 @@ impl Store {
                 return Err(Error::Held);
             }
             session.guard(tx, a, room, None)?;
+            session.record(tx, &p.peer_id, room, seq, seq, tier)?;
             tx.execute(
                 INSERT_PATCH,
                 params![
@@ -336,7 +344,7 @@ impl Store {
         self.write(a, |tx, p| {
             operator(p)?;
             let (room, tier): (String, u8) = tx.query_row(
-                "SELECT s.room_id,w.visibility FROM staged_patches s JOIN work_items w USING(seq)
+                "SELECT s.room_id,w.visibility FROM staged_patches s JOIN work_items w USING(workspace_id,room_id,seq)
                  WHERE s.workspace_id=?1 AND s.seq=?2",
                 params![p.room.workspace().as_str(), seq],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -429,7 +437,7 @@ impl Store {
             };
             let (room,tier): (String,u8) = tx
                 .query_row(
-                    "SELECT s.room_id,w.visibility FROM staged_patches s JOIN work_items w USING(seq)
+                    "SELECT s.room_id,w.visibility FROM staged_patches s JOIN work_items w USING(workspace_id,room_id,seq)
                 WHERE s.workspace_id=?1 AND seq=?2 AND s.state='staged' AND s.patch_sha256=?3
                 AND (?4='rejected' OR (w.state='completed' AND w.generation=s.generation))",
                     params![p.room.workspace().as_str(), seq, sha, state],
@@ -437,10 +445,18 @@ impl Store {
                 )
                 .optional()?
                 .ok_or(Error::Conflict)?;
+            let target = RoomId::parse(&room)?;
+            let tier = AccessTier::try_from(tier)?;
+            if !policy(tx, p, &target)?.readable(&target, tier)
+                || seq <= channels::joined(tx, &p.peer_id, &target)?
+            {
+                return Err(Error::Denied);
+            }
             let note = reason(note);
             if !note.is_empty() {
-                session.guard_detail(tx, a, &RoomId::parse(&room)?, tier)?;
+                session.guard_detail(tx, a, &target, tier.into())?;
             }
+            session.record(tx, &p.peer_id, &target, seq, seq, tier)?;
             tx.execute(
                 "UPDATE staged_patches SET state=?2,reviewer=?3,decided_at_ms=?4 WHERE seq=?1",
                 params![seq, state, p.peer_id.as_str(), a.now_ms],

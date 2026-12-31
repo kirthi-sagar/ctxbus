@@ -504,6 +504,7 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
     let row = &rows[0];
     let sha = row["patch_sha256"].as_str().ok_or("unknown patch")?;
     if let Patch::Reconcile { outcome, .. } = cmd {
+        db.record_patch_read(&a, seq)?;
         verify_recovery(&journal, row, &outcome)?;
         let result = if row["state"] == outcome {
             row.clone()
@@ -549,12 +550,14 @@ pub fn review(h: &Home, cmd: Patch) -> Result<()> {
             path
         }
     };
+    // Check access before even an imported diff reaches Git. The store
+    // rechecks the decision in its own transaction after application.
+    db.record_patch_read(&a, seq)?;
     let diff = file(&path)?;
     if canonical::digest(&diff) != sha || row["patch_bytes"] != diff.len() {
         return Err("patch digest or size mismatch".into());
     }
     let Patch::Apply { sha256, repo, .. } = cmd else {
-        db.record_patch_read(&a, seq)?;
         return h.emit(
             output::review,
             json!({"seq":seq,"patch_sha256":sha,"patch_bytes":diff.len(),"diff_is_exact":true,"diff":String::from_utf8(diff)?}),
