@@ -16,7 +16,6 @@ export default async function Guide({ params }: Props) {
   if (!guide) notFound();
   return (
     <article className="guide">
-      <small>ctxbus / {slug}</small>
       <h1>{guide.title}</h1>
       <p>{guide.data.description}</p>
       {slug === "install" && <Installer />}

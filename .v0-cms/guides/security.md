@@ -16,8 +16,8 @@ The Linux read-only runner uses bubblewrap to limit filesystem access. This is n
 
 ## Release integrity
 
-Release manifests are signed offline with Ed25519. Verify the signature and the artifact checksum. [Release signing procedure ↗](https://github.com/kirthi-sagar/ctxbus/blob/main/docs/release-signing.md)
+Release manifests are signed offline with Ed25519. Verify the signature and the artifact checksum. [Release signing procedure](https://github.com/kirthi-sagar/ctxbus/blob/main/docs/release-signing.md)
 
 ## Recovery interlock
 
-Treat uncertain external effects as unresolved. Check the original system before retrying an action. Verify the signed Checkpoint against trusted workspace history and investigate mismatches before resuming. [Backup and restore guidance →](/docs)
+Treat uncertain external effects as unresolved. Check the original system before retrying an action. Verify the signed Checkpoint against trusted workspace history and investigate mismatches before resuming. [Backup and restore guidance](/docs)

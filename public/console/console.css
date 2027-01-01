@@ -3,8 +3,8 @@
 }
 body {
   margin: 0;
-  background: #f5f8ff;
-  color: #435675;
+  background: #fffdf6;
+  color: #555555;
   font:
     15px/1.55 system-ui,
     sans-serif;
@@ -17,7 +17,7 @@ select,
 dialog,
 .option {
   background: white;
-  border: 1px solid #d8e2f5;
+  border: 1px solid #dedede;
   color: inherit;
   border-radius: 0;
 }
@@ -34,7 +34,8 @@ header b {
 }
 span,
 summary {
-  color: #225ff5;
+  list-style: none;
+  color: inherit;
   font-weight: 550;
 }
 button,
@@ -46,8 +47,8 @@ summary {
 }
 button:hover,
 button.active {
-  color: white;
-  background: #225ff5;
+  color: #505050;
+  background: #f5c842;
 }
 button:disabled {
   opacity: 0.6;
@@ -73,10 +74,10 @@ main {
 }
 aside,
 #notice {
-  background: #fff3e5;
+  background: #fff9e6;
   padding: 16px;
   margin-bottom: 16px;
-  border: 1px solid #e9ab66;
+  border: 1px solid #f5c842;
 }
 h1 {
   letter-spacing: -0.04em;
@@ -106,7 +107,7 @@ section {
 strong {
   display: block;
   font-size: 30px;
-  color: #225ff5;
+  color: inherit;
 }
 table {
   border-collapse: collapse;
@@ -117,7 +118,7 @@ table {
 td,
 th {
   padding: 12px;
-  border-bottom: 1px solid #d8e2f5;
+  border-bottom: 1px solid #dedede;
 }
 .scroll {
   overflow: auto;
@@ -125,11 +126,11 @@ th {
 pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  background: #f5f8ff;
+  background: #fffdf6;
   padding: 10px;
 }
 details {
-  border-top: 1px solid #d8e2f5;
+  border-top: 1px solid #dedede;
   margin-top: 34px;
   padding-top: 12px;
 }
@@ -145,10 +146,10 @@ fieldset {
   border: 0;
 }
 dialog::backdrop {
-  background: #d8e2f599;
+  background: #dedede99;
 }
 input {
-  accent-color: #225ff5;
+  accent-color: #f5c842;
 }
 @media (max-width: 950px) {
   .layout {

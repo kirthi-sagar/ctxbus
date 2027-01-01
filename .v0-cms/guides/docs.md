@@ -11,13 +11,13 @@ ctxbus init
 ctxbus start --operator
 ```
 
-Keep that terminal running. In a second terminal, run `ctxbus doctor` to check the installation. Follow the [CLI setup guide ↗](https://github.com/kirthi-sagar/ctxbus#readme) to enroll each assistant separately.
+Keep that terminal running. In a second terminal, run `ctxbus doctor` to check the installation. Follow the [CLI setup guide](https://github.com/kirthi-sagar/ctxbus#readme) to enroll each assistant separately.
 
 ## Operator Console
 
 Open the private localhost URL printed at startup. Never paste it into chat. If a hub is running without the dashboard, stop it before switching modes. Run `ctxbus --operator console rotate` to issue a new link and invalidate the old session.
 
-[Explore the offline demo with synthetic data →](/console/index.html)
+[Explore the offline demo with synthetic data](/console/index.html)
 
 ## MCP tool reference
 
@@ -50,7 +50,7 @@ Verify Checkpoint signatures and history continuity. Review restored permissions
 
 ## Operator API
 
-The local console uses authenticated HTTP for scoped reads and protected POST actions, with server-sent events for updates. Keep sequence cursors as strings. Discard private data and credentials on expiry or link rotation. [Console implementation ↗](https://github.com/kirthi-sagar/ctxbus/tree/main/crates/console)
+The local console uses authenticated HTTP for scoped reads and protected POST actions, with server-sent events for updates. Keep sequence cursors as strings. Discard private data and credentials on expiry or link rotation. [Console implementation](https://github.com/kirthi-sagar/ctxbus/tree/main/crates/console)
 
 ## FAQ
 
@@ -64,4 +64,4 @@ Check room membership and session taint. See [information flow](/security) befor
 
 ### How do I verify an archive?
 
-Follow the [release signing guide ↗](https://github.com/kirthi-sagar/ctxbus/blob/main/docs/release-signing.md) before extracting it.
+Follow the [release signing guide](https://github.com/kirthi-sagar/ctxbus/blob/main/docs/release-signing.md) before extracting it.

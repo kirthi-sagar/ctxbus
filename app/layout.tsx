@@ -1,6 +1,6 @@
 import "@fontsource-variable/inter";
 import "./globals.css";
-import { ArrowUpRight } from "lucide-react";
+import { FaGithub } from "react-icons/fa";
 import { Navigation } from "./controls";
 export const metadata = {
   title: {
@@ -28,7 +28,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             <Logo />
             <Navigation />
             <a className="btn git" href={repo}>
-              GitHub <ArrowUpRight size={16} />
+              <FaGithub aria-hidden size={19} /> GitHub
             </a>
           </div>
         </header>
@@ -37,10 +37,14 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           <div className="wrap bar">
             <Logo />
             <span>
-              Free and open source forever ·{" "}
+              Free and open source forever.{" "}
               <a href={repo + "/blob/main/LICENSE"}>Apache-2.0</a>
             </span>
-            <a href={repo}>Source on GitHub ↗</a>
+            <div className="flex gap-6">
+              <a href="/privacy">Privacy</a>
+              <a href="/terms">Terms</a>
+              <a href={repo}>GitHub</a>
+            </div>
           </div>
         </footer>
       </body>

@@ -1,15 +1,6 @@
 "use client";
 import { useState } from "react";
 import { usePathname } from "next/navigation";
-import {
-  ArrowRight,
-  Copy,
-  Menu,
-  X,
-  ShieldCheck,
-  SquareTerminal,
-  Check,
-} from "lucide-react";
 export function Navigation() {
   const [open, set] = useState(false);
   const path = usePathname();
@@ -21,7 +12,7 @@ export function Navigation() {
         aria-label="Navigation"
         onClick={() => set(!open)}
       >
-        {open ? <X /> : <Menu />}
+        {open ? "Close" : "Menu"}
       </button>
       <nav className={open ? "shown" : ""}>
         {["Home", "Install", "Docs", "Security", "Releases"].map((label, i) => {
@@ -65,10 +56,7 @@ export function Installer() {
     <section id="install">
       <div className="panel">
         <div className="row">
-          <h2>
-            <SquareTerminal />
-            Install ctxbus
-          </h2>
+          <h2>Install ctxbus</h2>
           <div className="flex">
             <button
               aria-pressed={!win}
@@ -91,22 +79,18 @@ export function Installer() {
           </div>
         </div>
         <div className="shell">
-          <b aria-hidden>{win ? "PS>" : "$"}</b>
           <code id="command" aria-label={win ? "PowerShell" : "Shell"}>
             {cmd}
           </code>
           <button className="btn" aria-live="polite" onClick={copy}>
-            {status === "Copied" ? <Check /> : <Copy />}
             {status}
           </button>
         </div>
       </div>
       <div className="note">
-        <span>
-          <ShieldCheck size={17} /> Signed with Ed25519 · Requires OpenSSL 3+
-        </span>
+        <span>Signed with Ed25519. Requires OpenSSL 3+</span>
         <a href={usePathname() === "/install" ? "#verification" : "/install"}>
-          Installation guide <ArrowRight size={16} />
+          Installation guide
         </a>
       </div>
     </section>

@@ -1,11 +1,9 @@
 @import "tailwindcss";
 @theme {
   --color-background: #fff;
-  --color-ink: #606d89;
-  --color-body: var(--color-ink);
-  --color-brand: #3663ed;
-  --color-rose: #ce417c;
-  --color-apricot: #ffb453;
+  --color-ink: #555555;
+  --color-body: #656565;
+  --color-brand: #f5c842;
   --color-wash: color-mix(in srgb, var(--color-brand) 5%, white);
   --font-sans: "Inter Variable", sans-serif;
 }
@@ -51,18 +49,38 @@ small {
   font-weight: 730;
   color: var(--color-ink);
 }
-.logo,
-article > svg,
-.row h2 svg,
-small,
-a:hover,
-[aria-current],
-em,
 .note a,
-.shell b,
-.guide a,
-.tiles a {
-  color: var(--color-brand);
+.prose a,
+.tiles a,
+footer a:not(.logo),
+a:hover:not(.btn, nav a) {
+  text-decoration: underline 2px var(--color-brand);
+  text-underline-offset: 4px;
+}
+.prose a:hover,
+.tiles a:hover,
+footer a:hover,
+.note a:hover {
+  background: var(--color-wash);
+}
+nav a:hover,
+nav a[aria-current],
+.row [aria-pressed="true"] {
+  border-color: var(--color-brand);
+  color: var(--color-ink);
+  font-weight: 650;
+}
+.guide h1,
+.hero em {
+  text-decoration: underline 0.12em var(--color-brand);
+  text-underline-offset: 0.09em;
+  text-decoration-skip-ink: none;
+}
+.guide h1 {
+  margin: 0 0 32px;
+}
+.tiles h3:first-child {
+  margin-top: 0;
 }
 nav {
   gap: 36px;
@@ -75,9 +93,7 @@ nav a {
   border-bottom: 2px solid transparent;
   padding-top: 2px;
 }
-nav [aria-current] {
-  border-color: currentColor;
-}
+
 .btn {
   background: var(--color-background);
   color: var(--color-ink);
@@ -93,13 +109,11 @@ nav [aria-current] {
   font-size: 14px;
   padding-inline: 15px;
 }
-.btn:not(.git) svg {
-  width: 19px;
-}
 .btn:hover,
 button:hover {
   background: var(--color-wash);
-  color: var(--color-brand);
+  border-color: var(--color-brand);
+  color: var(--color-ink);
 }
 button {
   cursor: pointer;
@@ -107,11 +121,12 @@ button {
 .primary,
 .primary:hover {
   background: var(--color-brand);
-  color: var(--color-background);
-  gap: 18px;
+  color: #505050;
+  border-color: var(--color-brand);
+  font-weight: 650;
 }
 .primary:hover {
-  opacity: 0.87;
+  background: color-mix(in srgb, var(--color-brand) 80%, white);
 }
 .menu {
   display: none;
@@ -126,47 +141,8 @@ button {
 .hero .flex {
   justify-content: center;
 }
-.hero small:before {
-  display: none;
-}
-.hero small span {
-  padding: 6px 12px;
-  color: var(--color-ink);
-  background: color-mix(in srgb, var(--color-apricot) 20%, white);
-}
-.hero small span + span {
-  background: color-mix(in srgb, var(--color-rose) 8%, white);
-}
-.hero em span,
-.row h2 svg,
-.shell b,
-.note span svg {
-  color: var(--color-rose);
-}
-.hero .btn:not(.primary) {
-  background: color-mix(in srgb, var(--color-apricot) 16%, white);
-  border-color: var(--color-apricot);
-}
-.hero .btn:not(.primary):hover {
-  background: color-mix(in srgb, var(--color-apricot) 28%, white);
-  color: var(--color-ink);
-}
-.tiles article:nth-child(3n + 2) {
-  --color-brand: var(--color-rose);
-}
-.tiles article:nth-child(3n) svg,
-.tiles article:nth-child(3n) small:before {
-  color: var(--color-apricot);
-}
-.tiles article:nth-child(3n) small {
-  color: var(--color-ink);
-}
-.guide small,
-.block > small {
-  color: var(--color-rose);
-}
-.prose h2 {
-  border-top-color: var(--color-apricot);
+.hero h1 {
+  margin-bottom: 0.65em;
 }
 small {
   font:
@@ -175,12 +151,7 @@ small {
   text-transform: uppercase;
   letter-spacing: 1.45px;
 }
-small:before {
-  content: "";
-  width: 28px;
-  height: 2px;
-  background: currentColor;
-}
+
 h1,
 h2,
 h3 {
@@ -232,13 +203,7 @@ em {
   font-weight: 550;
   gap: 7px;
 }
-.row svg {
-  font-size: 17px;
-}
-.row [aria-pressed="true"] {
-  border-color: currentColor;
-  color: var(--color-brand);
-}
+
 .shell {
   display: flex;
   align-items: start;

@@ -86,21 +86,21 @@ function roomView() {
       hub.messages[state.room]
         .map(([peer, text, badge, parent], i) =>
           card(
-            `#${i + 1} · ${peer} ${parent || ""}`,
+            `#${i + 1}, ${peer} ${parent || ""}`,
             `<span>${esc(badge)}</span><p>${esc(text)}</p>`,
           ),
         )
         .join("")
     );
   if (state.room === "infra")
-    return html + card("queue · v1", '<pre>{"paused": true}</pre>');
+    return html + card("queue, v1", '<pre>{"paused": true}</pre>');
   return (
     html +
     card(
       "worker.retry",
       hub.chosen
-        ? `Resolved · ${esc(hub.chosen.peer)}<pre>${esc(hub.chosen.raw)}</pre>`
-        : `<aside>Unresolved conflict ${button("Compare versions", "Reviews")}</aside>${hub.siblings.map((s, i) => `v${i + 1} · ${esc(s.peer)}<pre>${esc(s.raw)}</pre>`).join("")}`,
+        ? `Resolved, ${esc(hub.chosen.peer)}<pre>${esc(hub.chosen.raw)}</pre>`
+        : `<aside>Unresolved conflict ${button("Compare versions", "Reviews")}</aside>${hub.siblings.map((s, i) => `v${i + 1}, ${esc(s.peer)}<pre>${esc(s.raw)}</pre>`).join("")}`,
     )
   );
 }
@@ -110,10 +110,10 @@ function reviews() {
     card(
       "general / worker.retry",
       hub.chosen
-        ? `Resolved · ${esc(hub.chosen.peer)}`
-        : `${state.stale ? `<aside role="alert">Conflict changed. Refresh before retrying. ${button("Refresh conflict")}</aside>` : ""}<fieldset ${state.stale ? "disabled" : ""}><legend>Choose one sibling to keep</legend><div class="grid">${versions.map((s, i) => `<label class="option"><input type="radio" name="choice" value="${esc(s.id)}" ${state.choice === s.id ? "checked" : ""}> ${esc(s.peer)} · v${i + 1}<pre>${esc(s.raw)}</pre></label>`).join("")}</div><button class="active" data-action="Resolve" ${!state.choice ? "disabled" : ""}>Resolve conflict</button></fieldset>`,
+        ? `Resolved, ${esc(hub.chosen.peer)}`
+        : `${state.stale ? `<aside role="alert">Conflict changed. Refresh before retrying. ${button("Refresh conflict")}</aside>` : ""}<fieldset ${state.stale ? "disabled" : ""}><legend>Choose one sibling to keep</legend><div class="grid">${versions.map((s, i) => `<label class="option"><input type="radio" name="choice" value="${esc(s.id)}" ${state.choice === s.id ? "checked" : ""}> ${esc(s.peer)}, v${i + 1}<pre>${esc(s.raw)}</pre></label>`).join("")}</div><button class="active" data-action="Resolve" ${!state.choice ? "disabled" : ""}>Resolve conflict</button></fieldset>`,
     ) +
-    `<div class="grid">${card("External approval", "Pending · T2 · Publish artifact · general")}${card("Staged patch", "Awaiting review · T1 · 3 files · general")}</div>`
+    `<div class="grid">${card("External approval", "Pending, T2, Publish artifact, general")}${card("Staged patch", "Awaiting review, T1, 3 files, general")}</div>`
   );
 }
 function paginated() {
@@ -125,7 +125,7 @@ function paginated() {
       ? `<div id="counts">${hazards()}</div><div id="notice" role="status" ${state.pending ? "" : "hidden"}>Lease updates available. Your page is preserved. ${button("Refresh work")}</div>`
       : `<label>Event type <select id="filter">${["All", "Lease", "Peer", "Review", "Control"].map((f) => `<option ${filter === f ? "selected" : ""}>${f}</option>`).join("")}</select></label>`) +
     card(
-      work ? "Work and execution intents" : "Activity · newest first",
+      work ? "Work and execution intents" : "Activity, newest first",
       page.items.length
         ? table(
             work
@@ -145,7 +145,7 @@ function render() {
     : {
         Overview: () =>
           `<div id="counts">${hazards()}</div>` +
-          card("Peer connectivity · 2 online / 1 offline", peers()),
+          card("Peer connectivity, 2 online / 1 offline", peers()),
         Assistants: peers,
         Conversations: roomView,
         Knowledge: roomView,
@@ -153,7 +153,7 @@ function render() {
         Work: paginated,
         Operations: paginated,
       }[s.view]();
-  app.innerHTML = `<header><b>ctxbus / Operator Console</b><span>T0 · Synthetic demo · ${s.online ? "Connected" : "Reconnecting…"}</span>${button(s.hold ? "Release HOLD" : "Global HOLD", "hold", s.hold)}</header><div class="layout"><nav>${views.map((v) => button(v, v, v === s.view)).join("")}</nav><main>${s.recovery ? '<aside role="alert"><b>Recovery interlock active</b> · Verify Checkpoint history and uncertain effects before resuming execution.</aside>' : ""}${s.hold ? "<aside>Global HOLD active · Dispatch paused</aside>" : ""}<h1>${s.view}</h1>${content}<details ${s.controls ? "open" : ""}><summary>Demo controls</summary>${["Empty state", "Toggle interlock", "Stale conflict", "Lease update", "Reconnect", "Rotate link", "Expire session", "Restart demo"].map((a) => button(a)).join("")}</details></main></div><dialog><h2>${s.hold ? "Release global HOLD?" : "Pause dispatch globally?"}</h2><p>Applies to every room. Recovery checks remain in effect.</p>${button("Cancel")}${button("Confirm", "confirm", true)}</dialog>`;
+  app.innerHTML = `<header><b>ctxbus / Operator Console</b><span>T0, Synthetic demo, ${s.online ? "Connected" : "Reconnecting…"}</span>${button(s.hold ? "Release HOLD" : "Global HOLD", "hold", s.hold)}</header><div class="layout"><nav>${views.map((v) => button(v, v, v === s.view)).join("")}</nav><main>${s.recovery ? '<aside role="alert"><b>Recovery interlock active</b>, Verify Checkpoint history and uncertain effects before resuming execution.</aside>' : ""}${s.hold ? "<aside>Global HOLD active, Dispatch paused</aside>" : ""}<h1>${s.view}</h1>${content}<details ${s.controls ? "open" : ""}><summary>Demo controls</summary>${["Empty state", "Toggle interlock", "Stale conflict", "Lease update", "Reconnect", "Rotate link", "Expire session", "Restart demo"].map((a) => button(a)).join("")}</details></main></div><dialog><h2>${s.hold ? "Release global HOLD?" : "Pause dispatch globally?"}</h2><p>Applies to every room. Recovery checks remain in effect.</p>${button("Cancel")}${button("Confirm", "confirm", true)}</dialog>`;
 }
 function renew() {
   if (!state?.online || state.empty) return;

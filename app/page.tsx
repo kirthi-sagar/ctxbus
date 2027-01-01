@@ -1,40 +1,23 @@
-import {
-  ArrowRight,
-  BookOpen,
-  MessagesSquare,
-  ShieldCheck,
-  GitFork,
-  Box,
-  FileCheck2,
-  History,
-} from "lucide-react";
 import { Installer } from "./controls";
 import { cms } from "../cms";
-const icons = [MessagesSquare, ShieldCheck, GitFork, Box, FileCheck2, History];
 export default async function Home() {
   const { data } = (await cms.getEntry("home", "overview"))!;
   return (
     <>
       <div className="hero">
         <div>
-          <small>
-            <span>Local-first</span>
-            <span>Open source</span>
-          </small>
+          <small>Free and open source</small>
           <h1>
             Shared context for
             <br />
-            <em>
-              coding assistants<span>.</span>
-            </em>
+            <em>coding assistants.</em>
           </h1>
           <p>{data.summary}</p>
           <div className="flex gap-3">
             <a className="btn primary" href="#install">
-              Get started <ArrowRight />
+              Get started
             </a>
             <a className="btn" href="/docs">
-              <BookOpen />
               Read docs
             </a>
           </div>
@@ -45,11 +28,9 @@ export default async function Home() {
         <small>Capabilities</small>
         <h2>What ctxbus does</h2>
         <div className="tiles">
-          {data.features.map(({ title, text }, i) => {
-            const Icon = icons[i] || Box;
+          {data.features.map(({ title, text }) => {
             return (
               <article key={title}>
-                <Icon />
                 <h3>{title}</h3>
                 <p>{text}</p>
               </article>
@@ -69,7 +50,7 @@ export default async function Home() {
                 {
                   [
                     <a key="1" href="#install">
-                      Copy your install command ↑
+                      Copy your install command
                     </a>,
                     <code key="2">
                       ctxbus init
@@ -93,7 +74,7 @@ export default async function Home() {
           work and conflicts. Keep the link private.
         </p>
         <a className="btn primary" href="/console/index.html">
-          Explore console demo <ArrowRight />
+          Explore console demo
         </a>
       </section>
     </>

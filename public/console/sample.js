@@ -10,11 +10,11 @@ function sampleHub() {
       [
         "T2",
         "The worker currently retries twice.",
-        "Room only · Tainted",
+        "Room only, Tainted",
         "Reply to #1",
       ],
     ],
-    infra: [["T3", "The staging queue is paused.", "Restricted · Tainted"]],
+    infra: [["T3", "The staging queue is paused.", "Restricted, Tainted"]],
   };
   let siblings = ["T1", "T2", "T3"].map((peer, i) => ({
     id: `retry-${i}`,
