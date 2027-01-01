@@ -39,8 +39,13 @@ $oldLocal, $oldTemp, $oldTmp, $oldTag = $env:LOCALAPPDATA, $env:TEMP, $env:TMP, 
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
     # Use real Application matches and prove both candidates ran in PATH order.
-    $broken = (New-Item -ItemType Directory -Path "$fixture/broken").FullName
-    $legacy = (New-Item -ItemType Directory -Path "$fixture/legacy").FullName
+    $broken = Join-Path $fixture 'broken'
+    $legacy = Join-Path $fixture 'legacy'
+    $candidateSource = Join-Path $fixture 'candidate.cs'
+    $legacyExe = Join-Path $legacy 'openssl.exe'
+    $brokenExe = Join-Path $broken 'openssl.exe'
+    $probes = Join-Path $fixture 'probes'
+    New-Item -ItemType Directory -Path $broken, $legacy | Out-Null
     @'
 using System;
 using System.IO;
@@ -53,12 +58,17 @@ class Candidate {
         return 0;
     }
 }
-'@ | Set-Content "$fixture/candidate.cs" -Encoding ascii
-    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$legacy\openssl.exe" "$fixture/candidate.cs"
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot build OpenSSL fixtures' }
-    Copy-Item "$legacy/openssl.exe" "$broken/openssl.exe"
+'@ | Set-Content -LiteralPath $candidateSource -Encoding ascii
+    Push-Location -LiteralPath $fixture
+    try {
+        & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo '/out:legacy\openssl.exe' 'candidate.cs'
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot build OpenSSL fixtures' }
+    } finally {
+        Pop-Location
+    }
+    Copy-Item -LiteralPath $legacyExe -Destination $brokenExe
     $env:PATH = "$broken;$legacy;" + (Split-Path $tool) + ';' + $original
-    if ((& $policy) -ne $tool -or (Get-Content -Raw "$fixture/probes") -cne 'broken;legacy;') {
+    if ((& $policy) -ne $tool -or (Get-Content -Raw -LiteralPath $probes) -cne 'broken;legacy;') {
         throw 'Did not skip broken and legacy candidates before selecting OpenSSL 3+'
     }
     $env:LOCALAPPDATA = Join-Path $fixture 'local'
