@@ -1,0 +1,413 @@
+@import "tailwindcss";
+@theme {
+  --color-background: #fff;
+  --color-ink: #555555;
+  --color-body: #656565;
+  --color-brand: #f5c842;
+  --color-wash: color-mix(in srgb, var(--color-brand) 5%, white);
+  --font-sans: "Inter Variable", sans-serif;
+}
+:root {
+  color-scheme: only light;
+  --line: 1px solid color-mix(in srgb, var(--color-ink) 22%, transparent);
+  color: var(--color-body);
+}
+.wrap {
+  width: min(88%, 1160px);
+  margin: auto;
+}
+header {
+  border-bottom: var(--line);
+}
+.bar,
+.row,
+.note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.bar {
+  height: 80px;
+  font-size: 15px;
+  font-weight: 530;
+}
+.logo,
+.btn,
+button,
+nav,
+.note span,
+.note a,
+.row h2,
+small {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.logo {
+  font-size: 28px;
+  letter-spacing: -1.5px;
+  font-weight: 730;
+  color: var(--color-ink);
+}
+.note a,
+.prose a,
+.tiles a,
+footer a:not(.logo),
+a:hover:not(.btn, nav a) {
+  text-decoration: underline 2px var(--color-brand);
+  text-underline-offset: 4px;
+}
+.prose a:hover,
+.tiles a:hover,
+footer a:hover,
+.note a:hover {
+  background: var(--color-wash);
+}
+nav a:hover,
+nav a[aria-current],
+.row [aria-pressed="true"] {
+  border-color: var(--color-brand);
+  color: var(--color-ink);
+  font-weight: 650;
+}
+.guide h1,
+.hero em {
+  text-decoration: underline 0.12em var(--color-brand);
+  text-underline-offset: 0.09em;
+  text-decoration-skip-ink: none;
+}
+.guide h1 {
+  margin: 0 0 32px;
+}
+.tiles h3:first-child {
+  margin-top: 0;
+}
+nav {
+  gap: 36px;
+  height: 100%;
+}
+nav a {
+  display: grid;
+  align-items: center;
+  height: 100%;
+  border-bottom: 2px solid transparent;
+  padding-top: 2px;
+}
+
+.btn {
+  background: var(--color-background);
+  color: var(--color-ink);
+  font-size: 16px;
+  font-weight: 560;
+  border: var(--line);
+  height: 50px;
+  padding-inline: 22px;
+  justify-content: center;
+}
+.git {
+  height: 40px;
+  font-size: 14px;
+  padding-inline: 15px;
+}
+.btn:hover,
+button:hover {
+  background: var(--color-wash);
+  border-color: var(--color-brand);
+  color: var(--color-ink);
+}
+button {
+  cursor: pointer;
+}
+.primary,
+.primary:hover {
+  background: var(--color-brand);
+  color: #505050;
+  border-color: var(--color-brand);
+  font-weight: 650;
+}
+.primary:hover {
+  background: color-mix(in srgb, var(--color-brand) 80%, white);
+}
+.menu {
+  display: none;
+}
+.hero {
+  text-align: center;
+  padding-block: clamp(48px, 5.5vw, 84px);
+}
+.hero h1 {
+  font-size: clamp(52px, 6.6vw, 88px);
+}
+.hero .flex {
+  justify-content: center;
+}
+.hero h1 {
+  margin-bottom: 0.65em;
+}
+small {
+  font:
+    600 13px ui-monospace,
+    monospace;
+  text-transform: uppercase;
+  letter-spacing: 1.45px;
+}
+
+h1,
+h2,
+h3 {
+  color: var(--color-ink);
+  font-weight: 640;
+  letter-spacing: -0.045em;
+  line-height: 1.1;
+}
+h1 {
+  font-size: clamp(40px, 5.25vw, 70px);
+  letter-spacing: -0.059em;
+  margin: 22px 0;
+  line-height: 1.06;
+}
+em {
+  font-style: normal;
+}
+.hero p,
+.guide > p {
+  font-size: clamp(17px, 1.45vw, 20px);
+  max-width: 34em;
+  text-wrap: balance;
+  line-height: 1.57;
+  letter-spacing: -0.014em;
+  margin-bottom: 32px;
+}
+.hero p {
+  margin-inline: auto;
+}
+#install {
+  max-width: 960px;
+  margin-inline: auto;
+}
+.panel {
+  border: var(--line);
+}
+.row {
+  padding-inline: 26px;
+}
+.row h2 {
+  font-size: 19px;
+  letter-spacing: -0.03em;
+}
+.row button {
+  height: 62px;
+  border-bottom: 2px solid transparent;
+  padding-inline: 18px;
+  font-size: 14px;
+  font-weight: 550;
+  gap: 7px;
+}
+
+.shell {
+  display: flex;
+  align-items: start;
+  gap: 14px;
+  background: var(--color-wash);
+  border-top: var(--line);
+  padding: 25px;
+  color: var(--color-ink);
+  line-height: 1.8;
+  font-size: 15px;
+}
+.shell code {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.shell .btn {
+  height: 38px;
+  font-size: 14px;
+  padding-inline: 14px;
+  align-self: center;
+}
+.note {
+  margin-top: 16px;
+  font-size: 14px;
+}
+.note a {
+  font-weight: 550;
+}
+.block {
+  margin-top: 88px;
+}
+h2 {
+  font-size: clamp(30px, 3vw, 40px);
+}
+.block small + h2 {
+  margin-top: 14px;
+}
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border-top: var(--line);
+  border-left: var(--line);
+  margin-top: 32px;
+}
+.tiles article {
+  padding: 32px;
+  border-right: var(--line);
+  border-bottom: var(--line);
+}
+h3 {
+  font-size: 21px;
+  margin: 22px 0 12px;
+  letter-spacing: -0.03em;
+}
+.block > p {
+  margin: 20px 0;
+  max-width: 610px;
+}
+footer {
+  border-top: var(--line);
+  margin-top: 100px;
+}
+.guide {
+  padding-top: 64px;
+}
+.guide > p {
+  max-width: 700px;
+}
+.prose {
+  max-width: 790px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.prose h2 {
+  margin: 48px 0 18px;
+  font-size: 30px;
+  border-top: var(--line);
+  padding-top: 30px;
+}
+.prose p,
+.prose li {
+  margin: 14px 0;
+}
+.prose code {
+  background: var(--color-wash);
+  padding: 3px;
+  color: var(--color-ink);
+}
+.prose pre {
+  white-space: pre-wrap;
+  background: var(--color-wash);
+  padding: 18px;
+  border: var(--line);
+}
+.prose a:hover {
+  text-decoration: underline;
+}
+@media (max-width: 900px) {
+  .wrap {
+    width: 91%;
+  }
+  nav {
+    gap: 18px;
+  }
+  .tiles {
+    grid-template-columns: 1fr 1fr;
+  }
+  .row {
+    padding-inline: 15px;
+  }
+}
+@media (max-width: 740px) {
+  .bar {
+    height: 66px;
+  }
+  .logo {
+    font-size: 23px;
+  }
+  .menu {
+    display: flex;
+    order: 3;
+  }
+  .git {
+    margin-left: auto;
+    margin-right: 20px;
+    height: 35px;
+    padding-inline: 10px;
+  }
+  nav {
+    display: none;
+  }
+  nav.shown {
+    display: flex;
+    position: absolute;
+    top: 66px;
+    left: 0;
+    width: 100%;
+    background: var(--color-background);
+    height: auto;
+    padding: 18px;
+    flex-wrap: wrap;
+    z-index: 2;
+    border-bottom: var(--line);
+  }
+  .hero {
+    display: block;
+    padding-block: 44px;
+  }
+  .hero p {
+    max-width: none;
+    font-size: 17px;
+    margin-bottom: 22px;
+  }
+  .hero small {
+    letter-spacing: 1px;
+  }
+  .hero h1 {
+    font-size: clamp(32px, 9.8vw, 52px);
+    margin: 17px 0;
+  }
+  .btn {
+    font-size: 14px;
+    padding-inline: 13px;
+    gap: 8px;
+    height: 45px;
+  }
+  .tiles {
+    grid-template-columns: 1fr;
+  }
+  .row,
+  .note,
+  footer .bar {
+    flex-direction: column;
+    align-items: start;
+  }
+  .row {
+    padding: 18px 12px 0;
+  }
+  .row button {
+    padding-inline: 6px;
+    height: 52px;
+  }
+  .shell {
+    flex-wrap: wrap;
+    padding: 14px;
+    font-size: 14px;
+    gap: 8px;
+  }
+  .shell code {
+    min-width: 80%;
+  }
+  .shell .btn {
+    margin-left: auto;
+  }
+  .note,
+  footer .bar {
+    gap: 12px;
+    font-size: 13px;
+  }
+  .block {
+    margin-top: 58px;
+  }
+  footer .bar {
+    height: auto;
+    padding-block: 24px;
+  }
+}

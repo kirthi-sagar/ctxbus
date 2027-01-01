@@ -1,0 +1,190 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: #fffdf6;
+  color: #555555;
+  font:
+    15px/1.55 system-ui,
+    sans-serif;
+}
+header,
+nav,
+section,
+button,
+select,
+dialog,
+.option {
+  background: white;
+  border: 1px solid #dedede;
+  color: inherit;
+  border-radius: 0;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 3vw;
+  flex-wrap: wrap;
+}
+header b {
+  font-size: 20px;
+  margin-right: auto;
+}
+span,
+summary {
+  list-style: none;
+  color: inherit;
+  font-weight: 550;
+}
+button,
+select,
+summary {
+  font: inherit;
+  cursor: pointer;
+  padding: 9px 14px;
+}
+button:hover,
+button.active {
+  color: #505050;
+  background: #f5c842;
+}
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.layout {
+  display: grid;
+  grid-template-columns: 205px 1fr;
+  min-height: 90vh;
+}
+nav {
+  padding: 20px 12px;
+}
+nav button {
+  width: 100%;
+  border: none;
+  text-align: left;
+}
+main {
+  padding: 3vw;
+  min-width: 0;
+  max-width: 1440px;
+}
+aside,
+#notice {
+  background: #fff9e6;
+  padding: 16px;
+  margin-bottom: 16px;
+  border: 1px solid #f5c842;
+}
+h1 {
+  letter-spacing: -0.04em;
+  font-size: 36px;
+}
+h2 {
+  font-size: 18px;
+  margin: 0 0 15px;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 16px 0;
+}
+section,
+.option,
+dialog {
+  padding: 20px;
+}
+section {
+  margin: 16px 0;
+}
+.grid section {
+  margin: 0;
+}
+strong {
+  display: block;
+  font-size: 30px;
+  color: inherit;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  text-align: left;
+  white-space: nowrap;
+}
+td,
+th {
+  padding: 12px;
+  border-bottom: 1px solid #dedede;
+}
+.scroll {
+  overflow: auto;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #fffdf6;
+  padding: 10px;
+}
+details {
+  border-top: 1px solid #dedede;
+  margin-top: 34px;
+  padding-top: 12px;
+}
+details button {
+  margin: 4px;
+}
+summary {
+  padding-left: 0;
+}
+fieldset {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+dialog::backdrop {
+  background: #dedede99;
+}
+input {
+  accent-color: #f5c842;
+}
+@media (max-width: 950px) {
+  .layout {
+    display: block;
+  }
+  nav {
+    display: flex;
+    overflow: auto;
+    padding: 6px;
+  }
+  nav button {
+    width: auto;
+  }
+  .grid {
+    grid-template-columns: 1fr 1fr;
+  }
+  fieldset .grid {
+    grid-template-columns: 1fr;
+  }
+  section {
+    padding: 12px;
+  }
+}
+@media (max-width: 520px) {
+  header {
+    gap: 8px;
+  }
+  header span {
+    width: 100%;
+  }
+  .grid section {
+    font-size: 14px;
+    overflow-wrap: anywhere;
+  }
+  h1 {
+    font-size: 28px;
+  }
+}
