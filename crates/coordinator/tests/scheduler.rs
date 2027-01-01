@@ -614,3 +614,55 @@ async fn inherited_external_provenance_suppresses_callback() {
     .await
     .unwrap();
 }
+
+async fn control_callback(parent_taint: TaintLevel, cancel: bool) -> bool {
+    let (_d, id, s, _, peers) = setup();
+    let mut parent = message();
+    parent.taint_level = parent_taint;
+    id.sign_envelope(&mut parent).unwrap();
+    let target_msg_id = parent.message_id;
+    s.submit(parent, 0, &peers, fast)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    // The control itself is authorized. Its target supplies inherited taint.
+    let relation = if cancel {
+        MessageRelation::Cancel { target_msg_id }
+    } else {
+        MessageRelation::Amend { target_msg_id }
+    };
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    s.submit(
+        signed(&id, Some(relation)),
+        0,
+        &peers,
+        move |step| async move {
+            step.checkpoint()?;
+            tx.send(()).unwrap();
+            Ok(Value::Null)
+        },
+    )
+    .await
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+    rx.try_recv().is_ok()
+}
+
+#[tokio::test]
+async fn inherited_untrusted_amend_suppresses_callback() {
+    assert!(!control_callback(TaintLevel::UntrustedExternal, false).await);
+}
+
+#[tokio::test]
+async fn trusted_amend_runs_callback() {
+    assert!(control_callback(TaintLevel::Trusted, false).await);
+}
+
+#[tokio::test]
+async fn cancel_preserves_containment_for_untrusted_parent() {
+    assert!(control_callback(TaintLevel::UntrustedExternal, true).await);
+}

@@ -15,6 +15,8 @@ These are local Git tags and their peeled commit IDs. Scope summarizes the sourc
 | v0.9.7 | `04f2bf13730f4f3abb8d57751078831f5879e9ae` | Isolated Git patch verification, Windows worktree drive paths and frozen experimental HA scope |
 | v0.9.8 | `8e20c0a48ec9f6a178701abee97e4ee75c862ade` | Restore interlock, single-use approvals, persistent effect uncertainty and patch reconciliation for additions, deletions and renames |
 | v0.9.9 | `b1c119814cf33cb27c7c46c2d8d6a9e828a28fc7` | Causal and review access checks, invite checkpoint coverage, work revisions, workspace hazard counts, stale console clearing and exact fact rendering |
+| v0.10.0 | `ab5c9fac99adae370417b82c49b969b59c230756` | Git path normalization, standalone disk preflight, oversized delivery alerts, Direct strict echo and signed installer qualification |
+| v0.11.0 | `ca7a0fddd4484376154267649c5d157f21e31aa1` | Restored context and approval fencing, receiver watermarks, checkpoint coverage versions, patch reconciliation, bounded snapshots and prerelease support |
 
 ## Local test accounting
 

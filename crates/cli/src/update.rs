@@ -144,7 +144,7 @@ fn schema_guard(path: &Path, to: Option<&str>) -> Result<Option<&'static str>> {
     if path.try_exists()? {
         let local = Store::file_version(path)?;
         let supported = match to.and_then(version) {
-            Some((0, 8..=10, _, _)) => 7,
+            Some((0, 8..=11, _, _)) => 7,
             Some((0, 7, _, _)) => 6,
             _ if rollback => 0,
             _ => Store::SCHEMA_VERSION,
@@ -699,9 +699,13 @@ mod tests {
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch("PRAGMA user_version=7").unwrap();
         assert!(schema_guard(&path, Some("v1.0.0-rc.1")).unwrap().is_none());
+        assert!(schema_guard(&path, Some("v0.11.0")).is_ok());
+        assert!(order("v0.11.0").unwrap() < order("v1.0.0-rc.1").unwrap());
+        assert!(schema_guard(&path, Some("v0.6.0")).is_err());
         assert!(schema_guard(&path, Some("v0.7.0")).is_err());
         assert!(schema_guard(&path, Some("v0.8.4")).unwrap().is_some());
         db.execute_batch("PRAGMA user_version=8").unwrap();
+        assert!(schema_guard(&path, Some("v0.11.0")).is_err());
         assert!(schema_guard(&path, None).is_err());
         assert_eq!(Store::file_version(&path).unwrap(), 8);
     }
@@ -1018,27 +1022,39 @@ mod tests {
     async fn check_and_current_only_fetch_manifest() {
         let d = tempfile::tempdir().unwrap();
         let dest = d.path().canonicalize().unwrap().join("ctxbus");
-        for (v, check, expected) in [
-            (CURRENT, false, false),
-            ("v99.0.0", true, true),
-            ("v0.0.1", false, false),
-        ] {
+        let mut cases = vec![
+            (CURRENT, false, Some(CURRENT), false),
+            ("v99.0.0", true, None, true),
+            ("v0.0.1", false, None, false),
+        ];
+        if CURRENT.contains("-rc.") {
+            cases.push((CURRENT, true, None, false));
+        }
+        for (v, check, to, expected) in cases {
             let result = apply(
                 (&dest, || Ok(CURRENT.to_owned())),
                 &d.path().join("local"),
                 LINUX,
                 check,
-                None,
+                to,
                 None,
                 async |path, _| {
-                    assert_eq!(path, "latest/download/SHA256SUMS");
+                    if let Some(tag) = to {
+                        assert_eq!(path, format!("download/{tag}/SHA256SUMS"));
+                    } else {
+                        assert_eq!(path, "latest/download/SHA256SUMS");
+                    }
                     Ok(manifest(v, b"").into_bytes())
                 },
             )
-            .await
-            .unwrap();
-            assert_eq!(result.change, expected);
-            assert!(!result.updated);
+            .await;
+            if to.is_none() && v.contains("-rc.") {
+                assert!(result.err().unwrap().to_string().contains("prerelease"));
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.change, expected);
+                assert!(!result.updated);
+            }
             assert!(!dest.exists());
         }
         assert!(available("v0.9.9", "v0.10.0", false).unwrap());
@@ -1242,7 +1258,8 @@ mod tests {
     #[test]
     fn reject_directory_masquerading_as_binary() {
         let d = tempfile::tempdir().unwrap();
-        let src = format!("ctxbus-v1-{LINUX}");
+        let version = "v1.0.0";
+        let src = format!("ctxbus-{version}-{LINUX}");
         let nested = d.path().join(&src).join("ctxbus");
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("extra"), b"extra").unwrap();
@@ -1255,10 +1272,29 @@ mod tests {
                 .success()
         );
         let bytes = fs::read(d.path().join("bad.tar.gz")).unwrap();
-        let release = select(&manifest("v1.0.0", &bytes), LINUX, None).unwrap();
+        let release = select(&manifest(version, &bytes), LINUX, None).unwrap();
         let dest = d.path().canonicalize().unwrap().join("ctxbus");
         fs::write(&dest, b"old").unwrap();
-        assert!(install(&dest, &release, &bytes, || Ok(CURRENT.to_owned())).is_err());
+        let mut listing = Vec::new();
+        stream(
+            &d.path().join("bad.tar.gz"),
+            &release,
+            true,
+            &mut listing,
+            4096,
+        )
+        .unwrap();
+        assert!(
+            std::str::from_utf8(&listing)
+                .unwrap()
+                .lines()
+                .any(|name| name == format!("{}/", release.member))
+        );
+        let error = install(&dest, &release, &bytes, || Ok(CURRENT.to_owned())).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "expected exactly one matching executable in archive"
+        );
         assert_eq!(fs::read(dest).unwrap(), b"old");
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 3);
     }
@@ -1285,6 +1321,16 @@ mod tests {
             assert!(tag(bad).is_err());
         }
     }
+    #[test]
+    fn prerelease_current_availability() {
+        let current = "v1.0.0-rc.1";
+        assert!(available(current, current, false).is_err());
+        assert!(!available(current, current, true).unwrap());
+        assert!(available(current, "v1.0.0-rc.2", true).unwrap());
+        assert!(available(current, "v1.0.0", false).unwrap());
+        assert!(available(current, "v0.11.0", true).unwrap());
+    }
+
     #[tokio::test]
     async fn explicit_candidate_check_only() {
         let d = tempfile::tempdir().unwrap();
@@ -1310,7 +1356,7 @@ mod tests {
             )
             .await;
             if to.is_some() {
-                assert!(result.unwrap().change);
+                assert_eq!(result.unwrap().change, CURRENT != rc);
             } else {
                 assert!(result.err().unwrap().to_string().contains("prerelease"));
             }
@@ -1339,7 +1385,7 @@ mod tests {
                 d.path(),
                 LINUX,
                 false,
-                None,
+                Some(CURRENT),
                 None,
                 async |_, _| {
                     assert!(!changed, "replacement must fail before download");

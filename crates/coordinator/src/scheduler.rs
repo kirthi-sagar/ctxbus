@@ -159,7 +159,7 @@ impl Scheduler {
                 .iter()
                 .any(|c| c.peer_id == peer && c.delivery_mode == DeliveryMode::Manual);
         let waiting_for = target.filter(|id| !q.jobs.contains_key(id));
-        let (duplicate, finished, parent_state) = self
+        let (duplicate, finished, parent_state, trusted_amend) = self
             .writer
             .execute(priority, move |db, a| {
                 let origin = CommitAuthority {
@@ -179,12 +179,31 @@ impl Scheduler {
                     }
                     ctxbus_transport::verify(&key, data, sig)
                 })?;
+                // Core reserves auto_reply_allowed for UserInput. Amend is a
+                // separate control kind: consult its immutable, inherited
+                // provenance as the sender, never just the submitted envelope.
+                let trusted_amend = if e.event_kind == EventKind::AmendRequest
+                    && e.delivery_mode == DeliveryMode::Auto
+                {
+                    let event = db.room_request(
+                        &origin,
+                        core::store::RoomRequest::Explain { seq: ack.seq },
+                    )?;
+                    event["kind"] == EventKind::AmendRequest.as_str()
+                        && matches!(
+                            event["taint_level"].as_str(),
+                            Some("trusted" | "internal_agent")
+                        )
+                } else {
+                    false
+                };
                 Ok((
                     ack.duplicate,
                     db.inbox_state(a, id)?,
                     waiting_for
                         .map(|parent| db.inbox_state(a, parent))
                         .transpose()?,
+                    trusted_amend,
                 ))
             })
             .await
@@ -346,8 +365,9 @@ impl Scheduler {
                 disconnected: job.disconnect.clone(),
                 writer: scheduler.writer.clone(),
             };
+            let allowed = allowed || trusted_amend;
             let output = if manual
-                || (!control && !allowed)
+                || (!cancel_only && !allowed)
                 || cancel_only && interrupted
                 || step.checkpoint().is_err()
             {
