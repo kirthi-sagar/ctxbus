@@ -1,9 +1,4 @@
 /target/
-node_modules/
-.next/
-*.tsbuildinfo
-.env*.local
-next-env.d.ts
 *.sqlite*
 *.db
 *.db-wal
