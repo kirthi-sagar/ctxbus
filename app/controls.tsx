@@ -10,7 +10,6 @@ import {
   SquareTerminal,
   Check,
 } from "lucide-react";
-import { FaWindows, FaApple, FaLinux } from "react-icons/fa";
 export function Navigation() {
   const [open, set] = useState(false);
   const path = usePathname();
@@ -78,8 +77,7 @@ export function Installer() {
                 notify("Copy");
               }}
             >
-              <FaLinux />
-              <FaApple /> Linux / macOS
+              Linux / macOS
             </button>
             <button
               aria-pressed={win}
@@ -88,7 +86,7 @@ export function Installer() {
                 notify("Copy");
               }}
             >
-              <FaWindows /> Windows
+              Windows
             </button>
           </div>
         </div>

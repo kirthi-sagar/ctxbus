@@ -1,7 +1,6 @@
 import "@fontsource-variable/inter";
 import "./globals.css";
-import { Layers, ArrowUpRight } from "lucide-react";
-import { FaGithub } from "react-icons/fa";
+import { ArrowUpRight } from "lucide-react";
 import { Navigation } from "./controls";
 export const metadata = {
   title: {
@@ -16,7 +15,6 @@ const repo = "https://github.com/kirthi-sagar/ctxbus";
 function Logo() {
   return (
     <a className="logo" href="/">
-      <Layers size={34} strokeWidth={2.5} />
       ctxbus
     </a>
   );
@@ -30,7 +28,6 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             <Logo />
             <Navigation />
             <a className="btn git" href={repo}>
-              <FaGithub size={19} />
               GitHub <ArrowUpRight size={16} />
             </a>
           </div>

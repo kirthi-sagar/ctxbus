@@ -1,14 +1,17 @@
 @import "tailwindcss";
 @theme {
   --color-background: #fff;
-  --color-ink: #384965;
-  --color-body: #576985;
-  --color-brand: #225ff5;
-  --color-wash: #f5f8ff;
+  --color-ink: #606d89;
+  --color-body: var(--color-ink);
+  --color-brand: #3663ed;
+  --color-rose: #ce417c;
+  --color-apricot: #ffb453;
+  --color-wash: color-mix(in srgb, var(--color-brand) 5%, white);
   --font-sans: "Inter Variable", sans-serif;
 }
 :root {
-  --line: 1px solid #57698536;
+  color-scheme: only light;
+  --line: 1px solid color-mix(in srgb, var(--color-ink) 22%, transparent);
   color: var(--color-body);
 }
 .wrap {
@@ -48,7 +51,7 @@ small {
   font-weight: 730;
   color: var(--color-ink);
 }
-.logo svg,
+.logo,
 article > svg,
 .row h2 svg,
 small,
@@ -114,18 +117,56 @@ button {
   display: none;
 }
 .hero {
-  display: flex;
-  align-items: center;
-  isolation: isolate;
-  position: relative;
-  padding-block: clamp(68px, 6.7vw, 100px);
+  text-align: center;
+  padding-block: clamp(48px, 5.5vw, 84px);
 }
-.hero img {
-  position: absolute;
-  width: 54%;
-  right: -4%;
-  z-index: -1;
-  mask-image: radial-gradient(ellipse 68% 65%, black 61%, transparent 83%);
+.hero h1 {
+  font-size: clamp(52px, 6.6vw, 88px);
+}
+.hero .flex {
+  justify-content: center;
+}
+.hero small:before {
+  display: none;
+}
+.hero small span {
+  padding: 6px 12px;
+  color: var(--color-ink);
+  background: color-mix(in srgb, var(--color-apricot) 20%, white);
+}
+.hero small span + span {
+  background: color-mix(in srgb, var(--color-rose) 8%, white);
+}
+.hero em span,
+.row h2 svg,
+.shell b,
+.note span svg {
+  color: var(--color-rose);
+}
+.hero .btn:not(.primary) {
+  background: color-mix(in srgb, var(--color-apricot) 16%, white);
+  border-color: var(--color-apricot);
+}
+.hero .btn:not(.primary):hover {
+  background: color-mix(in srgb, var(--color-apricot) 28%, white);
+  color: var(--color-ink);
+}
+.tiles article:nth-child(3n + 2) {
+  --color-brand: var(--color-rose);
+}
+.tiles article:nth-child(3n) svg,
+.tiles article:nth-child(3n) small:before {
+  color: var(--color-apricot);
+}
+.tiles article:nth-child(3n) small {
+  color: var(--color-ink);
+}
+.guide small,
+.block > small {
+  color: var(--color-rose);
+}
+.prose h2 {
+  border-top-color: var(--color-apricot);
 }
 small {
   font:
@@ -160,14 +201,21 @@ em {
 .hero p,
 .guide > p {
   font-size: clamp(17px, 1.45vw, 20px);
-  max-width: min(48%, 530px);
+  max-width: 34em;
+  text-wrap: balance;
   line-height: 1.57;
   letter-spacing: -0.014em;
   margin-bottom: 32px;
 }
+.hero p {
+  margin-inline: auto;
+}
+#install {
+  max-width: 960px;
+  margin-inline: auto;
+}
 .panel {
   border: var(--line);
-  box-shadow: 0 4px 14px #57698509;
 }
 .row {
   padding-inline: 26px;
@@ -298,12 +346,6 @@ footer {
   .tiles {
     grid-template-columns: 1fr 1fr;
   }
-  .hero p {
-    max-width: 53%;
-  }
-  .hero img {
-    width: 50%;
-  }
   .row {
     padding-inline: 15px;
   }
@@ -343,17 +385,15 @@ footer {
   }
   .hero {
     display: block;
-    padding: 46px 0 10px;
+    padding-block: 44px;
   }
   .hero p {
     max-width: none;
     font-size: 17px;
     margin-bottom: 22px;
   }
-  .hero img {
-    position: static;
-    width: min(100%, 400px);
-    margin: auto;
+  .hero small {
+    letter-spacing: 1px;
   }
   .hero h1 {
     font-size: clamp(32px, 9.8vw, 52px);

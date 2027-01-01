@@ -17,11 +17,16 @@ export default async function Home() {
     <>
       <div className="hero">
         <div>
-          <small>Local-first · Open source</small>
+          <small>
+            <span>Local-first</span>
+            <span>Open source</span>
+          </small>
           <h1>
             Shared context for
             <br />
-            <em>coding assistants.</em>
+            <em>
+              coding assistants<span>.</span>
+            </em>
           </h1>
           <p>{data.summary}</p>
           <div className="flex gap-3">
@@ -34,7 +39,6 @@ export default async function Home() {
             </a>
           </div>
         </div>
-        <img src="/bus.png" alt="" fetchPriority="high" />
       </div>
       <Installer />
       <section className="block">
